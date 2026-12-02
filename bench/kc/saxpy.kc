@@ -1,0 +1,12 @@
+// y = a*x + y over 1024 doubles, 500,000 times: the element-wise vectorizer's home turf
+var gx: double[1024];
+var gy: double[1024];
+fn axpy(n: int, a: double) { for (i in 0..n) { gy[i] = gx[i] * a + gy[i]; } }
+fn main() -> int {
+    for (i in 0..1024) { gx[i] = (i % 7) as double; gy[i] = 0.0; }
+    for (r in 0..500000) { axpy(1024, 3.0); }
+    var s = 0.0;
+    for (i in 0..1024) { s = s + gy[i]; }
+    println(s as int);
+    return 0;
+}

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 360" width="900" height="360" role="img" aria-labelledby="t d">
+<title id="t">Bootstrap fixed point</title>
+<desc id="d">The seed compiler builds kcc2 from src/main.kc; kcc2 builds kcc3; cmp shows both are byte-identical (943,640 bytes).</desc>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3fb950"/></marker></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="359" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="40" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">SELF-HOSTING</text>
+<text x="30" y="66" font-size="20" font-weight="700">Generation 2 and generation 3 are the same file.</text>
+<!-- source -->
+<g><rect x="345" y="86" width="210" height="48" rx="8" fill="#1c2330" stroke="#58a6ff" stroke-dasharray="5 4"><animate attributeName="stroke-dashoffset" from="0" to="-18" dur="1.4s" repeatCount="indefinite"/></rect>
+<text x="450" y="107" text-anchor="middle" font-size="14" class="m" style="fill:#a5d6ff">src/main.kc</text>
+<text x="450" y="124" text-anchor="middle" font-size="11" class="mut" style="fill:#8b949e">28 k lines of KingCobra</text></g>
+<path d="M450 134 V150 H267 V162" fill="none" stroke="#58a6ff" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#ah)"/>
+<path d="M450 134 V150 H572 V162" fill="none" stroke="#58a6ff" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#ah)"/>
+<rect x="40" y="150" width="165" height="80" rx="10" fill="#161b22" stroke="#238636" stroke-width="1.5"/><text x="122.5" y="187.0" text-anchor="middle" font-size="16" font-weight="700" class="m">bin/kcs</text><text x="122.5" y="207.0" text-anchor="middle" font-size="11.5" class="mut" style="fill:#8b949e">seed (shipped binary)</text>
+<rect x="330" y="150" width="180" height="80" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/><text x="420.0" y="187.0" text-anchor="middle" font-size="16" font-weight="700" class="m">build/kcc2</text><text x="420.0" y="207.0" text-anchor="middle" font-size="11.5" class="mut" style="fill:#8b949e">generation 2 · 943,640 B</text>
+<rect x="635" y="150" width="180" height="80" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/><text x="725.0" y="187.0" text-anchor="middle" font-size="16" font-weight="700" class="m">build/kcc3</text><text x="725.0" y="207.0" text-anchor="middle" font-size="11.5" class="mut" style="fill:#8b949e">generation 3 · 943,640 B</text>
+<path d="M205 190 H330" fill="none" stroke="#3fb950" stroke-width="2" marker-end="url(#ah)"/><path d="M510 190 H635" fill="none" stroke="#3fb950" stroke-width="2" marker-end="url(#ah)"/>
+<text x="267" y="182" text-anchor="middle" font-size="10.5" class="m mut" style="fill:#8b949e">compiles</text>
+<text x="572" y="182" text-anchor="middle" font-size="10.5" class="m mut" style="fill:#8b949e">compiles</text>
+<circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="0s" repeatCount="indefinite" path="M205 190 H330"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="0s" repeatCount="indefinite"/></circle><circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="1.2s" repeatCount="indefinite" path="M205 190 H330"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="1.2s" repeatCount="indefinite"/></circle><circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="1.2s" repeatCount="indefinite" path="M510 190 H635"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="1.2s" repeatCount="indefinite"/></circle><circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="2.4s" repeatCount="indefinite" path="M510 190 H635"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="2.4s" repeatCount="indefinite"/></circle>
+<!-- cmp -->
+<path d="M420 230 V262 H470" fill="none" stroke="#8b949e" stroke-width="1.4"/>
+<path d="M725 230 V262 H670" fill="none" stroke="#8b949e" stroke-width="1.4"/>
+<g><rect x="470" y="244" width="200" height="40" rx="20" fill="#161b22" stroke="#7ee787" stroke-width="1.6"><animate attributeName="stroke-opacity" values="1;.35;1" dur="2.4s" repeatCount="indefinite"/></rect>
+<text x="570" y="269" text-anchor="middle" font-size="13.5" font-weight="700" class="m" style="fill:#7ee787">cmp -s  ✓ identical</text></g>
+<circle r="3.4" fill="#7ee787"><animateMotion dur="2.4s" repeatCount="indefinite" path="M420 230 V262 H470"/></circle>
+<circle r="3.4" fill="#7ee787"><animateMotion dur="2.4s" repeatCount="indefinite" path="M725 230 V262 H670"/></circle>
+<text x="570" y="312" text-anchor="middle" font-size="12" class="m mut" style="fill:#8b949e">fixed point · sha256 4f0abd56356cbb2a</text>
+<!-- stage0 -->
+<rect x="40" y="262" width="300" height="70" rx="8" fill="none" stroke="#30363d" stroke-dasharray="3 4"/>
+<text x="54" y="283" font-size="11" class="m" letter-spacing="1.5" style="fill:#f0b429">STAGE 0 · WHERE THE SEED CAME FROM</text>
+<text x="54" y="303" font-size="11.5" class="mut" style="fill:#8b949e">interpreter-hosted KCC → old KCC snapshot</text>
+<text x="54" y="320" font-size="11.5" class="mut" style="fill:#8b949e">→ current sources → … → byte-identical seed</text>
+<text x="30" y="348" font-size="11" class="m dim" style="fill:#6e7681">sh bootstrap.sh  —  only installs bin/kcs when kcc2 == kcc3</text>
+</svg>

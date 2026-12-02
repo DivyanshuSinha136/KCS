@@ -1,0 +1,17 @@
+// total Collatz steps for every start value below 3,000,000: branchy integer loop
+// (the hot loop lives in its own function: -O1 keeps stock code for any function that calls println)
+fn collatz_steps(limit: int) -> int {
+    var total = 0;
+    for (s in 1..limit) {
+        var n = s;
+        while (n != 1) {
+            if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
+            total++;
+        }
+    }
+    return total;
+}
+fn main() -> int {
+    println(collatz_steps(3000000));
+    return 0;
+}

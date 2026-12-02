@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 8" width="900" height="8" role="img" aria-labelledby="t d">
+<title id="t">divider</title>
+<desc id="d">decorative divider</desc>
+<defs><linearGradient id="dv"><stop offset="0" stop-color="#3fb950" stop-opacity="0"/><stop offset=".5" stop-color="#7ee787"/><stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/></linearGradient></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect width="900" height="2" y="3" rx="1" fill="#30363d"/><rect y="2" width="220" height="4" rx="2" fill="url(#dv)"><animate attributeName="x" values="-220;900" dur="4.5s" repeatCount="indefinite"/></rect>
+</svg>

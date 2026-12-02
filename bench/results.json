@@ -1,0 +1,228 @@
+{
+ "meta": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "kernel": "6.18.44-fc-v1098",
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "nasm": "NASM version 2.16.01",
+  "kcs": "kcs (KingCobra Compiler Suite) 2.5.0",
+  "runs": 15
+ },
+ "results": {
+  "kcs -O0": {
+   "fib": {
+    "bytes": 8192,
+    "best_ms": 743.9,
+    "median_ms": 754.0
+   },
+   "collatz": {
+    "bytes": 8192,
+    "best_ms": 1358.9,
+    "median_ms": 1424.2
+   },
+   "sieve": {
+    "bytes": 8192,
+    "best_ms": 445.4,
+    "median_ms": 548.3
+   },
+   "saxpy": {
+    "bytes": 8192,
+    "best_ms": 1089.3,
+    "median_ms": 1172.2
+   },
+   "matmul": {
+    "bytes": 8192,
+    "best_ms": 1746.8,
+    "median_ms": 1901.4
+   }
+  },
+  "kcs -O2": {
+   "fib": {
+    "bytes": 8192,
+    "best_ms": 673.0,
+    "median_ms": 678.7
+   },
+   "collatz": {
+    "bytes": 8192,
+    "best_ms": 904.0,
+    "median_ms": 935.3
+   },
+   "sieve": {
+    "bytes": 8192,
+    "best_ms": 431.6,
+    "median_ms": 520.4
+   },
+   "saxpy": {
+    "bytes": 8192,
+    "best_ms": 1006.1,
+    "median_ms": 1071.2
+   },
+   "matmul": {
+    "bytes": 8192,
+    "best_ms": 1294.9,
+    "median_ms": 1372.4
+   }
+  },
+  "kcs -O1": {
+   "fib": {
+    "bytes": 8192,
+    "best_ms": 260.2,
+    "median_ms": 266.2
+   },
+   "collatz": {
+    "bytes": 8192,
+    "best_ms": 470.2,
+    "median_ms": 475.6
+   },
+   "sieve": {
+    "bytes": 8192,
+    "best_ms": 255.0,
+    "median_ms": 295.5
+   },
+   "saxpy": {
+    "bytes": 8192,
+    "best_ms": 73.3,
+    "median_ms": 75.4
+   },
+   "matmul": {
+    "bytes": 8192,
+    "best_ms": 63.1,
+    "median_ms": 64.3
+   }
+  },
+  "kcs -O1 -mavx2 -mfma": {
+   "fib": {
+    "bytes": 8192,
+    "best_ms": 261.4,
+    "median_ms": 268.3
+   },
+   "collatz": {
+    "bytes": 8192,
+    "best_ms": 468.3,
+    "median_ms": 475.9
+   },
+   "sieve": {
+    "bytes": 8192,
+    "best_ms": 252.6,
+    "median_ms": 293.3
+   },
+   "saxpy": {
+    "bytes": 8192,
+    "best_ms": 46.9,
+    "median_ms": 47.4
+   },
+   "matmul": {
+    "bytes": 8192,
+    "best_ms": 45.5,
+    "median_ms": 46.0
+   }
+  },
+  "gcc -O2": {
+   "fib": {
+    "bytes": 16032,
+    "best_ms": 140.3,
+    "median_ms": 141.4
+   },
+   "collatz": {
+    "bytes": 16008,
+    "best_ms": 491.5,
+    "median_ms": 502.1
+   },
+   "sieve": {
+    "bytes": 16032,
+    "best_ms": 215.3,
+    "median_ms": 267.9
+   },
+   "saxpy": {
+    "bytes": 16056,
+    "best_ms": 82.5,
+    "median_ms": 83.9
+   },
+   "matmul": {
+    "bytes": 16088,
+    "best_ms": 103.3,
+    "median_ms": 105.0
+   }
+  },
+  "gcc -O3": {
+   "fib": {
+    "bytes": 16032,
+    "best_ms": 138.4,
+    "median_ms": 139.3
+   },
+   "collatz": {
+    "bytes": 16008,
+    "best_ms": 486.5,
+    "median_ms": 492.3
+   },
+   "sieve": {
+    "bytes": 16032,
+    "best_ms": 205.6,
+    "median_ms": 258.3
+   },
+   "saxpy": {
+    "bytes": 16056,
+    "best_ms": 59.5,
+    "median_ms": 64.5
+   },
+   "matmul": {
+    "bytes": 16088,
+    "best_ms": 78.9,
+    "median_ms": 79.5
+   }
+  },
+  "gcc -O3 -march=native": {
+   "fib": {
+    "bytes": 16032,
+    "best_ms": 133.4,
+    "median_ms": 135.5
+   },
+   "collatz": {
+    "bytes": 16008,
+    "best_ms": 501.0,
+    "median_ms": 512.0
+   },
+   "sieve": {
+    "bytes": 16032,
+    "best_ms": 205.5,
+    "median_ms": 262.2
+   },
+   "saxpy": {
+    "bytes": 16104,
+    "best_ms": 27.6,
+    "median_ms": 30.2
+   },
+   "matmul": {
+    "bytes": 16088,
+    "best_ms": 50.6,
+    "median_ms": 51.6
+   }
+  },
+  "hand-written asm": {
+   "fib": {
+    "bytes": 5104,
+    "best_ms": 207.5,
+    "median_ms": 210.3
+   },
+   "collatz": {
+    "bytes": 5120,
+    "best_ms": 249.6,
+    "median_ms": 252.5
+   },
+   "sieve": {
+    "bytes": 5376,
+    "best_ms": 207.5,
+    "median_ms": 249.9
+   },
+   "saxpy": {
+    "bytes": 9272,
+    "best_ms": 38.8,
+    "median_ms": 41.6
+   },
+   "matmul": {
+    "bytes": 5752,
+    "best_ms": 25.3,
+    "median_ms": 25.5
+   }
+  }
+ }
+}

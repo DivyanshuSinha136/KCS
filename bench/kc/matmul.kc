@@ -1,0 +1,25 @@
+// C += A*B, 256x256 doubles, 30 times (i-k-j order: the tensor optimizer's k-loop jam)
+var MA: double[65536];
+var MB: double[65536];
+var MC: double[65536];
+fn gemm(n: int) {
+    for (i in 0..n) {
+        for (k in 0..n) {
+            let a = MA[i * n + k];
+            for (j in 0..n) { MC[i * n + j] = MC[i * n + j] + a * MB[k * n + j]; }
+        }
+    }
+}
+fn main() -> int {
+    for (i in 0..256) {
+        for (j in 0..256) {
+            MA[i * 256 + j] = ((i + j) % 5) as double;
+            MB[i * 256 + j] = ((i * j) % 3) as double;
+        }
+    }
+    for (r in 0..30) { gemm(256); }
+    var s = 0.0;
+    for (i in 0..65536) { s = s + MC[i]; }
+    println(s as int);
+    return 0;
+}

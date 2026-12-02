@@ -1,0 +1,9 @@
+// naive recursive Fibonacci: call/return + stack traffic
+fn fib(n: int) -> int {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() -> int {
+    println(fib(40));
+    return 0;
+}
