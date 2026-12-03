@@ -1,0 +1,11 @@
+mild
+first power of 3 over 100: 243
+after do-while: -7
+sum 0..5 = 10
+1 2 5 
+k.c.s.
+found 6 * 7
+remainder 2
+...fell through into case 1
+not low low
+three

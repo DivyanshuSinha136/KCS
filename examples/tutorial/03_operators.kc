@@ -1,0 +1,24 @@
+fn main() -> int {
+    let n = 12;
+
+    // Comparisons bind LOOSER than & | ^ (unlike C), so no parentheses are needed:
+    println(n & 1 == 0);                 // (n & 1) == 0  ->  true
+
+    // Arithmetic and shifts
+    println(7 / 2, 7 % 2, -7 / 2, 7.0 / 2.0);
+    println(-8 >> 1, -8 >>> 60);         // >> keeps the sign, >>> shifts in zeros
+
+    // Conversions are explicit
+    println(3.9 as int, 300 as u8, 65 as u8);
+
+    // Conditional, and "value or default"
+    println(n > 10 ? "big" : "small");
+    var missing = 0;
+    println(missing ?? 42, n ?? 42);     // a ?? b is b when a is zero/null
+
+    // Compound assignment, ++ and --
+    var i = 5;
+    i *= 3; i++; i -= 1;
+    println(i);
+    return 0;
+}

@@ -1,0 +1,31 @@
+fn parse_digit(c: int) -> int {
+    if (c < '0' || c > '9') { throw 1000 + c; }          // throw carries an int
+    return c - '0';
+}
+
+fn sum_digits(s: string) -> int {
+    var total = 0;
+    for (ch in s) { total += parse_digit(ch); }
+    return total;
+}
+
+fn main() -> int {
+    // defer runs when the scope exits, last-in first-out
+    {
+        defer println("closed the file");
+        defer println("flushed the buffer");
+        println("working...");
+    }
+
+    try {
+        println(sum_digits("2024"));
+        println(sum_digits("20x4"));
+        println("not reached");
+    } catch (e) {
+        println("caught error code", e);
+    }
+
+    assert(1 + 1 == 2, "arithmetic still works");
+    assert_eq(sum_digits("99"), 18);
+    return 0;
+}

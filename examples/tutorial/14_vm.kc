@@ -1,0 +1,40 @@
+// A tiny stack machine: opcodes are an enum, the machine is a struct, the program is an int array.
+enum Op { Push, Dup, Add, Print, Jnz, Halt }
+
+struct VM { stack: int[16], sp: int, pc: int }
+
+impl VM {
+    fn push(self, v: int) { self.stack[self.sp] = v; self.sp++; }
+    fn pop(self) -> int   { self.sp--; return self.stack[self.sp]; }
+}
+
+fn run(code: *int) {
+    var vm: VM;
+    while (true) {
+        let op = code[vm.pc];
+        vm.pc++;
+        match (op) {
+            Op.Push  => { vm.push(code[vm.pc]); vm.pc++; },
+            Op.Dup   => { let v = vm.pop(); vm.push(v); vm.push(v); },
+            Op.Add   => { let b = vm.pop(); let a = vm.pop(); vm.push(a + b); },
+            Op.Print => { println(vm.pop()); },
+            Op.Jnz   => { let target = code[vm.pc]; vm.pc++; if (vm.pop() != 0) { vm.pc = target; } },
+            Op.Halt  => { return; },
+            _        => { println("bad opcode", op); return; },
+        }
+    }
+}
+
+fn main() -> int {
+    // count down from 3:   top: DUP PRINT  PUSH -1 ADD  DUP JNZ top  HALT
+    var prog: int[13] = [
+        Op.Push, 3,
+        Op.Dup, Op.Print,          // 2: top
+        Op.Push, -1, Op.Add,
+        Op.Dup, Op.Jnz, 2,
+        Op.Halt, 0, 0
+    ];
+    run(&prog[0]);
+    println("done");
+    return 0;
+}

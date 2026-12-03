@@ -1,0 +1,6 @@
+255 10 1000000 65 1000 0.25
+42 84 true false
+tab	here, "quoted", back\slash
+43 5 7!
+3 and 42 and 168
+   42|42   |003.1|ff

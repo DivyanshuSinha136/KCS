@@ -1,0 +1,39 @@
+struct Point { x: int, y: int }
+
+impl Point {
+    fn manhattan(self) -> int { return abs(self.x) + abs(self.y); }
+    fn shift(self, dx: int, dy: int) { self.x += dx; self.y += dy; }   // self is a pointer: this mutates
+    fn origin() -> Point { return Point { x: 0, y: 0 }; }              // no self: Point.origin()
+}
+
+struct Rect { min: Point, max: Point }
+
+fn area(r: Rect) -> int { return (r.max.x - r.min.x) * (r.max.y - r.min.y); }   // structs pass by value
+
+enum Color { Red, Green = 5, Blue }
+
+union Bits { whole: u32, bytes: u8[4] }
+
+packed struct Header { kind: u8, len: u16, flags: u8 }
+
+fn main() -> int {
+    var p = Point { x: 3, y: -4 };
+    println(p, p.manhattan());
+    p.shift(10, 10);
+    let o = Point.origin();
+    println(p, o);
+
+    let r = Rect { min: Point { x: 1, y: 1 }, max: Point { x: 5, y: 4 } };
+    println(area(r), r);
+
+    println(Color.Red as int, Color.Green as int, Color.Blue as int);
+
+    var b: Bits;
+    b.whole = 0x01020304;
+    println(b.bytes[0], b.bytes[3]);                   // little endian: the same four bytes, two views
+
+    println(sizeof(Point), sizeof(Header), offsetof(Header, len));
+    let {x, y: height} = p;                            // destructure a struct
+    println(x, height);
+    return 0;
+}

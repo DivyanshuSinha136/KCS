@@ -1,0 +1,51 @@
+enum Level { Low, Mid, High }
+
+fn describe(l: Level) -> string {
+    return match (l) {
+        Level.Low => "low",
+        Level.Mid | Level.High => "not low",
+        _ => "?",                // a match used as a value must be exhaustive
+    };
+}
+
+fn main() -> int {
+    // if / else if / else
+    let t = 23;
+    if (t < 10) { println("cold"); } else if (t < 25) { println("mild"); } else { println("hot"); }
+
+    // while and do-while
+    var n = 1;
+    while (n < 100) { n *= 3; }
+    println("first power of 3 over 100:", n);
+    do { n -= 50; } while (n > 0);
+    println("after do-while:", n);
+
+    // for over a range (end is exclusive), an array, and a string
+    var sum = 0;
+    for (i in 0..5) { sum += i; }
+    println("sum 0..5 =", sum);
+
+    var fib: int[6] = [1, 1, 2, 3, 5, 8];
+    for (i, x in fib) { if (i % 2 == 0) { printf("%d ", x); } }      // every other element
+    println();
+    for (ch in "kcs") { putchar(ch); putchar('.'); }                 // a char is its byte value
+    println();
+
+    // labeled loops
+    outer: for (a in 1..10) {
+        for (b in 1..10) {
+            if (a * b == 42) { println("found", a, "*", b); break outer; }
+        }
+    }
+
+    // switch falls through like C unless you break; match is an expression with no fall-through
+    switch (t % 3) {
+        case 2: println("remainder 2");
+        case 1: println("...fell through into case 1"); break;
+        default: println("remainder 0");
+    }
+    println(describe(Level.Mid), describe(Level.Low));
+    let word = match (t % 4) { 0 => "zero", 1 | 2 => "one-or-two", _ => "three" };
+    println(word);
+    return 0;
+}

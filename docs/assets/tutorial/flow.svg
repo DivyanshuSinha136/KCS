@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 372" width="900" height="372" role="img" aria-labelledby="t d">
+<title id="t">Loop control flow</title>
+<desc id="d">A token travels through the for loop: test, body, increment, test again, until the test fails.</desc>
+<defs></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="371" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">CHAPTER 4 · CONTROL FLOW</text><text x="30" y="60" font-size="19" font-weight="700">for (i in 0..5)  — the end is exclusive</text>
+<path d="M110 130 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L250 250" fill="none" stroke="#30363d" stroke-width="2" stroke-dasharray="3 6"/>
+<rect x="50.0" y="103.0" width="120" height="54" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/><text x="110" y="128" text-anchor="middle" font-size="14" font-weight="700" class="m">i = 0</text><text x="110" y="146" text-anchor="middle" font-size="11" class="mut" style="fill:#8b949e">start</text>
+<path d="M250 92 L318 130 L250 168 L182 130 Z" fill="#161b22" stroke="#f0b429" stroke-width="1.5"/><text x="250" y="135" text-anchor="middle" font-size="14" font-weight="700" class="m" style="fill:#f0b429">i &lt; 5 ?</text>
+<rect x="375.0" y="103.0" width="150" height="54" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/><text x="450" y="128" text-anchor="middle" font-size="14" font-weight="700" class="m">sum += i</text><text x="450" y="146" text-anchor="middle" font-size="11" class="mut" style="fill:#8b949e">the loop body</text>
+<rect x="590.0" y="103.0" width="120" height="54" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/><text x="650" y="128" text-anchor="middle" font-size="14" font-weight="700" class="m">i++</text><text x="650" y="146" text-anchor="middle" font-size="11" class="mut" style="fill:#8b949e">next value</text>
+<rect x="190.0" y="223.0" width="120" height="54" rx="10" fill="#161b22" stroke="#ff7b72" stroke-width="1.5"/><text x="250" y="248" text-anchor="middle" font-size="14" font-weight="700" class="m">done</text><text x="250" y="266" text-anchor="middle" font-size="11" class="mut" style="fill:#8b949e">falls out</text>
+<text x="330" y="122" font-size="11" class="m" style="fill:#7ee787">yes</text><text x="262" y="196" font-size="11" class="m" style="fill:#ff7b72">no</text>
+<circle r="8" fill="#7ee787"><animateMotion dur="13.0s" repeatCount="indefinite" path="M110 130 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L450 130 L650 130 L650 70 L250 70 L250 130 L250 250" calcMode="linear"/></circle>
+<rect x="560" y="196" width="310" height="140" rx="12" fill="#1c2330" stroke="#30363d"/>
+<text x="578" y="222" font-size="12" class="m" letter-spacing="1.5" style="fill:#8b949e">VARIABLES</text>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.0000;0.0080;0.2181;0.2261;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">0</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">0</tspan></text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2181;0.2261;0.4074;0.4154;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">1</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">0</tspan></text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4074;0.4154;0.5967;0.6047;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">2</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">1</tspan></text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.5967;0.6047;0.7860;0.7940;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">3</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">3</tspan></text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.7860;0.7940;0.9753;0.9833;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">4</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">6</tspan></text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.9753;0.9833;0.9850;0.9930;1" dur="13.0s" repeatCount="indefinite" /><text x="578" y="262" font-size="22" font-weight="800" class="m">i   = <tspan style="fill:#f0b429">5</tspan></text><text x="578" y="298" font-size="22" font-weight="800" class="m">sum = <tspan style="fill:#7ee787">10</tspan></text><text x="578" y="324" font-size="12" style="fill:#ff7b72">5 &lt; 5 is false → leave the loop</text></g>
+<text x="30" y="358" font-size="12" class="mut" style="fill:#8b949e">for (i in a..b) runs a, a+1, … b-1.  while, do … while, labeled break/continue and for (x in array) follow the same shape.</text>
+</svg>

@@ -1,0 +1,10 @@
+const SIDES = 4;                        // constants, enums, structs, globals and functions are all exported
+enum Kind { Circle, Square }
+struct Shape { kind: int, size: float }
+var made: int;                          // module state
+
+fn make(s: *Shape, kind: int, size: float) { s->kind = kind; s->size = size; made++; }
+fn area(s: *Shape) -> float {
+    if (s->kind == Kind.Circle) { return 3.14159 * s->size * s->size; }
+    return s->size * s->size;
+}

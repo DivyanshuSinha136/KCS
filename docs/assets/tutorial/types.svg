@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 350" width="900" height="350" role="img" aria-labelledby="t d">
+<title id="t">Types and wrap-around</title>
+<desc id="d">Byte sizes of KingCobra's types, and a u8 counter wrapping from 255 back to 0.</desc>
+<defs></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="349" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">CHAPTER 2 · VALUES</text><text x="30" y="60" font-size="19" font-weight="700">Integer types are exact sizes, and small ones wrap</text>
+<text x="30" y="96" font-size="12" class="m" letter-spacing="1.5" style="fill:#8b949e">BYTES IN MEMORY (sizeof)</text>
+<text x="30" y="134" font-size="13" class="m">u8  i8  bool</text>
+<rect x="262" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="262" y="116" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.000;0.030;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="284" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="306" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="328" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="350" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="372" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="394" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="416" y="116" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<text x="448" y="134" font-size="13" font-weight="700" style="fill:#7ee787">1 B</text>
+<text x="30" y="182" font-size="13" class="m">u16  i16</text>
+<rect x="262" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="262" y="164" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.120;0.150;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="284" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="284" y="164" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.150;0.180;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="306" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="328" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="350" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="372" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="394" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="416" y="164" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<text x="448" y="182" font-size="13" font-weight="700" style="fill:#7ee787">2 B</text>
+<text x="30" y="230" font-size="13" class="m">i32  u32  f32</text>
+<rect x="262" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="262" y="212" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.240;0.270;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="284" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="284" y="212" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.270;0.300;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="306" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="306" y="212" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.300;0.330;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="328" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="328" y="212" width="19" height="26" rx="4" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.330;0.360;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="350" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="372" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="394" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="416" y="212" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<text x="448" y="230" font-size="13" font-weight="700" style="fill:#7ee787">4 B</text>
+<text x="30" y="278" font-size="13" class="m">int  u64  float  *T</text>
+<rect x="262" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="262" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.360;0.390;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="284" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="284" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.390;0.420;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="306" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="306" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.420;0.450;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="328" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="328" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.450;0.480;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="350" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="350" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.480;0.510;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="372" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="372" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.510;0.540;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="394" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="394" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.540;0.570;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="416" y="260" width="19" height="26" rx="4" fill="#161b22" stroke="#30363d"/>
+<rect x="416" y="260" width="19" height="26" rx="4" fill="#2dd4bf" opacity="0"><animate attributeName="opacity" values="0;0;.95;.95;0;0" keyTimes="0;0.570;0.600;0.9;0.93;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<text x="448" y="278" font-size="13" font-weight="700" style="fill:#7ee787">8 B</text>
+<text x="30" y="328" font-size="12" class="mut" style="fill:#8b949e">usize and double are the same sizes as u64 and float. f32 is a storage type. A pointer is 8 bytes on 64-bit targets.</text>
+<text x="520" y="96" font-size="12" class="m" letter-spacing="1.5" style="fill:#8b949e">var small: u8 = 250;  small += 10;</text>
+<rect x="520" y="146" width="340" height="12" rx="6" fill="#161b22" stroke="#30363d"/>
+<text x="520" y="182" text-anchor="middle" font-size="11" class="m" style="fill:#8b949e">0</text><text x="860" y="182" text-anchor="middle" font-size="11" class="m" style="fill:#8b949e">255</text>
+<g><animateTransform attributeName="transform" type="translate" values="0.0 0;6.7 0;-333.3 0;-328.0 0;-328.0 0" keyTimes="0;0.32;0.36;0.80;1" dur="9.0s" repeatCount="indefinite"/><circle cx="853.3333333333333" cy="152" r="10" fill="#f0b429"/></g>
+<text x="690.0" y="124" text-anchor="middle" font-size="22" font-weight="800" class="m" style="fill:#e6edf3" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.0000;0.0080;0.3000;0.3080;1" dur="9.0s" repeatCount="indefinite" />250</text>
+<text x="690.0" y="124" text-anchor="middle" font-size="22" font-weight="800" class="m" style="fill:#ff7b72" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.3000;0.3080;0.3600;0.3680;1" dur="9.0s" repeatCount="indefinite" />255 + 1 overflows</text>
+<text x="690.0" y="124" text-anchor="middle" font-size="22" font-weight="800" class="m" style="fill:#f0b429" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.3600;0.3680;0.6000;0.6080;1" dur="9.0s" repeatCount="indefinite" />0  (wrapped)</text>
+<text x="690.0" y="124" text-anchor="middle" font-size="22" font-weight="800" class="m" style="fill:#7ee787" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.6000;0.6080;0.9200;0.9280;1" dur="9.0s" repeatCount="indefinite" />4  = 260 mod 256</text>
+<rect x="520" y="206" width="340" height="64" rx="10" fill="#1c2330" stroke="#30363d"/>
+<text x="534" y="232" font-size="13">Arithmetic is done at the variable’s width,</text>
+<text x="534" y="254" font-size="13">like C: no checks, no exceptions.</text>
+</svg>

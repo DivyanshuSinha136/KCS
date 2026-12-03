@@ -1,0 +1,4 @@
+written by a raw system call
+pid is positive: true
+5 100
+true

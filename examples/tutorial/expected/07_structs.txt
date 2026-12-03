@@ -1,0 +1,7 @@
+Point { x: 3, y: -4 } 7
+Point { x: 13, y: 6 } Point { x: 0, y: 0 }
+12 Rect { min: Point { x: 1, y: 1 }, max: Point { x: 5, y: 4 } }
+0 5 6
+4 1
+16 4 1
+13 6

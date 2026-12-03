@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 330" width="900" height="330" role="img" aria-labelledby="t d">
+<title id="t">Anatomy of hello world</title>
+<desc id="d">Each token of the hello-world program is highlighted in turn and explained.</desc>
+<defs></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="329" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">CHAPTER 1 · HELLO</text><text x="30" y="60" font-size="19" font-weight="700">The smallest program, taken apart</text>
+<rect x="24" y="84" width="470" height="192" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="40" y="118" font-size="19" class="m" text-anchor="start" style="fill:#8b949e" xml:space="preserve" >// Every program starts at main().</text>
+<text x="40" y="152" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >fn main() -&gt; int {</text>
+<text x="40" y="186" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >    println("Hello, KingCobra!");</text>
+<text x="40" y="220" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >    return 0;</text>
+<text x="40" y="254" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >}</text>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.0000;0.0080;0.2000;0.2080;1" dur="13.0s" repeatCount="indefinite" /><rect x="37.0" y="132" width="28.9" height="28" rx="5" fill="#3fb950" fill-opacity=".22" stroke="#7ee787"/><path d="M259.9 146.0 H520" stroke="#7ee787" stroke-width="1.4" stroke-dasharray="3 4" fill="none"/><rect x="520" y="124.0" width="340" height="62" rx="10" fill="#1c2330" stroke="#7ee787"/><text x="536" y="144.0" font-size="15" font-weight="700" class="m" style="fill:#7ee787">fn</text><text x="536" y="166.0" font-size="13">declares a function</text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2000;0.2080;0.4000;0.4080;1" dur="13.0s" repeatCount="indefinite" /><rect x="71.3" y="132" width="51.8" height="28" rx="5" fill="#3fb950" fill-opacity=".22" stroke="#7ee787"/><path d="M259.9 146.0 H520" stroke="#7ee787" stroke-width="1.4" stroke-dasharray="3 4" fill="none"/><rect x="520" y="124.0" width="340" height="62" rx="10" fill="#1c2330" stroke="#7ee787"/><text x="536" y="144.0" font-size="15" font-weight="700" class="m" style="fill:#7ee787">main</text><text x="536" y="166.0" font-size="13">the entry point: execution starts here</text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4000;0.4080;0.6000;0.6080;1" dur="13.0s" repeatCount="indefinite" /><rect x="128.5" y="132" width="74.6" height="28" rx="5" fill="#3fb950" fill-opacity=".22" stroke="#7ee787"/><path d="M259.9 146.0 H520" stroke="#7ee787" stroke-width="1.4" stroke-dasharray="3 4" fill="none"/><rect x="520" y="124.0" width="340" height="62" rx="10" fill="#1c2330" stroke="#7ee787"/><text x="536" y="144.0" font-size="15" font-weight="700" class="m" style="fill:#7ee787">-&gt; int</text><text x="536" y="166.0" font-size="13">the return type</text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.6000;0.6080;0.8000;0.8080;1" dur="13.0s" repeatCount="indefinite" /><rect x="82.8" y="166" width="326.3" height="28" rx="5" fill="#3fb950" fill-opacity=".22" stroke="#7ee787"/><path d="M431.5 180.0 H520" stroke="#7ee787" stroke-width="1.4" stroke-dasharray="3 4" fill="none"/><rect x="520" y="158.0" width="340" height="62" rx="10" fill="#1c2330" stroke="#7ee787"/><text x="536" y="178.0" font-size="15" font-weight="700" class="m" style="fill:#7ee787">println(…)</text><text x="536" y="200.0" font-size="13">a built-in: prints its arguments and a newline</text></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1" keyTimes="0;0.8000;0.8080;1" dur="13.0s" repeatCount="indefinite" /><rect x="82.8" y="200" width="108.9" height="28" rx="5" fill="#3fb950" fill-opacity=".22" stroke="#7ee787"/><path d="M202.7 214.0 H520" stroke="#7ee787" stroke-width="1.4" stroke-dasharray="3 4" fill="none"/><rect x="520" y="192.0" width="340" height="62" rx="10" fill="#1c2330" stroke="#7ee787"/><text x="536" y="212.0" font-size="15" font-weight="700" class="m" style="fill:#7ee787">return 0;</text><text x="536" y="234.0" font-size="13">the value becomes the exit status (0 = success)</text></g>
+<text x="40" y="308" font-size="13" class="m" text-anchor="start" style="fill:#8b949e" xml:space="preserve" >$ kcs 01_hello.kc -o hello &amp;&amp; ./hello   →   Hello, KingCobra!</text>
+</svg>

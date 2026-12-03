@@ -1,0 +1,16 @@
+// No libc, no runtime: ask the kernel directly. (Linux x86-64: write = 1, getpid = 39)
+fn main() -> int {
+    let msg = "written by a raw system call\n";
+    syscall(1, 1, msg as int, strlen(msg));
+    println("pid is positive:", syscall(39) > 0);
+
+    var counter = 0;
+    atomic_add(&counter, 5);
+    let old = atomic_xchg(&counter, 100);
+    println(old, counter);
+
+    // function addresses are numbers; callp calls one
+    let f = fnaddr(main);
+    println(f != 0);
+    return 0;
+}

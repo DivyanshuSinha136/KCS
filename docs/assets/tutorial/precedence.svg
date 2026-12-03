@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 470" width="900" height="470" role="img" aria-labelledby="t d">
+<title id="t">Operator precedence</title>
+<desc id="d">A ladder of operators from tightest to loosest binding, with a scanner highlighting each level.</desc>
+<defs></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="469" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">CHAPTER 3 · OPERATORS</text><text x="30" y="60" font-size="19" font-weight="700">Precedence, tightest first — and where KingCobra differs from C</text><text x="870" y="34" text-anchor="end" font-size="11.5" class="mut" style="fill:#8b949e">every example verified with kcs 2.5.0</text>
+<rect x="24" y="78" width="560" height="361" rx="10" fill="#161b22" stroke="#30363d"/>
+<rect x="600" y="188" width="276" height="89" rx="10" fill="none" stroke="#f0b429" stroke-dasharray="4 4"><animate attributeName="stroke-opacity" values="1;.25;1" dur="2.4s" repeatCount="indefinite"/></rect>
+<text x="614" y="208" font-size="12.5" font-weight="700" style="fill:#f0b429">&amp; ^ |  bind tighter than == &lt;</text>
+<text x="614" y="230" font-size="12.5">so  <tspan class="m" style="fill:#7ee787">n &amp; 1 == 0</tspan>  means</text>
+<text x="614" y="250" font-size="12.5"><tspan class="m" style="fill:#7ee787">(n &amp; 1) == 0</tspan>   (in C it does not)</text>
+<text x="40" y="101" font-size="11" class="m dim" style="fill:#6e7681"> 1</text>
+<text x="72" y="101" font-size="13" class="mut" style="fill:#8b949e">unary</text>
+<text x="230" y="101" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >-  !  ~</text>
+<text x="380" y="101" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >-3 * 2 → -6</text>
+<text x="40" y="128" font-size="11" class="m dim" style="fill:#6e7681"> 2</text>
+<text x="72" y="128" font-size="13" class="mut" style="fill:#8b949e">multiplicative</text>
+<text x="230" y="128" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >*  /  %</text>
+<text x="380" y="128" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >2 + 3 * 4 → 14</text>
+<text x="40" y="155" font-size="11" class="m dim" style="fill:#6e7681"> 3</text>
+<text x="72" y="155" font-size="13" class="mut" style="fill:#8b949e">additive</text>
+<text x="230" y="155" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >+  -</text>
+<text x="380" y="155" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >8 &gt;&gt; 1 + 1 → 2</text>
+<text x="40" y="182" font-size="11" class="m dim" style="fill:#6e7681"> 4</text>
+<text x="72" y="182" font-size="13" class="mut" style="fill:#8b949e">shifts</text>
+<text x="230" y="182" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >&lt;&lt;  &gt;&gt;  &gt;&gt;&gt;</text>
+<text x="380" y="182" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >1 + 2 &lt;&lt; 3 → 24</text>
+<text x="40" y="209" font-size="11" class="m dim" style="fill:#6e7681"> 5</text>
+<text x="72" y="209" font-size="13" class="mut" style="fill:#8b949e">bit and</text>
+<text x="230" y="209" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >&amp;</text>
+<text x="380" y="209" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >6 ^ 3 &amp; 1 → 7</text>
+<text x="40" y="236" font-size="11" class="m dim" style="fill:#6e7681"> 6</text>
+<text x="72" y="236" font-size="13" class="mut" style="fill:#8b949e">bit xor</text>
+<text x="230" y="236" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >^</text>
+<text x="380" y="236" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >1 | 2 ^ 3 → 1</text>
+<text x="40" y="263" font-size="11" class="m dim" style="fill:#6e7681"> 7</text>
+<text x="72" y="263" font-size="13" class="mut" style="fill:#8b949e">bit or</text>
+<text x="230" y="263" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >|</text>
+<text x="380" y="263" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >4 | 1 == 5 → true</text>
+<text x="40" y="290" font-size="11" class="m dim" style="fill:#6e7681"> 8</text>
+<text x="72" y="290" font-size="13" class="mut" style="fill:#8b949e">relational</text>
+<text x="230" y="290" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >&lt;  &lt;=  &gt;  &gt;=</text>
+<text x="380" y="290" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >2 == 2 &lt; 3 → false</text>
+<text x="40" y="317" font-size="11" class="m dim" style="fill:#6e7681"> 9</text>
+<text x="72" y="317" font-size="13" class="mut" style="fill:#8b949e">equality</text>
+<text x="230" y="317" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >==  !=</text>
+<text x="380" y="317" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >n &amp; 1 == 0</text>
+<text x="40" y="344" font-size="11" class="m dim" style="fill:#6e7681">10</text>
+<text x="72" y="344" font-size="13" class="mut" style="fill:#8b949e">logical and</text>
+<text x="230" y="344" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >&amp;&amp;</text>
+<text x="40" y="371" font-size="11" class="m dim" style="fill:#6e7681">11</text>
+<text x="72" y="371" font-size="13" class="mut" style="fill:#8b949e">logical or</text>
+<text x="230" y="371" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >||</text>
+<text x="380" y="371" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >1 || 0 &amp;&amp; 0 → true</text>
+<text x="40" y="398" font-size="11" class="m dim" style="fill:#6e7681">12</text>
+<text x="72" y="398" font-size="13" class="mut" style="fill:#8b949e">default</text>
+<text x="230" y="398" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >??</text>
+<text x="380" y="398" font-size="12" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >5 ?? 0 == 7 → 5</text>
+<text x="40" y="425" font-size="11" class="m dim" style="fill:#6e7681">13</text>
+<text x="72" y="425" font-size="13" class="mut" style="fill:#8b949e">conditional / assign</text>
+<text x="230" y="425" font-size="14" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >?:   =  +=  …</text>
+<rect x="28" y="84" width="552" height="25" rx="6" fill="#3fb950" fill-opacity=".16" stroke="#7ee787" stroke-opacity=".6"><animate attributeName="y" values="83;110;137;164;191;218;245;272;299;326;353;380;407" keyTimes="0.0000;0.0769;0.1538;0.2308;0.3077;0.3846;0.4615;0.5385;0.6154;0.6923;0.7692;0.8462;0.9231" dur="14.3s" calcMode="discrete" repeatCount="indefinite"/></rect>
+<text x="30" y="456" font-size="11.5" class="mut" style="fill:#8b949e">Mixing <tspan class="m">??</tspan> with other logical operators? Use parentheses. Otherwise: when in doubt, add them.</text>
+</svg>

@@ -12,6 +12,7 @@
   <a href="#self-hosting">Self-hosting</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#the-language">Language</a> ·
+  <a href="LANGUAGE.md">Tutorial</a> ·
   <a href="#targets">Targets</a> ·
   <a href="#the--o1-optimizer">Optimizer</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -202,7 +203,8 @@ sum of squares: 385
 | **Preprocessor** | object- and function-like macros, `#x` stringify, `a ## b` paste, variadic macros, `#if defined()`, `#error` |
 | **Built-ins** | `print`/`printf` (C-exact float formatting), `alloc`/`free` with leak and double-free detection, `qsort`, string and math functions — only what a program calls is emitted |
 
-Full details: **[docs/REFERENCE.md](docs/REFERENCE.md)**.
+**New to KingCobra?** Start with the illustrated, runnable **[language tutorial → LANGUAGE.md](LANGUAGE.md)** (fourteen chapters, every program verified).
+The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 ## Targets
 
@@ -357,12 +359,15 @@ timed against eight toolchain configurations. Every binary prints a checksum, an
 | **Algorithms** | KCS and C run *the same* algorithm. The assembly differs where noted (register tiling in `matmul`, `bsf` run-stripping in `collatz`, FMA in `saxpy`) — that is the point of hand-tuning |
 | **Limits** | Five micro-kernels on one shared VM are not SPEC. Absolute numbers will move on your hardware; the *ratios* are the interesting part. No PGO, no LTO |
 
-Reproduce everything (needs `gcc`, `nasm`, `ld` and an x86-64 CPU with AVX2 + FMA):
+Reproduce everything (an x86-64 CPU with AVX2 + FMA; `gcc` and, on Linux, `nasm` + `ld`):
 
 ```sh
 python3 bench/run.py --runs 15              # builds all 40 binaries, checks the checksums, writes bench/results.{json,md}
 python3 docs/assets/generate.py             # redraws docs/assets/bench.svg from results.json
 ```
+
+On **Windows**: `python bench\run.py --kcs bin\kcs.exe` (add `--gcc C:\path\to\gcc.exe` if MinGW-w64 isn't on `PATH`). Columns whose tool is missing are skipped; the
+hand-written assembly column is Linux-only because it makes Linux system calls. Windows results go to `bench/results-windows.{json,md}` and never overwrite the Linux numbers above.
 
 ## Status and honest limitations
 
@@ -379,11 +384,12 @@ python3 docs/assets/generate.py             # redraws docs/assets/bench.svg from
 bin/kcs  bin/kcs.exe        seed compiler for Linux x86-64 / Windows (built by this very source)
 src/                        the compiler: lexer, parser, checker, -O1, encoders, container writers, CLI, packages, TLS
 lib/                        MCU helper libraries: rv, mcu, hal, i2c, spi, uart, can, usb
-examples/                   hello_linux · hello_win · blink_rv32
+examples/                   hello_linux · hello_win · blink_rv32 · tutorial/ (the 15 programs of LANGUAGE.md + check.sh)
 tests/                      test programs, golden outputs and emulators; run.sh drives ~250 checks, tests/rv/ holds the RISC-V/AArch64 emulator
 bench/                      KCS vs GCC vs hand-written assembly: kc/ c/ asm/ run.py results.json
 contrib/                    stage0 seed rebuild, shell completions, generators
-docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in this README and their generator)
+LANGUAGE.md                 illustrated language tutorial
+docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in the README and tutorial, and their generators)
 man/kcs.1                   manual page
 bootstrap.sh  bootstrap.bat  Makefile
 ```

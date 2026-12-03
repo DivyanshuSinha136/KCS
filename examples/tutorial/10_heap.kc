@@ -1,0 +1,27 @@
+struct Node { value: int, next: *Node }
+
+fn push(head: *Node, v: int) -> *Node {
+    let n = alloc(sizeof(Node)) as *Node;      // zeroed memory
+    n.value = v;
+    n.next = head;
+    return n;
+}
+
+fn main() -> int {
+    var list: *Node = null;
+    for (i in 1..6) { list = push(list, i * i); }
+
+    var cur = list;
+    while (cur != null) { printf("%d ", cur.value); cur = cur.next; }
+    println();
+
+    // free every node...
+    while (list != null) { let nxt = list.next; free(list); list = nxt; }
+
+    // ...and the allocator tells you if you forgot something
+    let leak = alloc(64);
+    let st = mem_stats();
+    println("bytes still in use:", st.heap_bytes_in_use);
+    mem_report();
+    return 0;
+}

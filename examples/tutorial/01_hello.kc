@@ -1,0 +1,5 @@
+// Every program starts at main(). Its return value becomes the process exit status.
+fn main() -> int {
+    println("Hello, KingCobra!");
+    return 0;
+}

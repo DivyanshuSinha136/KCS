@@ -1,0 +1,18 @@
+const LIMIT = 100;                       // compile-time constant
+
+fn main() -> int {
+    let name = "cobra";                  // let and var are the same to kcs; let says "I will not reassign this"
+    var count = 0;                       // var: can change
+    var small: u8 = 250;                 // an explicit type
+    var zero: int;                       // locals always start at zero
+
+    count += 5;
+    small += 10;                         // 8-bit arithmetic wraps: 260 -> 4
+    let ratio = 7.0 / 2.0;
+    let ok = count < LIMIT && small < 10;
+
+    println(name, count, small, ratio, ok, zero);
+    println(sizeof(int), sizeof(u8), sizeof(i32), sizeof(float));
+    println(typeof(count), typeof(ratio), typeof(name), typeof(ok));
+    return 0;
+}

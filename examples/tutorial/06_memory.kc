@@ -1,0 +1,28 @@
+fn main() -> int {
+    // Fixed arrays live on the stack. Literals infer their size.
+    var a: int[5] = [10, 20, 30, 40, 50];
+    a[2] = 99;
+    println(a, len(a));
+
+    // A pointer is an address; arithmetic scales by the element size.
+    let p = &a[0];
+    println(*p, *(p + 1), p[4]);
+    *(p + 3) = 7;
+    println(a);
+
+    // Strings are NUL-terminated bytes (*u8). Slicing copies.
+    let s = "kingcobra";
+    println(len(s), s[0..4], s[4..], toupper(s));
+    println(strstr(s, "cobra"), strchr(s, 'o'));
+
+    // The heap: alloc returns zeroed memory, you free it.
+    let h = alloc(4 * sizeof(int)) as *int;
+    for (i in 0..4) { h[i] = i * i; }
+    println(h[0], h[1], h[2], h[3]);
+    free(h);
+
+    // Destructuring
+    let [x, y, ...rest] = a;
+    println(x, y, rest);
+    return 0;
+}

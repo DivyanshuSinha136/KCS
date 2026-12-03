@@ -1,0 +1,39 @@
+fn square(x: int) -> int { return x * x; }
+
+// default arguments: the caller supplies the value
+fn greet(name: string, punct: string = "!") { println(f"hello, {name}{punct}"); }
+
+// ...rest parameters: rest is a pointer that knows its length
+fn total(first: int, ...rest: int) -> int {
+    var s = first;
+    for (x in rest) { s += x; }
+    return s;
+}
+
+fn fact(n: int) -> int { return n <= 1 ? 1 : n * fact(n - 1); }
+
+// functions are values
+fn apply_twice(f: fn(int) -> int, x: int) -> int { return f(f(x)); }
+
+fn main() -> int {
+    println(square(12), fact(10));
+    greet("world");
+    greet("world", "?");
+    println(total(1), total(1, 2, 3, 4));
+
+    println(apply_twice(square, 3));                       // a named function
+    println(apply_twice(fn(x: int) -> int { return x + 7; }, 1));   // a lambda
+
+    let bonus = 100;                                       // closures capture by value
+    let add_bonus = fn(x: int) -> int { return x + bonus; };
+    println(add_bonus(5));
+
+    var base = 1;
+    let snapshot = fn(x: int) -> int { return x + base; };
+    base = 50;                                             // too late: the closure already copied base = 1
+    println(snapshot(0), base);
+    var n = 10;
+    let counter = fn() -> int { n = n + 1; return n; };    // it counts on its own copy of n
+    println(counter(), counter(), n);
+    return 0;
+}

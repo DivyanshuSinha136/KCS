@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 360" width="900" height="360" role="img" aria-labelledby="t d">
+<title id="t">Macro expansion and conditional compilation</title>
+<desc id="d">SQUARE(3 + 4) expands to ((3 + 4) * (3 + 4)) and prints 49; an #if keeps one branch.</desc>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b949e"/></marker></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="359" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">CHAPTER 11 · THE PREPROCESSOR</text><text x="30" y="60" font-size="19" font-weight="700">Macros are text substitution that happens before the compiler sees your code</text>
+<rect x="30" y="96" width="270" height="76" rx="12" fill="#161b22" stroke="#58a6ff" stroke-width="1.6"/>
+<text x="44" y="118" font-size="11.5" class="m" letter-spacing="1" style="fill:#8b949e">YOU WRITE</text>
+<text x="44" y="154" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >SQUARE(3 + 4)</text>
+<rect x="330" y="96" width="270" height="76" rx="12" fill="#161b22" stroke="#f0b429" stroke-width="1.6"/>
+<text x="344" y="118" font-size="11.5" class="m" letter-spacing="1" style="fill:#8b949e">PREPROCESSOR EMITS</text>
+<text x="344" y="154" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >((3 + 4) * (3 + 4))</text>
+<rect x="690" y="96" width="170" height="76" rx="12" fill="#161b22" stroke="#3fb950" stroke-width="1.6"/>
+<text x="704" y="118" font-size="11.5" class="m" letter-spacing="1" style="fill:#8b949e">PROGRAM PRINTS</text>
+<text x="704" y="154" font-size="19" class="m" text-anchor="start" style="fill:#e6edf3" xml:space="preserve" >49</text>
+<path d="M302 134 H328" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M602 134 H688" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#ah)"/>
+<circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="0s" repeatCount="indefinite" path="M302 134 H328"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="0s" repeatCount="indefinite"/></circle><circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.4s" begin="1.2s" repeatCount="indefinite" path="M602 134 H688"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.4s" begin="1.2s" repeatCount="indefinite"/></circle>
+<text x="330" y="200" font-size="12.5" class="mut" style="fill:#8b949e">#define SQUARE(x) ((x) * (x))   — the extra parentheses are why 3 + 4 is safe</text>
+<text x="30" y="242" font-size="12" class="m" letter-spacing="1.5" style="fill:#8b949e">#if — ONE BRANCH SURVIVES</text>
+<rect x="30" y="254" width="130" height="46" rx="10" fill="#161b22" stroke="#58a6ff"/><text x="95" y="283" text-anchor="middle" font-size="14" font-weight="700" class="m">#if DEBUG</text>
+<rect x="300" y="250" width="250" height="26" rx="8" fill="#161b22" stroke="#3fb950"/><text x="312" y="268" font-size="12.5" class="m" text-anchor="start" style="fill:#7ee787" xml:space="preserve" >println("debug build");</text>
+<rect x="300" y="282" width="250" height="26" rx="8" fill="#161b22" stroke="#6e7681" stroke-dasharray="4 4"/><text x="312" y="300" font-size="12.5" class="m" text-anchor="start" style="fill:#6e7681" xml:space="preserve" >println("release build");</text>
+<path d="M160 277 C230 277 230 263 300 263" fill="none" stroke="#7ee787" stroke-width="2"/>
+<path d="M160 277 C230 277 230 295 300 295" fill="none" stroke="#6e7681" stroke-width="1.5" stroke-dasharray="4 4"/>
+<circle r="3.2" fill="#7ee787" opacity="0"><animateMotion dur="2.0s" begin="0.3s" repeatCount="indefinite" path="M160 277 C230 277 230 263 300 263"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.12;.88;1" dur="2.0s" begin="0.3s" repeatCount="indefinite"/></circle>
+<text x="580" y="268" font-size="13" style="fill:#7ee787">#define DEBUG 1  → kept</text><text x="580" y="298" font-size="13" class="mut" style="fill:#6e7681">#else branch → never compiled</text>
+<text x="30" y="344" font-size="12" class="mut" style="fill:#8b949e">Also: function-like macros, #x stringify, a ## b paste, variadic (…, __VA_ARGS__), __LINE__ / __FILE__, #include, #error.</text>
+</svg>

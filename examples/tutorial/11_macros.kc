@@ -1,0 +1,15 @@
+#define SQUARE(x) ((x) * (x))
+#define NAME "kcs"
+#define DEBUG 1
+#define LOG(fmt, ...) printf("[" NAME "] " fmt "\n", __VA_ARGS__)
+
+fn main() -> int {
+    println(SQUARE(3 + 4));                       // ((3 + 4) * (3 + 4))
+    LOG("value=%d line=%d", SQUARE(5), __LINE__);
+#if DEBUG
+    println("debug build");
+#else
+    println("release build");
+#endif
+    return 0;
+}

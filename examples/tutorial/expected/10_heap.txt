@@ -1,0 +1,4 @@
+25 16 9 4 1 
+bytes still in use: 64
+kingcobra: memory report
+  leaked blocks (allocated, never freed): 1 block(s), 64 byte(s)

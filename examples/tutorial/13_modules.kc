@@ -1,0 +1,15 @@
+import "modules/geometry.kc" as geo;        // everything is reached through the namespace
+
+struct Shape { name: string }               // no clash: this Shape is not geo.Shape
+
+fn main() -> int {
+    var c: geo.Shape;
+    var s: geo.Shape;
+    geo.make(&c, geo.Kind.Circle, 2.0);
+    geo.make(&s, geo.Kind.Square, 3.0);
+
+    let label = Shape { name: "two shapes" };
+    println(label.name, "-", geo.area(&c), geo.area(&s));
+    println("made", geo.made, "shapes; a square has", geo.SIDES, "sides");
+    return 0;
+}

@@ -1,0 +1,16 @@
+const A = 40 + 2;                        // const: an integer constant expression, evaluated at compile time
+const B = A * 2;
+
+fn main() -> int {
+    // number and character literals
+    println(0xFF, 0b1010, 1_000_000, 'A', 1e3, 2.5e-1);
+    println(A, B, true, false);
+
+    // strings: escapes, conversions, formatting. There is no `+` for strings.
+    let t = "tab\there, \"quoted\", back\\slash";
+    println(t);
+    println(int("42") + 1, float("2.5") * 2, strcat(str(7), "!"));
+    println(f"{1 + 2} and {A} and {B * 2}");
+    printf("%5d|%-5d|%05.1f|%x\n", 42, 42, 3.14159, 255);
+    return 0;
+}
