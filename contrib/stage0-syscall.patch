@@ -1,0 +1,31 @@
+--- a/kcc/src/check.kc
++++ b/kcc/src/check.kc
+@@ -27,7 +27,8 @@
+     popcnt: [1, "int"], bsf: [1, "int"], bsr: [1, "int"],
+     atomic_xchg: [2, "int"], atomic_add: [2, "int"], atomic_cas: [3, "int"],
+     cpuid: [2, "void"], isr_stub: [1, "int"],
+-    callp: [1, "int", 7]
++    callp: [1, "int", 7],
++    syscall: [1, "int", 7]
+ };
+ 
+ var ctx = {};
+--- a/kcc/src/codegen.kc
++++ b/kcc/src/codegen.kc
+@@ -1187,6 +1187,16 @@
+         X.mov_load64(A, 11, RBP, temps[0]);
+         X.b(A, 0x41); X.b(A, 0xFF); X.b(A, 0xD3);                                                       // call r11
+     }
++    else if (name == "syscall") {
++        // syscall(nr, a1 .. a6): Linux x86-64 system call (rdi rsi rdx r10 r8 r9), result in rax (negative errno on failure)
++        var temps = [];
++        for (a in args) { let t = tmp_alloc(); temps.push(t); gen(a); X.mov_store64(A, RBP, t, RAX); }
++        let sysregs = [7, 6, 2, 10, 8, 9];
++        var k = 1;
++        while (k < len(args)) { X.mov_load64(A, sysregs[k - 1], RBP, temps[k]); k = k + 1; }
++        X.mov_load64(A, RAX, RBP, temps[0]);
++        X.syscall(A);
++    }
+     else if (name == "cpuid") {
+         // cpuid(leaf, out: *u32): out[0..3] = eax, ebx, ecx, edx
+         let t = tmp_alloc();

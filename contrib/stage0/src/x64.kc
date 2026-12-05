@@ -1,0 +1,252 @@
+// x64.kc -- x86-64 instruction encoder of kcs (accumulator-style subset).   Author: Divyanshu Sinha (MIT License)
+import "rt.kc";
+
+const RAX = 0;
+const RCX = 1;
+const RDX = 2;
+const RBX = 3;
+const RSP = 4;
+const RBP = 5;
+const RSI = 6;
+const RDI = 7;
+const R8 = 8;
+const R9 = 9;
+const R10 = 10;
+const R11 = 11;
+const R12 = 12;
+const R13 = 13;
+
+// condition codes (the low nibble of Jcc / SETcc)
+const CC_O = 0;
+const CC_B = 2;
+const CC_AE = 3;
+const CC_E = 4;
+const CC_NE = 5;
+const CC_BE = 6;
+const CC_A = 7;
+const CC_L = 12;
+const CC_GE = 13;
+const CC_LE = 14;
+const CC_G = 15;
+
+const ALU_ADD = 0;
+const ALU_OR = 1;
+const ALU_AND = 4;
+const ALU_SUB = 5;
+const ALU_XOR = 6;
+const ALU_CMP = 7;
+
+var tx: *Buf;                       // the buffer instructions are appended to
+
+fn xb(v: int) { put8(tx, v); }
+fn xd(v: int) { put32(tx, v); }
+
+/// REX prefix: w = 64-bit operand, reg/rm may be r8..r15. `force` makes a bare 0x40 appear (byte access to sil/dil).
+fn rex(w: int, reg: int, rm: int, force: int) {
+    var r = 0x40;
+    if (w != 0) { r = r | 8; }
+    if (reg >= 8) { r = r | 4; }
+    if (rm >= 8) { r = r | 1; }
+    if (r != 0x40 || force != 0) { xb(r); }
+}
+
+fn modrm_rr(reg: int, rm: int) { xb(0xC0 | ((reg & 7) << 3) | (rm & 7)); }
+
+/// ModRM (+SIB, +displacement) for [base + disp].
+fn modrm_mem(reg: int, base: int, disp: int) {
+    let b = base & 7;
+    var mod = 2;
+    if (disp >= -128 && disp <= 127) { mod = 1; }
+    if (disp == 0 && b != 5) { mod = 0; }
+    xb((mod << 6) | ((reg & 7) << 3) | b);
+    if (b == 4) { xb(0x24); }                           // rsp / r12 as base need a SIB byte
+    if (mod == 1) { xb(disp & 255); }
+    if (mod == 2) { xd(disp); }
+}
+
+// ------------------------------------------------------------------ moves
+fn mov_rr(dst: int, src: int) { rex(1, src, dst, 0); xb(0x89); modrm_rr(src, dst); }
+
+fn mov_ri(dst: int, imm: int) {
+    if (imm == 0) { rex(0, dst, dst, 0); xb(0x31); modrm_rr(dst, dst); return; }          // xor r32, r32
+    if (imm >= 0 && imm <= 0xFFFFFFFF) {                // mov r32, imm32 (zero-extends)
+        rex(0, 0, dst, 0); xb(0xB8 + (dst & 7)); xd(imm);
+    } else if (imm >= -2147483648 && imm < 0) {         // mov r/m64, simm32
+        rex(1, 0, dst, 0); xb(0xC7); modrm_rr(0, dst); xd(imm);
+    } else {                                            // movabs
+        rex(1, 0, dst, 0); xb(0xB8 + (dst & 7)); put64(tx, imm);
+    }
+}
+
+/// reg = *(base + disp), extended according to the size / signedness of the loaded type
+fn load(reg: int, base: int, disp: int, size: int, sgn: int) {
+    if (size == 5) { f32_load(reg, base, disp); return; }
+    if (size == 1) {
+        if (sgn != 0) { rex(1, reg, base, 0); xb(0x0F); xb(0xBE); } else { rex(0, reg, base, 0); xb(0x0F); xb(0xB6); }
+    } else if (size == 2) {
+        if (sgn != 0) { rex(1, reg, base, 0); xb(0x0F); xb(0xBF); } else { rex(0, reg, base, 0); xb(0x0F); xb(0xB7); }
+    } else if (size == 4) {
+        if (sgn != 0) { rex(1, reg, base, 0); xb(0x63); } else { rex(0, reg, base, 0); xb(0x8B); }
+    } else { rex(1, reg, base, 0); xb(0x8B); }
+    modrm_mem(reg, base, disp);
+}
+
+/// *(base + disp) = reg (low `size` bytes)
+fn store(base: int, disp: int, reg: int, size: int) {
+    if (size == 5) { f32_store(base, disp, reg); return; }
+    if (size == 1) { rex(0, reg, base, reg >= 4 ? 1 : 0); xb(0x88); }
+    else if (size == 2) { xb(0x66); rex(0, reg, base, 0); xb(0x89); }
+    else if (size == 4) { rex(0, reg, base, 0); xb(0x89); }
+    else { rex(1, reg, base, 0); xb(0x89); }
+    modrm_mem(reg, base, disp);
+}
+
+fn lea(reg: int, base: int, disp: int) { rex(1, reg, base, 0); xb(0x8D); modrm_mem(reg, base, disp); }
+
+/// lea reg, [rip + disp32]; returns the offset of the disp32 field so the caller can record a relocation.
+fn lea_rip(reg: int) -> int {
+    rex(1, reg, 0, 0); xb(0x8D); xb(((reg & 7) << 3) | 5);
+    let at = tx->len;
+    xd(0);
+    return at;
+}
+
+/// reg = extension of the low bits of reg
+fn extend(reg: int, size: int, sgn: int) {
+    if (size == 1) {
+        if (sgn != 0) { rex(1, reg, reg, 0); xb(0x0F); xb(0xBE); } else { rex(0, reg, reg, reg >= 4 ? 1 : 0); xb(0x0F); xb(0xB6); }
+        modrm_rr(reg, reg);
+    } else if (size == 2) {
+        if (sgn != 0) { rex(1, reg, reg, 0); xb(0x0F); xb(0xBF); } else { rex(0, reg, reg, 0); xb(0x0F); xb(0xB7); }
+        modrm_rr(reg, reg);
+    } else if (size == 4) {
+        if (sgn != 0) { rex(1, reg, reg, 0); xb(0x63); modrm_rr(reg, reg); }
+        else { rex(0, reg, reg, 0); xb(0x89); modrm_rr(reg, reg); }
+    }
+}
+
+// ------------------------------------------------------------------ arithmetic
+fn alu_rr(op: int, dst: int, src: int) { rex(1, src, dst, 0); xb(op * 8 + 1); modrm_rr(src, dst); }
+
+fn alu_ri(op: int, dst: int, imm: int) {
+    rex(1, 0, dst, 0);
+    if (imm >= -128 && imm <= 127) { xb(0x83); modrm_rr(op, dst); xb(imm & 255); }
+    else { xb(0x81); modrm_rr(op, dst); xd(imm); }
+}
+
+fn imul_rr(dst: int, src: int) { rex(1, dst, src, 0); xb(0x0F); xb(0xAF); modrm_rr(dst, src); }
+fn cqo() { xb(0x48); xb(0x99); }
+fn idiv_r(r: int) { rex(1, 0, r, 0); xb(0xF7); modrm_rr(7, r); }
+fn div_r(r: int) { rex(1, 0, r, 0); xb(0xF7); modrm_rr(6, r); }
+fn neg_r(r: int) { rex(1, 0, r, 0); xb(0xF7); modrm_rr(3, r); }
+fn not_r(r: int) { rex(1, 0, r, 0); xb(0xF7); modrm_rr(2, r); }
+fn shl_cl(r: int) { rex(1, 0, r, 0); xb(0xD3); modrm_rr(4, r); }
+fn shr_cl(r: int) { rex(1, 0, r, 0); xb(0xD3); modrm_rr(5, r); }
+fn sar_cl(r: int) { rex(1, 0, r, 0); xb(0xD3); modrm_rr(7, r); }
+fn shl_i(r: int, n: int) { rex(1, 0, r, 0); xb(0xC1); modrm_rr(4, r); xb(n); }
+fn test_rr(a: int, b: int) { rex(1, b, a, 0); xb(0x85); modrm_rr(b, a); }
+fn setcc(cc: int) { xb(0x0F); xb(0x90 + cc); xb(0xC0); xb(0x48); xb(0x0F); xb(0xB6); xb(0xC0); }   // setcc al; movzx rax, al
+
+fn push_r(r: int) { if (r >= 8) { xb(0x41); } xb(0x50 + (r & 7)); }
+fn pop_r(r: int) { if (r >= 8) { xb(0x41); } xb(0x58 + (r & 7)); }
+fn push_mem(base: int, disp: int) { rex(0, 0, base, 0); xb(0xFF); modrm_mem(6, base, disp); }
+fn ret_() { xb(0xC3); }
+fn leave_() { xb(0xC9); }
+fn syscall_() { xb(0x0F); xb(0x05); }
+fn rep_movsb() { xb(0xF3); xb(0xA4); }
+
+// ------------------------------------------------------------------ control flow with labels
+const MAX_LABELS = 65536;
+const MAX_FIXUPS = 131072;
+var lab_pos: int[65536];
+var fix_at: int[131072];
+var fix_lab: int[131072];
+var n_labels: int;
+var n_fixups: int;
+
+fn label_new() -> int {
+    if (n_labels >= MAX_LABELS) { die("function too large (too many labels)"); }
+    lab_pos[n_labels] = -1;
+    n_labels++;
+    return n_labels - 1;
+}
+
+var last_bind: int = -1;
+
+/// Bind a label to the current position; a `jmp` to this very label right before it is dropped.
+fn label_bind(l: int) {
+    if (n_fixups > 0 && fix_lab[n_fixups - 1] == l && fix_at[n_fixups - 1] == tx->len - 4 && last_bind != tx->len && tx->p[tx->len - 5] == 0xE9) {
+        tx->len = tx->len - 5;
+        n_fixups--;
+    }
+    lab_pos[l] = tx->len;
+    last_bind = tx->len;
+}
+
+fn fix_add(l: int) {
+    if (n_fixups >= MAX_FIXUPS) { die("function too large (too many jumps)"); }
+    fix_at[n_fixups] = tx->len;
+    fix_lab[n_fixups] = l;
+    n_fixups++;
+    xd(0);
+}
+
+fn jmp(l: int) { xb(0xE9); fix_add(l); }
+fn jcc(cc: int, l: int) { xb(0x0F); xb(0x80 + cc); fix_add(l); }
+
+/// Resolve every jump of the function that just ended.
+fn labels_resolve() {
+    for (i in 0..n_fixups) {
+        let target = lab_pos[fix_lab[i]];
+        if (target < 0) { die("internal: unbound label"); }
+        patch32(tx, fix_at[i], target - (fix_at[i] + 4));
+    }
+    n_labels = 0;
+    n_fixups = 0;
+    last_bind = -1;
+}
+
+/// call rel32; returns the offset of the displacement so the caller can record a fixup.
+fn call_rel() -> int { xb(0xE8); let at = tx->len; xd(0); return at; }
+fn call_mem_rip() -> int { xb(0xFF); xb(0x15); let at = tx->len; xd(0); return at; }
+fn inc_mem(base: int, disp: int) { rex(1, 0, base, 0); xb(0xFF); modrm_mem(0, base, disp); }
+fn rep_stosb() { xb(0xF3); xb(0xAA); }
+
+fn sar_i(r: int, n: int) { rex(1, 0, r, 0); xb(0xC1); modrm_rr(7, r); xb(n); }
+fn shr_i(r: int, n: int) { rex(1, 0, r, 0); xb(0xC1); modrm_rr(5, r); xb(n); }
+fn imul_ri(r: int, imm: int) { rex(1, r, r, 0); xb(0x69); modrm_rr(r, r); xd(imm); }
+fn dec_mem(base: int, disp: int) { rex(1, 0, base, 0); xb(0xFF); modrm_mem(1, base, disp); }
+/// op qword [base+disp], imm32
+fn alu_mem_i(op: int, base: int, disp: int, imm: int) { rex(1, 0, base, 0); xb(0x81); modrm_mem(op, base, disp); xd(imm); }
+
+/// lea reg, [rip + label]
+fn lea_label(reg: int, l: int) {
+    rex(1, reg, 0, 0); xb(0x8D); xb(((reg & 7) << 3) | 5);
+    fix_add(l);
+}
+fn jmp_mem(base: int, disp: int) { rex(0, 0, base, 0); xb(0xFF); modrm_mem(4, base, disp); }
+
+// ------------------------------------------------------------------ SSE2 (scalar double / single)
+fn movq_xr(x: int, r: int) { xb(0x66); rex(1, x, r, 0); xb(0x0F); xb(0x6E); modrm_rr(x, r); }      // xmm <- r64
+fn movq_rx(r: int, x: int) { xb(0x66); rex(1, x, r, 0); xb(0x0F); xb(0x7E); modrm_rr(x, r); }      // r64 <- xmm
+fn load_x(x: int, base: int, disp: int) { xb(0xF3); rex(0, x, base, 0); xb(0x0F); xb(0x7E); modrm_mem(x, base, disp); }   // movq xmm, [mem]
+fn store_x(base: int, disp: int, x: int) { xb(0x66); rex(0, x, base, 0); xb(0x0F); xb(0xD6); modrm_mem(x, base, disp); } // movq [mem], xmm
+fn store_ss(base: int, disp: int, x: int) { xb(0xF3); rex(0, x, base, 0); xb(0x0F); xb(0x11); modrm_mem(x, base, disp); } // movss [mem], xmm
+fn sse_rr(prefix: int, op: int, dst: int, src: int) { xb(prefix); xb(0x0F); xb(op); modrm_rr(dst, src); }
+fn cvtsi2sd(x: int, r: int) { xb(0xF2); rex(1, x, r, 0); xb(0x0F); xb(0x2A); modrm_rr(x, r); }
+fn cvttsd2si(r: int, x: int) { xb(0xF2); rex(1, r, x, 0); xb(0x0F); xb(0x2C); modrm_rr(r, x); }
+fn cvtsd2ss(dst: int, src: int) { sse_rr(0xF2, 0x5A, dst, src); }
+fn cvtss2sd(dst: int, src: int) { sse_rr(0xF3, 0x5A, dst, src); }
+fn ucomisd(a: int, b: int) { sse_rr(0x66, 0x2E, a, b); }
+fn f32_load(reg: int, base: int, disp: int) {
+    xb(0xF3); rex(0, 0, base, 0); xb(0x0F); xb(0x10); modrm_mem(0, base, disp);      // movss xmm0, [mem]
+    cvtss2sd(0, 0);
+    movq_rx(reg, 0);
+}
+fn f32_store(base: int, disp: int, reg: int) {
+    movq_xr(0, reg);
+    cvtsd2ss(0, 0);
+    store_ss(base, disp, 0);
+}
+fn btc63(r: int) { rex(1, 0, r, 0); xb(0x0F); xb(0xBA); modrm_rr(7, r); xb(63); }
+fn btr63(r: int) { rex(1, 0, r, 0); xb(0x0F); xb(0xBA); modrm_rr(6, r); xb(63); }

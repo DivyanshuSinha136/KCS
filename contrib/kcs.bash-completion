@@ -1,0 +1,22 @@
+# bash completion for kcs  (kcs completions bash > /etc/bash_completion.d/kcs, or: eval "$(kcs completions bash)")
+_kcs() {
+    local cur prev opts cmds
+    cur="${COMP_WORDS[COMP_CWORD]}"; prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cmds="build run check test watch init new clean install uninstall use list paths hash get fetch add remove update vendor verify tree patch publish search yank doctor targets explain help completions version "
+    opts="--help --version --release --quiet --no-cache -q -fno-gc-functions -fgc-functions -fgc-report -ffreestanding -fno-builtin -nostdlib --release --quiet --cache --no-cache -q -ftime-report --emit-deps= --color= --help --version -dumpversion -dumpmachine -v -o -c -E -shared --shared --obj --so --win --exe-win --dll --macho --mac --dylib --flat --ram --ram-size --format= -march= --exe --gui --base --stack --entry --target -I -D -U -O0 -O1 -O2 -O3 -Os -mfma -mno-fma -mavx2 -mno-avx2 -ftensor-opt -fno-tensor-opt -fshrink-wrap -fno-shrink-wrap -finline-recursive -fno-inline-recursive -march=native -fno-tree-vectorize -ftree-vectorize -fo1-report -g -s -w -Wall -Wextra -Wshadow -Werror -fsyntax-only -fdiagnostics-color=auto -fdiagnostics-color=always -fdiagnostics-color=never -fdiagnostics-format=json -fdiagnostics-format=text -fno-diagnostics-hints -fdiagnostics-hints -M -MM -MD -MMD -MF -MT -MP -l -L -static -pie -pipe -m64 "
+    case "$prev" in
+        -o|-MF) COMPREPLY=( $(compgen -f -- "$cur") ); return;;
+        -I|-L) COMPREPLY=( $(compgen -d -- "$cur") ); return;;
+        --target) COMPREPLY=( $(compgen -W "linux windows macos flat riscv32 riscv64 riscv64-elf aarch64 aarch64-elf x86_64-linux-gnu x86_64-w64-mingw32 x86_64-apple-darwin x86_64-unknown-elf " -- "$cur") ); return;;
+        help) COMPREPLY=( $(compgen -W "build run check test watch project targets errors optimize warnings" -- "$cur") ); return;;
+        completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return;;
+        watch) COMPREPLY=( $(compgen -W "build run check test" -- "$cur") ); return;;
+    esac
+    case "$cur" in
+        --target=*) COMPREPLY=( $(compgen -W "linux windows macos flat riscv32 riscv64 riscv64-elf aarch64 aarch64-elf x86_64-linux-gnu x86_64-w64-mingw32 x86_64-apple-darwin x86_64-unknown-elf " -P "--target=" -- "${cur#--target=}") ); return;;
+        -*) COMPREPLY=( $(compgen -W "$opts" -- "$cur") ); return;;
+    esac
+    if [ "$COMP_CWORD" -eq 1 ]; then COMPREPLY=( $(compgen -W "$cmds" -- "$cur") $(compgen -f -X '!*.kc' -- "$cur") ); return; fi
+    COMPREPLY=( $(compgen -f -X '!*.kc' -- "$cur") $(compgen -d -- "$cur") )
+}
+complete -o filenames -F _kcs kcs

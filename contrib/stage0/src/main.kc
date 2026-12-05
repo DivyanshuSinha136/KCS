@@ -1,0 +1,106 @@
+// main.kc -- kcs driver.   Author: Divyanshu Sinha (MIT License)
+//   kcs input.kc -o output [--obj | --so | --flat] [--base ADDR] [--stack ADDR] [--entry NAME]
+import "macho.kc";
+
+fn usage() {
+    put_err("kcs -- the self-hosted KingCobra compiler (freestanding, no libc)\n\n");
+    put_err("usage: kcs <input.kc> -o <output> [options]\n\n");
+    put_err("  (default)     static Linux x86-64 executable (needs fn main; no libc, no dynamic loader)\n");
+    put_err("  --obj         ELF relocatable object (.o)\n");
+    put_err("  --so          ELF shared library (.so)\n");
+    put_err("  --win         Windows x64 executable (PE32+, imports through msvcrt.dll or `from \"lib.dll\"`); --gui for no console window\n");
+    put_err("  --dll         Windows x64 DLL (PE32+) exporting every non-static function and global\n");
+    put_err("  --macho       macOS x86-64 Mach-O executable (static without imports; PIE against libSystem with `extern fn`)\n");
+    put_err("  --dylib       macOS x86-64 Mach-O dynamic library\n");
+    put_err("  --flat        flat binary for bare metal: --base ADDR (default 0x10000) --stack ADDR (default 0x80000) --entry NAME (default kmain)\n");
+    sys_exit(2);
+}
+
+fn parse_num(s: *u8) -> int {
+    var v = 0;
+    var i = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) { v = v * 16 + hex_val(s[i] as int); i++; }
+        return v;
+    }
+    while (s[i] != 0) { v = v * 10 + (s[i] - '0'); i++; }
+    return v;
+}
+
+fn main(argc: int, argv: **u8) -> int {
+    var input: *u8 = null;
+    var output: *u8 = null;
+    var kind = OUT_EXE;
+    var kind_set = 0;
+    var subsys = 3;
+    flat_base = 0x10000;
+    flat_entry = "kmain";
+    flat_stack = 0x80000;
+    var i = 1;
+    while (i < argc) {
+        let a = argv[i];
+        if (streq(a, "-o") && i + 1 < argc) { i++; output = argv[i]; }
+        else if (streq(a, "--obj") || streq(a, "-c")) { kind = OUT_OBJ; }
+        else if (streq(a, "--so") || streq(a, "--shared")) { kind = OUT_SO; }
+        else if (streq(a, "--flat")) { kind = OUT_FLAT; }
+        else if (streq(a, "--win") || streq(a, "--exe-win")) { kind = OUT_PEEXE; }
+        else if (streq(a, "--dll")) { kind = OUT_PEDLL; }
+        else if (streq(a, "--macho") || streq(a, "--mac")) { kind = OUT_MACHO; }
+        else if (streq(a, "--dylib")) { kind = OUT_DYLIB; }
+        else if (streq(a, "--gui")) { subsys = 2; }
+        else if (streq(a, "--exe")) { kind = OUT_EXE; kind_set = 1; }
+        else if (streq(a, "--base") && i + 1 < argc) { i++; flat_base = parse_num(argv[i]); }
+        else if (streq(a, "--stack") && i + 1 < argc) { i++; flat_stack = parse_num(argv[i]); }
+        else if (streq(a, "--entry") && i + 1 < argc) { i++; flat_entry = argv[i]; }
+        else if (a[0] == '-' && a[1] == 'D' && a[2] != 0) {
+            var j = 2;
+            while (a[j] != 0 && a[j] != '=') { j++; }
+            let nm = intern_n(a + 2, j - 2);
+            pp_define(nm, a[j] == '=' ? a + j + 1 : "1");
+        }
+        else if (a[0] == '-') { usage(); }
+        else { input = a; }
+        i++;
+    }
+    if (input == null) { usage(); }
+    if (output == null) {
+        if (kind == OUT_OBJ) { output = "a.o"; } else if (kind == OUT_SO) { output = "a.so"; } else if (kind == OUT_FLAT) { output = "a.bin"; } else { output = "a.out"; }
+    }
+    if (kind == OUT_EXE && kind_set == 0 && output != null) {      // the extension picks the kind when no flag does
+        if (ends_with(output, ".exe")) { kind = OUT_PEEXE; }
+        else if (ends_with(output, ".dll")) { kind = OUT_PEDLL; }
+        else if (ends_with(output, ".dylib")) { kind = OUT_DYLIB; }
+        else if (ends_with(output, ".macho")) { kind = OUT_MACHO; }
+        else if (ends_with(output, ".so")) { kind = OUT_SO; }
+        else if (ends_with(output, ".o")) { kind = OUT_OBJ; }
+        else if (ends_with(output, ".bin")) { kind = OUT_FLAT; }
+    }
+    parser_init();
+    pp_define("__KCS__", "1");
+    if (kind == OUT_EXE) { pp_define("__LINUX__", "1"); }
+    if (kind == OUT_SO || kind == OUT_OBJ) { pp_define("__LINUX__", "1"); }
+    if (kind == OUT_PEEXE || kind == OUT_PEDLL) { pp_define("__WINDOWS__", "1"); }
+    if (kind == OUT_MACHO || kind == OUT_DYLIB) { pp_define("__MACOS__", "1"); }
+    if (kind == OUT_FLAT) { pp_define("__FLAT__", "1"); }
+    gen_init();
+    if (kind == OUT_PEEXE || kind == OUT_PEDLL) { set_abi(1); }
+    module_init(kind);
+    parse_file(path_join(".", input));
+    register_decls();
+    var start = 0;
+    if (kind == OUT_EXE) { start = emit_start(); }
+    if (kind == OUT_FLAT) { start = emit_flat_start(); }
+    if (kind == OUT_PEEXE) { start = emit_win_start(); }
+    if (kind == OUT_MACHO) { start = emit_start(); }
+    gen_all();
+    if (kind == OUT_EXE) { write_exe(output, start); }
+    else if (kind == OUT_OBJ) { write_obj(output); }
+    else if (kind == OUT_FLAT) { write_flat(output, start); }
+    else if (kind == OUT_PEEXE) { write_pe(output, start, 0, subsys); }
+    else if (kind == OUT_PEDLL) { write_pe(output, 0, 1, subsys); }
+    else if (kind == OUT_MACHO) { write_macho(output, start, 0); }
+    else if (kind == OUT_DYLIB) { write_macho(output, 0, 1); }
+    else { write_so(output); }
+    return 0;
+}

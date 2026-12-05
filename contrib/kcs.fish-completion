@@ -1,0 +1,115 @@
+# fish completion for kcs  (kcs completions fish > ~/.config/fish/completions/kcs.fish)
+complete -c kcs -f
+complete -c kcs -n '__fish_use_subcommand' -a 'build' -d 'compile the project or files'
+complete -c kcs -n '__fish_use_subcommand' -a 'run' -d 'build and run'
+complete -c kcs -n '__fish_use_subcommand' -a 'check' -d 'type-check only'
+complete -c kcs -n '__fish_use_subcommand' -a 'test' -d 'run the test programs'
+complete -c kcs -n '__fish_use_subcommand' -a 'watch' -d 'repeat on file changes'
+complete -c kcs -n '__fish_use_subcommand' -a 'init' -d 'create a project here'
+complete -c kcs -n '__fish_use_subcommand' -a 'new' -d 'create a project directory'
+complete -c kcs -n '__fish_use_subcommand' -a 'clean' -d 'delete build output'
+complete -c kcs -n '__fish_use_subcommand' -a 'doctor' -d 'check the environment'
+complete -c kcs -n '__fish_use_subcommand' -a 'targets' -d 'list targets'
+complete -c kcs -n '__fish_use_subcommand' -a 'explain' -d 'explain an error code'
+complete -c kcs -n '__fish_use_subcommand' -a 'help' -d 'help on a topic'
+complete -c kcs -n '__fish_use_subcommand' -a 'completions' -d 'shell completion script'
+complete -c kcs -n '__fish_use_subcommand' -a 'version' -d 'print the version'
+complete -c kcs -n '__fish_seen_subcommand_from help' -a 'build run check test watch project targets errors optimize warnings'
+complete -c kcs -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
+complete -c kcs -n '__fish_seen_subcommand_from watch' -a 'build run check test'
+complete -c kcs -l release -d 'optimized profile'
+complete -c kcs -l quiet -s q -d 'no progress lines'
+complete -c kcs -l no-cache -d 'always compile'
+complete -c kcs -l target -x -a 'linux windows macos flat riscv32 riscv64 riscv64-elf aarch64 aarch64-elf x86_64-linux-gnu x86_64-w64-mingw32 x86_64-apple-darwin x86_64-unknown-elf ' -d 'target'
+complete -c kcs -o fno-gc-functions
+complete -c kcs -o fgc-functions
+complete -c kcs -o fgc-report
+complete -c kcs -o ffreestanding
+complete -c kcs -o fno-builtin
+complete -c kcs -o nostdlib
+complete -c kcs -l release
+complete -c kcs -l quiet
+complete -c kcs -l cache
+complete -c kcs -l no-cache
+complete -c kcs -s q
+complete -c kcs -o ftime-report
+complete -c kcs -l emit-deps -r
+complete -c kcs -l color -r
+complete -c kcs -l help
+complete -c kcs -l version
+complete -c kcs -o dumpversion
+complete -c kcs -o dumpmachine
+complete -c kcs -s v
+complete -c kcs -s o
+complete -c kcs -s c
+complete -c kcs -s E
+complete -c kcs -o shared
+complete -c kcs -l shared
+complete -c kcs -l obj
+complete -c kcs -l so
+complete -c kcs -l win
+complete -c kcs -l exe-win
+complete -c kcs -l dll
+complete -c kcs -l macho
+complete -c kcs -l mac
+complete -c kcs -l dylib
+complete -c kcs -l flat
+complete -c kcs -l ram
+complete -c kcs -l ram-size
+complete -c kcs -l format -r
+complete -c kcs -o march -r
+complete -c kcs -l exe
+complete -c kcs -l gui
+complete -c kcs -l base
+complete -c kcs -l stack
+complete -c kcs -l entry
+complete -c kcs -s I
+complete -c kcs -s D
+complete -c kcs -s U
+complete -c kcs -o O0
+complete -c kcs -o O1
+complete -c kcs -o O2
+complete -c kcs -o O3
+complete -c kcs -o Os
+complete -c kcs -o mfma
+complete -c kcs -o mno-fma
+complete -c kcs -o mavx2
+complete -c kcs -o mno-avx2
+complete -c kcs -o ftensor-opt
+complete -c kcs -o fno-tensor-opt
+complete -c kcs -o fshrink-wrap
+complete -c kcs -o fno-shrink-wrap
+complete -c kcs -o finline-recursive
+complete -c kcs -o fno-inline-recursive
+complete -c kcs -o march=native
+complete -c kcs -o fno-tree-vectorize
+complete -c kcs -o ftree-vectorize
+complete -c kcs -o fo1-report
+complete -c kcs -s g
+complete -c kcs -s s
+complete -c kcs -s w
+complete -c kcs -o Wall
+complete -c kcs -o Wextra
+complete -c kcs -o Wshadow
+complete -c kcs -o Werror
+complete -c kcs -o fsyntax-only
+complete -c kcs -o fdiagnostics-color=auto
+complete -c kcs -o fdiagnostics-color=always
+complete -c kcs -o fdiagnostics-color=never
+complete -c kcs -o fdiagnostics-format=json
+complete -c kcs -o fdiagnostics-format=text
+complete -c kcs -o fno-diagnostics-hints
+complete -c kcs -o fdiagnostics-hints
+complete -c kcs -s M
+complete -c kcs -o MM
+complete -c kcs -o MD
+complete -c kcs -o MMD
+complete -c kcs -o MF
+complete -c kcs -o MT
+complete -c kcs -o MP
+complete -c kcs -s l
+complete -c kcs -s L
+complete -c kcs -o static
+complete -c kcs -o pie
+complete -c kcs -o pipe
+complete -c kcs -o m64

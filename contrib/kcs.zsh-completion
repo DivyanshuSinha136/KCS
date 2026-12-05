@@ -1,0 +1,24 @@
+#compdef kcs
+# zsh completion for kcs  (kcs completions zsh > ~/.zfunc/_kcs)
+_kcs() {
+    local -a cmds opts targets
+    cmds=(
+        'build:compile the project or files' 'run:build and run' 'check:type-check only' 'test:run the test programs' 'watch:repeat on file changes'
+        'init:create a project here' 'new:create a project directory' 'clean:delete build output' 'doctor:check the environment'
+        'targets:list targets' 'explain:explain an error code' 'help:help on a topic' 'completions:shell completion script' 'version:print the version'
+    )
+    opts=(--help --version --release --quiet --no-cache -fno-gc-functions -fgc-functions -fgc-report -ffreestanding -fno-builtin -nostdlib --release --quiet --cache --no-cache -q -ftime-report --emit-deps= --color= --help --version -dumpversion -dumpmachine -v -o -c -E -shared --shared --obj --so --win --exe-win --dll --macho --mac --dylib --flat --ram --ram-size --format= -march= --exe --gui --base --stack --entry --target -I -D -U -O0 -O1 -O2 -O3 -Os -mfma -mno-fma -mavx2 -mno-avx2 -ftensor-opt -fno-tensor-opt -fshrink-wrap -fno-shrink-wrap -finline-recursive -fno-inline-recursive -march=native -fno-tree-vectorize -ftree-vectorize -fo1-report -g -s -w -Wall -Wextra -Wshadow -Werror -fsyntax-only -fdiagnostics-color=auto -fdiagnostics-color=always -fdiagnostics-color=never -fdiagnostics-format=json -fdiagnostics-format=text -fno-diagnostics-hints -fdiagnostics-hints -M -MM -MD -MMD -MF -MT -MP -l -L -static -pie -pipe -m64 )
+    targets=(linux windows macos flat riscv32 riscv64 riscv64-elf aarch64 aarch64-elf x86_64-linux-gnu x86_64-w64-mingw32 x86_64-apple-darwin x86_64-unknown-elf )
+    case "$words[CURRENT-1]" in
+        --target) _values 'target' $targets; return;;
+        completions) _values 'shell' bash zsh fish; return;;
+        help) _values 'topic' build run check test watch project targets errors optimize warnings; return;;
+        watch) _values 'command' build run check test; return;;
+    esac
+    if (( CURRENT == 2 )); then _describe -t commands 'kcs command' cmds; fi
+    case "$words[CURRENT]" in
+        -*) _describe -t options 'option' opts;;
+        *) _files -g '*.kc';;
+    esac
+}
+_kcs "$@"

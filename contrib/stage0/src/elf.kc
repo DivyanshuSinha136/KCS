@@ -1,0 +1,373 @@
+// elf.kc -- ELF64 x86-64 writers of kcs: static executable, relocatable object, shared library, flat binary.
+// Author: Divyanshu Sinha (MIT License)
+import "gen.kc";
+
+const EXE_BASE = 0x400000;
+var base_text: int;
+var base_ro: int;
+var base_data: int;
+var base_bss: int;
+var flat_base: int;
+
+fn sec_base(sec: int) -> int {
+    if (sec == SEC_TEXT) { return base_text; }
+    if (sec == SEC_RODATA) { return base_ro; }
+    if (sec == SEC_DATA) { return base_data; }
+    return base_bss;
+}
+
+fn eh_ident(b: *Buf, etype: int) {
+    put8(b, 0x7F); put8(b, 'E'); put8(b, 'L'); put8(b, 'F');
+    put8(b, 2); put8(b, 1); put8(b, 1); put8(b, 0);
+    put64(b, 0);
+    put16(b, etype); put16(b, 62); put32(b, 1);
+}
+
+fn phdr(b: *Buf, ptype: int, flags: int, off: int, vaddr: int, filesz: int, memsz: int, align: int) {
+    put32(b, ptype); put32(b, flags);
+    put64(b, off); put64(b, vaddr); put64(b, vaddr);
+    put64(b, filesz); put64(b, memsz); put64(b, align);
+}
+
+/// Patch every relocation whose value is known once the section bases are fixed (static executable / flat binary).
+/// `abs_ok`: ABS64 fields may be filled in directly (fixed load address).
+fn resolve_static_relocs(abs_ok: int) {
+    for (i in 0..reloc_count()) {
+        let r = reloc_at(i);
+        if (r->kind == REL_EXT_CALL || r->kind == REL_EXT_GOT) { die("imports (extern fn) cannot be linked into a static executable"); }
+        let s = sec_base(r->tsec) + r->toff + r->addend;
+        let buf = r->sec == SEC_TEXT ? m_text : m_data;
+        if (r->kind == REL_PC32) { patch32(buf, r->off, s - (sec_base(r->sec) + r->off)); }
+        else {
+            if (abs_ok == 0) { die("internal: absolute relocation"); }
+            patch64(buf, r->off, s);
+        }
+    }
+}
+
+fn write_out(path: *u8, b: *Buf, mode: int) {
+    if (!write_file(path, b, mode)) { die("cannot write the output file"); }
+}
+
+// ------------------------------------------------------------------ static executable (no libc, no loader)
+fn write_exe(path: *u8, start_off: int) {
+    let hdr = 64 + 56 * 3;
+    let t_off = align_up(hdr, 16);
+    let r_off = align_up(t_off + m_text->len, 16);
+    let seg1_end = r_off + m_ro->len;
+    let d_off = align_up(seg1_end, 4096);
+    let bss_off = align_up(d_off + m_data->len, 16);
+    base_text = EXE_BASE + t_off;
+    base_ro = EXE_BASE + r_off;
+    base_data = EXE_BASE + d_off;
+    base_bss = EXE_BASE + bss_off;
+    resolve_static_relocs(1);
+    let o = buf_new();
+    eh_ident(o, 2);
+    put64(o, base_text + start_off);          // entry
+    put64(o, 64); put64(o, 0); put32(o, 0);
+    put16(o, 64); put16(o, 56); put16(o, 3); put16(o, 64); put16(o, 0); put16(o, 0);
+    phdr(o, 1, 5, 0, EXE_BASE, seg1_end, seg1_end, 4096);
+    phdr(o, 1, 6, d_off, EXE_BASE + d_off, m_data->len, bss_off - d_off + m_bss, 4096);
+    phdr(o, 0x6474E551, 6, 0, 0, 0, 0, 16);
+    pad_to(o, 16);
+    put_bytes(o, m_text->p, m_text->len);
+    while (o->len < r_off) { put8(o, 0); }
+    put_bytes(o, m_ro->p, m_ro->len);
+    while (o->len < d_off) { put8(o, 0); }
+    put_bytes(o, m_data->p, m_data->len);
+    write_out(path, o, 493);
+}
+
+// ------------------------------------------------------------------ flat binary (bare metal)
+fn write_flat(path: *u8, entry_off: int) {
+    base_text = flat_base;
+    base_ro = align_up(base_text + m_text->len, 16);
+    base_data = align_up(base_ro + m_ro->len, 4096);
+    base_bss = align_up(base_data + m_data->len, 16);
+    resolve_static_relocs(1);
+    let o = buf_new();
+    put_bytes(o, m_text->p, m_text->len);
+    while (o->len < base_ro - flat_base) { put8(o, 0); }
+    put_bytes(o, m_ro->p, m_ro->len);
+    while (o->len < base_data - flat_base) { put8(o, 0); }
+    put_bytes(o, m_data->p, m_data->len);
+    put_zero(o, align_up(m_bss, 16));              // .bss stored as zeros: nothing has to clear it at boot
+    write_out(path, o, 420);
+}
+
+/// bare-metal entry stub: cli; cld; mov rsp, STACK; call <entry>; hlt loop
+fn emit_flat_start() -> int {
+    let m = map_get(syms, intern(flat_entry)) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("the flat target needs the entry function (default kmain)"); }
+    let at0 = tx->len;
+    xb(0xFA); xb(0xFC);
+    xb(0x48); xb(0xC7); xb(0xC4); xd(flat_stack);
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    xb(0xF4); xb(0xEB); xb(0xFD);
+    return at0;
+}
+
+// ------------------------------------------------------------------ relocatable object (.o)
+fn str_off(tab: *Buf, s: *u8) -> int {
+    let o = tab->len;
+    put_cstr(tab, s);
+    return o;
+}
+
+fn sym_entry(b: *Buf, name: int, info: int, shndx: int, value: int, size: int) {
+    put32(b, name); put8(b, info); put8(b, 0); put16(b, shndx); put64(b, value); put64(b, size);
+}
+
+fn shdr(b: *Buf, name: int, stype: int, flags: int, off: int, size: int, link: int, info: int, align: int, entsize: int) {
+    put32(b, name); put32(b, stype); put64(b, flags); put64(b, 0); put64(b, off); put64(b, size);
+    put32(b, link); put32(b, info); put64(b, align); put64(b, entsize);
+}
+
+fn write_obj(path: *u8) {
+    let strtab = buf_new();
+    put8(strtab, 0);
+    let symtab = buf_new();
+    sym_entry(symtab, 0, 0, 0, 0, 0);
+    for (k in 1..5) { sym_entry(symtab, 0, 3, k, 0, 0); }          // section symbols 1..4
+    var nsyms = 5;
+    // local symbols first, then globals, then imports
+    for (pass in 0..2) {
+        var s = m_syms_head;
+        while (s != null) {
+            if (s->is_ext == 0 && (s->is_static != 0 ? 0 : 1) == pass) {
+                var shn = 1;
+                var typ = 2;
+                if (s->kind == S_GLOBAL) { typ = 1; shn = s->sec == SEC_BSS ? 4 : (s->sec == SEC_DATA ? 3 : 2); }
+                let bind = pass == 0 ? 0 : 1;
+                sym_entry(symtab, str_off(strtab, s->name), (bind << 4) | typ, shn, s->off, s->kind == S_GLOBAL ? s->ty->size : 0);
+                s->sec = s->sec;
+                s->id = s->is_ext == 0 ? nsyms : s->id;
+                nsyms++;
+            }
+            s = s->next;
+        }
+        if (pass == 0) { }
+    }
+    var first_global = 5;
+    {
+        var s = m_syms_head;
+        while (s != null) { if (s->is_ext == 0 && s->is_static != 0) { first_global++; } s = s->next; }
+    }
+    // imports: symbol index recorded in `off` of a parallel array
+    var ext_idx: int[1024];
+    for (i in 0..m_nexts) {
+        let e = ext_list[i] as *Sym;
+        sym_entry(symtab, str_off(strtab, e->name), 0x10, 0, 0, 0);
+        ext_idx[i] = nsyms;
+        nsyms++;
+    }
+    // relocation tables
+    let rela_t = buf_new();
+    let rela_d = buf_new();
+    for (i in 0..reloc_count()) {
+        let r = reloc_at(i);
+        let out = r->sec == SEC_TEXT ? rela_t : rela_d;
+        put64(out, r->off);
+        if (r->kind == REL_PC32) { put64(out, (r->tsec << 32) | 2); put64(out, r->toff + r->addend); }
+        else if (r->kind == REL_ABS64) { put64(out, (r->tsec << 32) | 1); put64(out, r->toff + r->addend); }
+        else if (r->kind == REL_EXT_CALL) { put64(out, (ext_idx[r->ext->id - 1] << 32) | 4); put64(out, r->addend); }
+        else { die("internal: unexpected relocation kind in an object file"); }
+    }
+    let shstr = buf_new();
+    put8(shstr, 0);
+    let n_text = str_off(shstr, ".text");
+    let n_ro = str_off(shstr, ".rodata");
+    let n_data = str_off(shstr, ".data");
+    let n_bss = str_off(shstr, ".bss");
+    let n_rt = str_off(shstr, ".rela.text");
+    let n_rd = str_off(shstr, ".rela.data");
+    let n_sym = str_off(shstr, ".symtab");
+    let n_str = str_off(shstr, ".strtab");
+    let n_shs = str_off(shstr, ".shstrtab");
+    let n_note = str_off(shstr, ".note.GNU-stack");
+    let o = buf_new();
+    eh_ident(o, 1);
+    put64(o, 0); put64(o, 0); put64(o, 0);                // entry, phoff, shoff (patched)
+    put32(o, 0);
+    put16(o, 64); put16(o, 0); put16(o, 0); put16(o, 64); put16(o, 11); put16(o, 9);
+    let off_text = o->len; put_bytes(o, m_text->p, m_text->len); pad_to(o, 16);
+    let off_ro = o->len; put_bytes(o, m_ro->p, m_ro->len); pad_to(o, 16);
+    let off_data = o->len; put_bytes(o, m_data->p, m_data->len); pad_to(o, 16);
+    let off_rt = o->len; put_bytes(o, rela_t->p, rela_t->len);
+    let off_rd = o->len; put_bytes(o, rela_d->p, rela_d->len);
+    let off_sym = o->len; put_bytes(o, symtab->p, symtab->len);
+    let off_str = o->len; put_bytes(o, strtab->p, strtab->len);
+    let off_shs = o->len; put_bytes(o, shstr->p, shstr->len);
+    pad_to(o, 8);
+    let shoff = o->len;
+    patch64(o, 40, shoff);
+    shdr(o, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    shdr(o, n_text, 1, 6, off_text, m_text->len, 0, 0, 16, 0);
+    shdr(o, n_ro, 1, 2, off_ro, m_ro->len, 0, 0, 16, 0);
+    shdr(o, n_data, 1, 3, off_data, m_data->len, 0, 0, 16, 0);
+    shdr(o, n_bss, 8, 3, off_data + m_data->len, m_bss, 0, 0, 16, 0);
+    shdr(o, n_rt, 4, 0x40, off_rt, rela_t->len, 7, 1, 8, 24);
+    shdr(o, n_rd, 4, 0x40, off_rd, rela_d->len, 7, 3, 8, 24);
+    shdr(o, n_sym, 2, 0, off_sym, symtab->len, 8, first_global, 8, 24);
+    shdr(o, n_str, 3, 0, off_str, strtab->len, 0, 0, 1, 0);
+    shdr(o, n_shs, 3, 0, off_shs, shstr->len, 0, 0, 1, 0);
+    shdr(o, n_note, 1, 0, 0, 0, 0, 0, 1, 0);
+    write_out(path, o, 420);
+}
+
+// ------------------------------------------------------------------ shared library (.so)
+fn elf_hash(name: *u8) -> int {
+    var h = 0;
+    var i = 0;
+    while (name[i] != 0) {
+        h = ((h << 4) + name[i]) & 0xFFFFFFFF;
+        let g = h & 0xF0000000;
+        if (g != 0) { h = h ^ (g >> 24); }
+        h = h & (0xFFFFFFFF ^ g);
+        i++;
+    }
+    return h;
+}
+
+fn write_so(path: *u8) {
+    // ---- dynamic symbols: 0 = null, then imports, then exports
+    let dynstr = buf_new();
+    put8(dynstr, 0);
+    var nexp = 0;
+    var s = m_syms_head;
+    while (s != null) { if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) { nexp++; } s = s->next; }
+    let nsyms = 1 + m_nexts + nexp;
+    let dynsym_name = alloc(nsyms * 8) as *int;
+    var syms_ptr: int[1];
+    var k = 1;
+    for (i in 0..m_nexts) { let e = ext_list[i] as *Sym; dynsym_name[k] = str_off(dynstr, e->name); k++; }
+    var exp_syms = alloc(nexp * 8) as *int;
+    var ei = 0;
+    s = m_syms_head;
+    while (s != null) {
+        if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) {
+            dynsym_name[k] = str_off(dynstr, s->name);
+            exp_syms[ei] = s as int;
+            ei++; k++;
+        }
+        s = s->next;
+    }
+    // needed libraries
+    let nlibs_max = m_nexts + 1;
+    let needed = alloc(nlibs_max * 8) as *int;
+    let needed_names = alloc(nlibs_max * 8) as *int;
+    var nneeded = 0;
+    for (i in 0..m_nexts) {
+        let e = ext_list[i] as *Sym;
+        var lib = e->lib;
+        if (lib == null) { lib = "libc.so.6"; }
+        var seen = false;
+        for (j in 0..nneeded) { if (streq(needed_names[j] as *u8, lib)) { seen = true; } }
+        if (!seen) { needed[nneeded] = str_off(dynstr, lib); needed_names[nneeded] = lib as int; nneeded++; }
+    }
+    // (needed[] holds dynstr offsets)
+    var nrelative = 0;
+    for (i in 0..reloc_count()) { if (reloc_at(i)->kind == REL_ABS64) { nrelative++; } }
+    let nbucket = nsyms / 2 + 1;
+    let hash_size = 4 * (2 + nbucket + nsyms);
+    let nrela = nrelative + m_nexts;
+    let ndyn = nneeded + 9;
+    let hdr = 64 + 56 * 4;
+    let hash_off = align_up(hdr, 8);
+    let dynsym_off = align_up(hash_off + hash_size, 8);
+    let dynstr_off = dynsym_off + 24 * nsyms;
+    let rela_off = align_up(dynstr_off + dynstr->len, 8);
+    let t_off = align_up(rela_off + 24 * nrela, 16);
+    let r_off = align_up(t_off + m_text->len, 16);
+    let seg1_end = r_off + m_ro->len;
+    let dyn_off = align_up(seg1_end, 4096);
+    let got_off = dyn_off + 16 * ndyn;
+    let d_off = align_up(got_off + 8 * m_nexts, 16);
+    let bss_off = align_up(d_off + m_data->len, 16);
+    base_text = t_off; base_ro = r_off; base_data = d_off; base_bss = bss_off;
+    // ---- relocations
+    let rela = buf_new();
+    for (i in 0..reloc_count()) {
+        let r = reloc_at(i);
+        if (r->kind == REL_ABS64) {
+            let v = sec_base(r->tsec) + r->toff + r->addend;
+            patch64(m_data, r->off, v);
+            put64(rela, base_data + r->off); put64(rela, 8); put64(rela, v);
+        } else if (r->kind == REL_EXT_GOT) {
+            let slot = got_off + 8 * (r->ext->id - 1);
+            patch32(m_text, r->off, slot + r->addend - (base_text + r->off));
+        } else if (r->kind == REL_PC32) {
+            let v = sec_base(r->tsec) + r->toff + r->addend;
+            let buf = r->sec == SEC_TEXT ? m_text : m_data;
+            patch32(buf, r->off, v - (sec_base(r->sec) + r->off));
+        } else { die("internal: relocation kind not valid in a shared library"); }
+    }
+    for (i in 0..m_nexts) {                                   // GLOB_DAT for each import
+        let e = ext_list[i] as *Sym;
+        put64(rela, got_off + 8 * i); put64(rela, ((i + 1) << 32) | 6); put64(rela, 0);
+    }
+    // ---- symbol table and hash
+    let symtab = buf_new();
+    sym_entry(symtab, 0, 0, 0, 0, 0);
+    for (i in 0..m_nexts) { sym_entry(symtab, dynsym_name[1 + i], 0x10, 0, 0, 0); }
+    for (i in 0..nexp) {
+        let e = exp_syms[i] as *Sym;
+        var typ = 2;
+        var addr = base_text + e->off;
+        var size = 0;
+        if (e->kind == S_GLOBAL) { typ = 1; addr = sec_base(e->sec) + e->off; size = e->ty->size; }
+        sym_entry(symtab, dynsym_name[1 + m_nexts + i], 0x10 | typ, 1, addr, size);
+    }
+    let hash = buf_new();
+    put32(hash, nbucket); put32(hash, nsyms);
+    let buckets = alloc(nbucket * 8) as *int;
+    let chains = alloc(nsyms * 8) as *int;
+    for (i in 1..nsyms) {
+        // the name of symbol i lives in dynstr at dynsym_name[i]
+        let h = elf_hash(dynstr->p + dynsym_name[i]) % nbucket;
+        chains[i] = buckets[h];
+        buckets[h] = i;
+    }
+    for (i in 0..nbucket) { put32(hash, buckets[i]); }
+    for (i in 0..nsyms) { put32(hash, chains[i]); }
+    // ---- dynamic section
+    let dyn = buf_new();
+    for (i in 0..nneeded) { put64(dyn, 1); put64(dyn, needed[i]); }
+    put64(dyn, 4); put64(dyn, hash_off);
+    put64(dyn, 5); put64(dyn, dynstr_off);
+    put64(dyn, 6); put64(dyn, dynsym_off);
+    put64(dyn, 10); put64(dyn, dynstr->len);
+    put64(dyn, 11); put64(dyn, 24);
+    put64(dyn, 7); put64(dyn, rela_off);
+    put64(dyn, 8); put64(dyn, 24 * nrela);
+    put64(dyn, 9); put64(dyn, 24);
+    put64(dyn, 0); put64(dyn, 0);
+    // ---- file
+    let o = buf_new();
+    eh_ident(o, 3);
+    put64(o, 0); put64(o, 64); put64(o, 0); put32(o, 0);
+    put16(o, 64); put16(o, 56); put16(o, 4); put16(o, 64); put16(o, 0); put16(o, 0);
+    phdr(o, 1, 5, 0, 0, seg1_end, seg1_end, 4096);
+    phdr(o, 1, 6, dyn_off, dyn_off, d_off + m_data->len - dyn_off, bss_off + m_bss - dyn_off, 4096);
+    phdr(o, 2, 6, dyn_off, dyn_off, dyn->len, dyn->len, 8);
+    phdr(o, 0x6474E551, 6, 0, 0, 0, 0, 16);
+    while (o->len < hash_off) { put8(o, 0); }
+    put_bytes(o, hash->p, hash->len);
+    while (o->len < dynsym_off) { put8(o, 0); }
+    put_bytes(o, symtab->p, symtab->len);
+    put_bytes(o, dynstr->p, dynstr->len);
+    while (o->len < rela_off) { put8(o, 0); }
+    put_bytes(o, rela->p, rela->len);
+    while (o->len < t_off) { put8(o, 0); }
+    put_bytes(o, m_text->p, m_text->len);
+    while (o->len < r_off) { put8(o, 0); }
+    put_bytes(o, m_ro->p, m_ro->len);
+    while (o->len < dyn_off) { put8(o, 0); }
+    put_bytes(o, dyn->p, dyn->len);
+    put_zero(o, 8 * m_nexts);
+    while (o->len < d_off) { put8(o, 0); }
+    put_bytes(o, m_data->p, m_data->len);
+    write_out(path, o, 493);
+}
