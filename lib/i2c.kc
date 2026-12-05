@@ -1,0 +1,292 @@
+// i2c.kc -- I2C master: a bit-banged driver for any two GPIO pins and a driver for the OpenCores I2C controller (SiFive FE310 / FU540 and
+// many FPGA SoCs).   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "i2c.kc";
+// Both drivers return 0 on success or a negative error code. Addresses are 7-bit (10-bit: the *10 functions).
+import "hal.kc";
+
+const I2C_OK = 0;
+const I2C_ERR_NACK = -1;          // the device did not acknowledge
+const I2C_ERR_TIMEOUT = -2;       // the clock was held low too long (clock stretching) or the controller did not finish
+const I2C_ERR_ARB = -3;           // arbitration lost / SDA stuck low
+
+// ------------------------------------------------------------------ bit-banged master
+struct I2cBus { sda: int, scl: int, half_us: int, stretch_tries: int }
+
+/// both lines are open-drain: they are only ever driven low or released
+fn i2c_init(b: *I2cBus, sda: int, scl: int, half_us: int) {
+    b->sda = sda; b->scl = scl; b->half_us = half_us; b->stretch_tries = 1000;
+    hal_pin_release(sda); hal_pin_release(scl);
+}
+fn i2c_wait(b: *I2cBus) { hal_delay_us(b->half_us); }
+/// release SCL and wait until it is really high (a slave may stretch the clock)
+fn i2c_scl_high(b: *I2cBus) -> int {
+    hal_pin_release(b->scl);
+    var n = 0;
+    while (hal_pin_read(b->scl) == 0) { n++; if (n > b->stretch_tries) { return I2C_ERR_TIMEOUT; } hal_delay_us(1); }
+    return I2C_OK;
+}
+fn i2c_scl_low(b: *I2cBus) { hal_pin_low(b->scl); }
+fn i2c_sda_high(b: *I2cBus) { hal_pin_release(b->sda); }
+fn i2c_sda_low(b: *I2cBus) { hal_pin_low(b->sda); }
+
+fn i2c_start(b: *I2cBus) -> int {
+    i2c_sda_high(b);
+    let r = i2c_scl_high(b);
+    if (r != I2C_OK) { return r; }
+    i2c_wait(b);
+    if (hal_pin_read(b->sda) == 0) { return I2C_ERR_ARB; }            // someone holds the bus
+    i2c_sda_low(b); i2c_wait(b);
+    i2c_scl_low(b); i2c_wait(b);
+    return I2C_OK;
+}
+/// a repeated START (no STOP in between)
+fn i2c_restart(b: *I2cBus) -> int {
+    i2c_sda_high(b); i2c_wait(b);
+    let r = i2c_scl_high(b);
+    if (r != I2C_OK) { return r; }
+    i2c_wait(b);
+    i2c_sda_low(b); i2c_wait(b);
+    i2c_scl_low(b); i2c_wait(b);
+    return I2C_OK;
+}
+fn i2c_stop(b: *I2cBus) {
+    i2c_sda_low(b); i2c_wait(b);
+    i2c_scl_high(b); i2c_wait(b);
+    i2c_sda_high(b); i2c_wait(b);
+}
+/// clock one bit out; returns the error of a stretched clock, if any
+fn i2c_put_bit(b: *I2cBus, bit: int) -> int {
+    if (bit != 0) { i2c_sda_high(b); } else { i2c_sda_low(b); }
+    i2c_wait(b);
+    let r = i2c_scl_high(b);
+    if (r != I2C_OK) { return r; }
+    i2c_wait(b);
+    if (bit != 0 && hal_pin_read(b->sda) == 0) { return I2C_ERR_ARB; }     // we released SDA but it is low: another master won
+    i2c_scl_low(b);
+    return I2C_OK;
+}
+fn i2c_get_bit(b: *I2cBus) -> int {
+    i2c_sda_high(b); i2c_wait(b);
+    if (i2c_scl_high(b) != I2C_OK) { return -1; }
+    i2c_wait(b);
+    let v = hal_pin_read(b->sda);
+    i2c_scl_low(b);
+    return v;
+}
+/// send a byte (MSB first); returns I2C_OK when the device acknowledged, I2C_ERR_NACK when not
+fn i2c_write_byte(b: *I2cBus, v: int) -> int {
+    for (i in 0..8) {
+        let r = i2c_put_bit(b, (v >> (7 - i)) & 1);
+        if (r != I2C_OK) { return r; }
+    }
+    let ack = i2c_get_bit(b);
+    if (ack < 0) { return I2C_ERR_TIMEOUT; }
+    return ack == 0 ? I2C_OK : I2C_ERR_NACK;
+}
+/// receive a byte; `ack` = 1 acknowledges it (more bytes follow), 0 sends NACK (the last byte)
+fn i2c_read_byte(b: *I2cBus, ack: int) -> int {
+    var v = 0;
+    for (i in 0..8) {
+        let bit = i2c_get_bit(b);
+        if (bit < 0) { return I2C_ERR_TIMEOUT; }
+        v = (v << 1) | bit;
+    }
+    i2c_put_bit(b, ack != 0 ? 0 : 1);
+    return v;
+}
+
+/// START + address byte: rw = 0 write, 1 read
+fn i2c_address(b: *I2cBus, addr: int, rw: int, restart: bool) -> int {
+    let r = restart ? i2c_restart(b) : i2c_start(b);
+    if (r != I2C_OK) { return r; }
+    let a = i2c_write_byte(b, (addr << 1) | rw);
+    if (a != I2C_OK) { i2c_stop(b); }
+    return a;
+}
+/// is there a device at `addr`?
+fn i2c_probe(b: *I2cBus, addr: int) -> bool {
+    let r = i2c_address(b, addr, 0, false);
+    if (r == I2C_OK) { i2c_stop(b); return true; }
+    return false;
+}
+/// write n bytes; `stop` = false keeps the bus for a repeated START
+fn i2c_write(b: *I2cBus, addr: int, buf: *u8, n: int, stop: bool) -> int {
+    var r = i2c_address(b, addr, 0, false);
+    if (r != I2C_OK) { return r; }
+    for (i in 0..n) {
+        r = i2c_write_byte(b, buf[i]);
+        if (r != I2C_OK) { i2c_stop(b); return r; }
+    }
+    if (stop) { i2c_stop(b); }
+    return I2C_OK;
+}
+/// read n bytes (the last one is NACKed as the protocol demands)
+fn i2c_read(b: *I2cBus, addr: int, buf: *u8, n: int, restart: bool) -> int {
+    let r = i2c_address(b, addr, 1, restart);
+    if (r != I2C_OK) { return r; }
+    for (i in 0..n) {
+        let v = i2c_read_byte(b, i < n - 1 ? 1 : 0);
+        if (v < 0) { i2c_stop(b); return v; }
+        buf[i] = v as u8;
+    }
+    i2c_stop(b);
+    return I2C_OK;
+}
+/// write wn bytes, repeated START, read rn bytes: the usual "set the register pointer, then read" transaction
+fn i2c_write_read(b: *I2cBus, addr: int, wbuf: *u8, wn: int, rbuf: *u8, rn: int) -> int {
+    let r = i2c_write(b, addr, wbuf, wn, false);
+    if (r != I2C_OK) { return r; }
+    return i2c_read(b, addr, rbuf, rn, true);
+}
+fn i2c_reg_write8(b: *I2cBus, addr: int, reg: int, val: int) -> int {
+    var t: u8[2]; t[0] = reg as u8; t[1] = val as u8;
+    return i2c_write(b, addr, &t[0], 2, true);
+}
+fn i2c_reg_read8(b: *I2cBus, addr: int, reg: int) -> int {
+    var r: u8[1]; var t: u8[1]; t[0] = reg as u8;
+    let e = i2c_write_read(b, addr, &t[0], 1, &r[0], 1);
+    return e != I2C_OK ? e : (r[0] as int);
+}
+fn i2c_reg_read(b: *I2cBus, addr: int, reg: int, buf: *u8, n: int) -> int {
+    var t: u8[1]; t[0] = reg as u8;
+    return i2c_write_read(b, addr, &t[0], 1, buf, n);
+}
+/// 16-bit register / memory address (EEPROMs above 2 Kbit)
+fn i2c_reg16_write(b: *I2cBus, addr: int, reg: int, buf: *u8, n: int) -> int {
+    var r = i2c_address(b, addr, 0, false);
+    if (r != I2C_OK) { return r; }
+    r = i2c_write_byte(b, (reg >> 8) & 255);
+    if (r == I2C_OK) { r = i2c_write_byte(b, reg & 255); }
+    var i = 0;
+    while (r == I2C_OK && i < n) { r = i2c_write_byte(b, buf[i]); i++; }
+    i2c_stop(b);
+    return r;
+}
+fn i2c_reg16_read(b: *I2cBus, addr: int, reg: int, buf: *u8, n: int) -> int {
+    var t: u8[2]; t[0] = ((reg >> 8) & 255) as u8; t[1] = (reg & 255) as u8;
+    return i2c_write_read(b, addr, &t[0], 2, buf, n);
+}
+/// 10-bit addressing: 11110 A9 A8 0/1 first byte, then A7..A0
+fn i2c_write10(b: *I2cBus, addr10: int, buf: *u8, n: int) -> int {
+    var r = i2c_start(b);
+    if (r != I2C_OK) { return r; }
+    r = i2c_write_byte(b, 0xF0 | (((addr10 >> 8) & 3) << 1));
+    if (r == I2C_OK) { r = i2c_write_byte(b, addr10 & 255); }
+    var i = 0;
+    while (r == I2C_OK && i < n) { r = i2c_write_byte(b, buf[i]); i++; }
+    i2c_stop(b);
+    return r;
+}
+fn i2c_read10(b: *I2cBus, addr10: int, buf: *u8, n: int) -> int {
+    var r = i2c_start(b);
+    if (r != I2C_OK) { return r; }
+    r = i2c_write_byte(b, 0xF0 | (((addr10 >> 8) & 3) << 1));
+    if (r == I2C_OK) { r = i2c_write_byte(b, addr10 & 255); }
+    if (r == I2C_OK) { r = i2c_restart(b); }
+    if (r == I2C_OK) { r = i2c_write_byte(b, 0xF1 | (((addr10 >> 8) & 3) << 1)); }
+    if (r != I2C_OK) { i2c_stop(b); return r; }
+    for (i in 0..n) {
+        let v = i2c_read_byte(b, i < n - 1 ? 1 : 0);
+        if (v < 0) { i2c_stop(b); return v; }
+        buf[i] = v as u8;
+    }
+    i2c_stop(b);
+    return I2C_OK;
+}
+/// probe every 7-bit address 0x08..0x77; the addresses found go into `found`, the count is returned
+fn i2c_scan(b: *I2cBus, found: *u8, max: int) -> int {
+    var n = 0;
+    for (a in 8..120) { if (i2c_probe(b, a) && n < max) { found[n] = a as u8; n++; } }
+    return n;
+}
+/// free a bus held by a confused slave: up to 9 clock pulses until SDA is released, then STOP
+fn i2c_recover(b: *I2cBus) -> bool {
+    i2c_sda_high(b);
+    var k = 0;
+    while (k < 9 && hal_pin_read(b->sda) == 0) { i2c_scl_low(b); i2c_wait(b); hal_pin_release(b->scl); i2c_wait(b); k++; }
+    i2c_stop(b);
+    return hal_pin_read(b->sda) != 0;
+}
+/// SMBus packet error code: CRC-8 (x^8 + x^2 + x + 1) over the bytes of the message
+fn smbus_pec(crc: int, p: *u8, n: int) -> int {
+    var c = crc & 255;
+    for (i in 0..n) {
+        c = c ^ (p[i] as int);
+        for (k in 0..8) { if ((c & 0x80) != 0) { c = ((c << 1) ^ 0x07) & 255; } else { c = (c << 1) & 255; } }
+    }
+    return c;
+}
+
+// ------------------------------------------------------------------ OpenCores I2C controller (registers 4 bytes apart; set the stride for 1-byte maps)
+const OCI2C_CTR_EN = 0x80;
+const OCI2C_CR_STA = 0x80;
+const OCI2C_CR_STO = 0x40;
+const OCI2C_CR_RD = 0x20;
+const OCI2C_CR_WR = 0x10;
+const OCI2C_CR_NACK = 0x08;       // send NACK for the byte being read
+const OCI2C_CR_IACK = 0x01;
+const OCI2C_SR_RXNACK = 0x80;     // the last byte was NOT acknowledged
+const OCI2C_SR_BUSY = 0x40;
+const OCI2C_SR_AL = 0x20;         // arbitration lost
+const OCI2C_SR_TIP = 0x02;        // transfer in progress
+const OCI2C_SR_IF = 0x01;
+
+var oci2c_stride: int = 4;
+
+fn oci2c_r(base: int, idx: int) -> int { return mmio_r32(base + idx * oci2c_stride) & 255; }
+fn oci2c_w(base: int, idx: int, v: int) { mmio_w32(base + idx * oci2c_stride, v); }
+
+/// prescaler = system clock / (5 * SCL) - 1, then enable the core
+fn oci2c_init(base: int, sys_hz: int, scl_hz: int) {
+    let pre = sys_hz / (5 * scl_hz) - 1;
+    oci2c_w(base, 2, 0);                              // disable while the prescaler changes
+    oci2c_w(base, 0, pre & 255);
+    oci2c_w(base, 1, (pre >> 8) & 255);
+    oci2c_w(base, 2, OCI2C_CTR_EN);
+}
+fn oci2c_wait(base: int) -> int {
+    var n = 0;
+    while ((oci2c_r(base, 4) & OCI2C_SR_TIP) != 0) { n++; if (n > 100000) { return I2C_ERR_TIMEOUT; } }
+    if ((oci2c_r(base, 4) & OCI2C_SR_AL) != 0) { return I2C_ERR_ARB; }
+    return I2C_OK;
+}
+/// one byte through the TX register with the given command bits; returns an error or whether it was acknowledged
+fn oci2c_byte(base: int, v: int, cmd: int) -> int {
+    oci2c_w(base, 3, v);
+    oci2c_w(base, 4, cmd | OCI2C_CR_WR | OCI2C_CR_IACK);
+    let r = oci2c_wait(base);
+    if (r != I2C_OK) { return r; }
+    return (oci2c_r(base, 4) & OCI2C_SR_RXNACK) != 0 ? I2C_ERR_NACK : I2C_OK;
+}
+fn oci2c_write(base: int, addr: int, buf: *u8, n: int, stop: bool) -> int {
+    var r = oci2c_byte(base, addr << 1, OCI2C_CR_STA);
+    if (r != I2C_OK) { oci2c_w(base, 4, OCI2C_CR_STO); return r; }
+    for (i in 0..n) {
+        let last = (i == n - 1) && stop;
+        r = oci2c_byte(base, buf[i], last ? OCI2C_CR_STO : 0);
+        if (r != I2C_OK) { oci2c_w(base, 4, OCI2C_CR_STO); return r; }
+    }
+    if (n == 0 || !stop) { if (n == 0) { oci2c_w(base, 4, OCI2C_CR_STO); } }
+    return I2C_OK;
+}
+fn oci2c_read(base: int, addr: int, buf: *u8, n: int) -> int {
+    var r = oci2c_byte(base, (addr << 1) | 1, OCI2C_CR_STA);
+    if (r != I2C_OK) { oci2c_w(base, 4, OCI2C_CR_STO); return r; }
+    for (i in 0..n) {
+        let last = i == n - 1;
+        oci2c_w(base, 4, OCI2C_CR_RD | OCI2C_CR_IACK | (last ? (OCI2C_CR_NACK | OCI2C_CR_STO) : 0));
+        r = oci2c_wait(base);
+        if (r != I2C_OK) { oci2c_w(base, 4, OCI2C_CR_STO); return r; }
+        buf[i] = oci2c_r(base, 3) as u8;
+    }
+    return I2C_OK;
+}
+fn oci2c_write_read(base: int, addr: int, wbuf: *u8, wn: int, rbuf: *u8, rn: int) -> int {
+    let r = oci2c_write(base, addr, wbuf, wn, false);
+    if (r != I2C_OK) { return r; }
+    return oci2c_read(base, addr, rbuf, rn);
+}
+fn oci2c_probe(base: int, addr: int) -> bool {
+    let r = oci2c_byte(base, addr << 1, OCI2C_CR_STA | OCI2C_CR_STO);
+    return r == I2C_OK;
+}

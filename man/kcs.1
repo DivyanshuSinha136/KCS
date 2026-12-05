@@ -1,0 +1,206 @@
+.TH KCS 1 "2026" "kcs 2.5.0" "KingCobra Compiler Suite"
+.SH NAME
+kcs \- the self-hosted KingCobra compiler
+.SH SYNOPSIS
+.B kcs
+[\fIoptions\fR] \fIfile\fR...
+.br
+.B kcs
+\fIcommand\fR [\fIoptions\fR]
+.SH DESCRIPTION
+.B kcs
+compiles KingCobra source files directly to machine code for x86-64 Linux, Windows, macOS and bare metal.
+It is written in KingCobra and compiles itself; it needs no C library, assembler or linker.
+Several input files are compiled together as one program.
+.SH COMMANDS
+.TP
+.B build \fR[\fB\-\-release\fR] [\fIfile\fR...]
+Build the project described by \fIkcs.toml\fR (found in the current directory or a parent) into \fIbuild/<profile>/<name>\fR, or compile the given files.
+.TP
+.B run \fR[\fIfile\fR...] [\fB\-\-\fR \fIargs\fR...]
+Build and run. The exit status is the program's. Results are cached.
+.TP
+.B check
+Parse and type-check with \fB\-Wall\fR; write nothing.
+.TP
+.B test \fR[\fIdir\fR|\fIfile\fR|\fIfilter\fR...]
+Compile and run each test program (\fItests/*.kc\fR containing \fBfn main\fR); a test passes when main returns 0.
+.TP
+.B watch \fR[build|run|check|test]
+Repeat the command when a source file it used changes.
+.TP
+.B init\fR, \fBnew\fR \fIname\fR, \fBclean\fR
+Create a project in the current directory / a new directory; delete the build directory.
+.TP
+.B install\fR [\fIdir\fR] [\fB\-\-no\-default\fR]
+Install the package in \fIdir\fR (a kcs.toml with [package] name and version) into the package store, next to its other versions; it becomes the default version.
+.TP
+.B uninstall \fIname\fR[@\fIversion\fR], \fBuse \fIname\fR@\fIversion\fR, \fBlist\fR, \fBpaths
+Remove one version or all of a package; choose the default version; list the installed packages; show where \fBimport\fR looks. \fBinstall\fR also takes a git repository (\fIhost/user/repo@version\fR) or a registry package name.
+.TP
+.B add \fIrepo@version|name\fR, \fBremove \fIname\fR, \fBupdate\fR [\fIname\fR], \fBfetch\fR, \fBvendor\fR, \fBverify\fR, \fBtree\fR, \fBpatch
+Manage the [dependencies] of a project: kcs.toml names git repositories, registry packages or local paths, kcs.lock pins every package by commit and SHA-256 content hash, vendor/ makes builds offline, [patch] replaces a dependency by a local directory (see \fBkcs help dependencies\fR).
+.TP
+.B get \fIurl\fR [\fB\-o\fR \fIfile\fR]
+Download with the built-in HTTP/HTTPS client (TLS 1.3, certificates checked against the system roots or \fBKCS_CA_FILE\fR).
+.TP
+.B publish\fR [\fB\-\-push\fR] [\fB\-\-registry\fR \fIdir\fR], \fBsearch\fR [\fIterm\fR], \fByank \fIname\fR@\fIversion\fR, \fBhash \fIfile|dir
+Tag and register a package, search a registry, yank a version, print the SHA-256 of a file or the package hash of a directory.
+.TP
+.B doctor\fR, \fBtargets
+Check the environment; list the targets.
+.TP
+.B explain \fR[\fIcode\fR]
+Explain an error code such as KC0201 (without a code: list them).
+.TP
+.B completions bash\fR|\fBzsh\fR|\fBfish
+Print a shell completion script.
+.TP
+.B help \fR[\fItopic\fR]\fB, version
+Help; version.
+.SS Options of the commands
+.TP
+.B \-\-release
+Release profile (\-O1, no symbols). The default profile is debug (\-O0 \-g).
+.TP
+.BR \-q ", " \-\-quiet
+No progress lines.
+.TP
+.B \-\-no\-cache\fR, \fB\-\-cache
+Turn the build cache off / on.
+.TP
+.B \-ftime\-report
+Time per phase.
+.TP
+.B \-fdiagnostics\-format=json
+One JSON object per diagnostic on stderr.
+.TP
+.B \-fno\-diagnostics\-hints
+Hide the "= help:" lines.
+.SH ENVIRONMENT
+.TP
+.B KCS_FLAGS
+Default options placed before the command line.
+.TP
+.B KCS_CACHE_DIR
+Directory of the build cache.
+.TP
+.BR NO_COLOR ", " TMPDIR ", " XDG_CACHE_HOME
+Honoured.
+.SH OUTPUT OPTIONS
+.TP
+.BI \-o " file"
+Write the output to \fIfile\fR. Without it: \fIa.out\fR, or \fIa.exe\fR/\fIa.dll\fR/\fIa.so\fR/\fIa.dylib\fR/\fIa.bin\fR by kind; with \fB\-c\fR the input's name with \fB.o\fR.
+.TP
+.B \-c
+Produce an ELF relocatable object (Linux target only).
+.TP
+.B \-shared
+Produce a shared library: .so (Linux), .dll (Windows), .dylib (macOS).
+.TP
+.BI \-\-target= target
+\fBlinux\fR, \fBwindows\fR, \fBmacos\fR, \fBflat\fR, or a triple (x86_64-linux-gnu, x86_64-w64-mingw32, x86_64-apple-darwin, x86_64-unknown-elf). The default is the host.
+When no option decides it, the extension of \fB\-o\fR does (.exe .dll .so .o .dylib .bin).
+Older spellings remain: \-\-win \-\-dll \-\-macho \-\-dylib \-\-so \-\-obj \-\-flat \-\-exe.
+.TP
+.B \-E
+Preprocess only: print the token stream.
+.TP
+.B \-fsyntax\-only
+Parse and type-check without writing output.
+.SH PREPROCESSOR AND IMPORTS
+.TP
+.BI \-D name [= value ]
+Define a macro (default value 1). \fB\-U\fIname\fR undefines one. __KCS__ and one of __LINUX__ __WINDOWS__ __MACOS__ __FLAT__ are predefined.
+.TP
+.BI \-I " dir"
+Add \fIdir\fR to the search path for \fBimport\fR and \fB#include\fR (the importing file's directory is searched first, then \fB\-I\fR, \fBKCS_PATH\fR, the installed packages and the standard library; \fBkcs paths\fR shows the order).
+.TP
+.B \-M, \-MM
+Print a Makefile dependency rule and stop. \fB\-MD\fR/\fB\-MMD\fR write it to \fIoutput\fB.d\fR while compiling; \fB\-MF\fR \fIfile\fR, \fB\-MT\fR \fIname\fR and \fB\-MP\fR adjust it.
+.SH OPTIMIZATION AND DEBUGGING
+.TP
+.B \-fgc\-functions\fR, \fB\-fno\-gc\-functions\fR, \fB\-fgc\-report
+Executables (Linux, Windows, macOS) do not contain functions that \fBmain\fR cannot reach (default on); every function is still checked. \fBfnaddr\fR counts as a use. Shared libraries, objects and flat or bare-metal images are never pruned. \fB\-fgc\-report\fR lists what was removed.
+.TP
+.B \-O0
+No optimization. \fB\-O2 \-O3 \-Os\fR select the stock optimizing level, which is the default.
+.TP
+.B \-O1
+The register-allocating optimizer (virtual registers, linear scan, cmov, LICM, SSE2 vectorization). Functions it cannot handle keep the stock code.
+.TP
+.B \-mfma, \-march=native
+Allow fused multiply-add with \-O1.
+.TP
+.B \-mavx2, \-mno\-avx2
+With \-O1, vectorize with 256-bit AVX2 (4 or 8 lanes, unrolled x4) instead of SSE2; \-march=native enables it when the CPU has AVX2.
+.TP
+.B \-ftensor\-opt, \-fno\-tensor\-opt
+With \-O1, unroll-and-jam GEMM-style k loops (bit-identical results); on by default.
+.TP
+.B \-fno\-tree\-vectorize, \-fo1\-report
+Disable the \-O1 vectorizer; list the functions \-O1 optimized.
+.TP
+.B \-g
+Add a symbol table to static executables so that nm, objdump and gdb can name functions. \fB\-s\fR removes it again. There is no line-number information.
+.SH WARNINGS AND DIAGNOSTICS
+Diagnostics are written as \fIfile:line:col: severity: message\fR followed by the source line and a caret.
+.TP
+.B \-Wall, \-Wextra, \-Wshadow
+\-Wall: unused-variable and unused-function; \-Wextra adds unused-parameter; \-Wshadow warns about hidden declarations.
+\fB\-W\fIname\fR and \fB\-Wno\-\fIname\fR toggle single warnings.
+.TP
+.B \-Werror
+Warnings become errors; nothing is written.
+.TP
+.B \-w
+Suppress warnings.
+.TP
+.B \-fdiagnostics\-color=\fR[\fBauto\fR|\fBalways\fR|\fBnever\fR]
+Colour diagnostics. \fBauto\fR colours a terminal unless NO_COLOR is set or TERM=dumb.
+.SH BARE METAL
+.TP
+.BR \-\-base " " \fIaddr\fR ", " \-\-stack " " \fIaddr\fR ", " \-\-entry " " \fIname\fR
+With \-\-target=flat: load address (0x10000), initial stack (0x80000) and entry function (kmain).
+.SH RISC-V
+\fB\-\-target=riscv32\fR (\fB\-march=rv32im[a]\fR), \fB\-\-target=riscv64\-elf\fR (bare metal) and \fB\-\-target=riscv64\fR (Linux executable).
+Bare-metal output is a raw binary, Intel HEX or ELF image, chosen by the \fB\-o\fR extension (.bin .hex .elf) or \fB\-\-format=\fR.
+.TP
+.BI \-\-base " addr"
+Image address (default 0x80000000).
+.TP
+.BI \-\-ram " addr " \-\-ram\-size " n"
+Keep .data and .bss in RAM; the boot code copies .data from ROM and clears .bss.
+.TP
+.BI \-\-stack " addr"
+Initial stack pointer.
+.TP
+.BI \-\-entry " name"
+Entry function (default main).
+.PP
+Functions named isr_* or trap_handler are interrupt handlers (mret). Floating point, closures, try/catch and the built-in functions are not available on RISC-V; \-O1 is x86-64 only and is ignored there.
+.SH OTHER
+.TP
+.B \-l\fIname\fR
+Add a dependency library to a shared library (\-lm gives libm.so.6). \fB@\fIfile\fR reads more options from a file.
+.TP
+.B \-v
+Verbose. \fB\-\-version\fR, \fB\-dumpversion\fR, \fB\-dumpmachine\fR, \fB\-\-help\fR.
+.SH EXIT STATUS
+0 on success; 1 on errors (including warnings under \-Werror).
+.SH MACOS
+\fBkcs\fR also runs on macOS (\fBmake macos\fR builds \fIbin/kcs.macos\fR, a static Mach-O executable). It was tested on a model of macOS, not yet on a real Mac: \fBsh tests/macos_smoke.sh\fR checks a real one. See the README.
+.SH SEE ALSO
+README.md, objdump(1), nm(1)
+.SH BUILT-IN FUNCTIONS
+Programs may call print, println, str, len, typeof, int, float, assert, assert_eq, abs, min, max, clamp, idiv, sqrt, ord, chr, error,
+input, clock, exit, alloc, free, realloc, memcpy, memmove, memset, memcmp, align_up, align_down and is_aligned, and use f-strings.
+They are implemented by builtins.kc, which is part of kcs and is added to a program that uses one of the names; only the functions in use
+are emitted. A function of the same name in the program replaces the built-in. Use
+.B import "builtins.kc";
+to add it explicitly, and
+.BR \-ffreestanding ,
+.B \-nostdlib
+or
+.B \-fno\-builtin
+(or the flat target) to never add it.

@@ -1,0 +1,219 @@
+// mcu.kc -- small helpers for RISC-V bare-metal programs (microcontrollers, boards, QEMU virt).   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "mcu.kc";
+// The UART defaults to the QEMU `virt` 16550 at 0x10000000; set `mcu_uart` for your chip. Everything is plain memory-mapped I/O.
+var mcu_uart: int = 0x10000000;
+
+fn mmio_r8(a: int) -> int { return *(a as *u8); }
+fn mmio_r16(a: int) -> int { return *(a as *u16); }
+fn mmio_r32(a: int) -> int { return *(a as *u32); }
+fn mmio_w8(a: int, v: int) { *(a as *u8) = v as u8; }
+fn mmio_w16(a: int, v: int) { *(a as *u16) = v as u16; }
+fn mmio_w32(a: int, v: int) { *(a as *u32) = v as u32; }
+fn mmio_set32(a: int, mask: int) { *(a as *u32) = (*(a as *u32)) | mask; }
+fn mmio_clr32(a: int, mask: int) { *(a as *u32) = (*(a as *u32)) & ~mask; }
+
+fn delay_loops(n: int) { var i = 0; while (i < n) { i++; nop(); } }
+
+fn putc(c: int) { *(mcu_uart as *u8) = c as u8; }
+fn puts(s: string) { var i = 0; while (s[i] != 0) { putc(s[i]); i++; } }
+fn putln(s: string) { puts(s); putc('\n'); }
+fn print_int(n: int) {
+    if (n < 0) { putc('-'); n = 0 - n; }
+    if (n >= 10) { print_int(n / 10); }
+    putc('0' + n % 10);
+}
+fn print_hex(n: usize) {
+    var started = false;
+    var i = (sizeof(usize) * 8) - 4;
+    while (i >= 0) {
+        let d = (n >> i) & 15;
+        if (d != 0 || started || i == 0) { started = true; putc(d < 10 ? '0' + d : 'a' + d - 10); }
+        i -= 4;
+    }
+}
+
+// ------------------------------------------------------------------ more printing
+fn print_uint(n: usize) {
+    if (n >= 10) { print_uint(n / 10); }
+    putc('0' + (n % 10) as int);
+}
+/// right-aligned decimal in a field of `width` characters (padded with spaces)
+fn print_int_pad(n: int, width: int) {
+    var digits = 1;
+    var t = n < 0 ? 0 - n : n;
+    while (t >= 10) { t = t / 10; digits++; }
+    if (n < 0) { digits++; }
+    var i = digits;
+    while (i < width) { putc(' '); i++; }
+    print_int(n);
+}
+/// hexadecimal with exactly `nibbles` digits (leading zeros), e.g. print_hex_pad(0x2A, 8) -> 0000002a
+fn print_hex_pad(n: usize, nibbles: int) {
+    var i = nibbles - 1;
+    while (i >= 0) {
+        let d = ((n >> (4 * i)) & 15) as int;
+        putc(d < 10 ? '0' + d : 'a' + d - 10);
+        i--;
+    }
+}
+fn print_bin(n: usize, bits: int) {
+    var i = bits - 1;
+    while (i >= 0) { putc(((n >> i) & 1) != 0 ? '1' : '0'); i--; }
+}
+/// a byte dump, 16 per line:   address: 00 01 02 ...
+fn print_hexdump(p: *u8, n: int) {
+    var i = 0;
+    while (i < n) {
+        if (i % 16 == 0) { if (i != 0) { putc('\n'); } print_hex_pad((p as usize) + i as usize, 8); putc(':'); }
+        putc(' '); print_hex_pad(p[i] as usize, 2);
+        i++;
+    }
+    putc('\n');
+}
+
+// ------------------------------------------------------------------ memory and strings (the built-in runtime is not available on riscv32)
+fn mem_copy(dst: *u8, src: *u8, n: int) { var i = 0; while (i < n) { dst[i] = src[i]; i++; } }
+fn mem_move(dst: *u8, src: *u8, n: int) {
+    if ((dst as usize) <= (src as usize)) { mem_copy(dst, src, n); return; }
+    var i = n - 1;
+    while (i >= 0) { dst[i] = src[i]; i--; }
+}
+fn mem_set(dst: *u8, v: int, n: int) { var i = 0; while (i < n) { dst[i] = v as u8; i++; } }
+fn mem_cmp(a: *u8, b: *u8, n: int) -> int {
+    var i = 0;
+    while (i < n) { if (a[i] != b[i]) { return (a[i] as int) - (b[i] as int); } i++; }
+    return 0;
+}
+fn str_len(s: *u8) -> int { var n = 0; while (s[n] != 0) { n++; } return n; }
+fn str_cmp(a: *u8, b: *u8) -> int {
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    return (a[i] as int) - (b[i] as int);
+}
+fn str_copy(dst: *u8, src: *u8) { var i = 0; while (src[i] != 0) { dst[i] = src[i]; i++; } dst[i] = 0; }
+fn str_eq(a: *u8, b: *u8) -> bool { return str_cmp(a, b) == 0; }
+/// parse an optionally signed decimal number (stops at the first other character)
+fn str_to_int(s: *u8) -> int {
+    var i = 0;
+    var neg = false;
+    if (s[0] == '-') { neg = true; i = 1; } else if (s[0] == '+') { i = 1; }
+    var v = 0;
+    while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0') as int; i++; }
+    return neg ? 0 - v : v;
+}
+
+// ------------------------------------------------------------------ bits
+fn bit(n: int) -> int { return 1 << n; }
+fn bits_get(v: usize, hi: int, lo: int) -> usize { return (v >> lo) & ((1 << (hi - lo + 1)) - 1) as usize; }
+fn bits_set(v: usize, hi: int, lo: int, field: usize) -> usize {
+    let mask = (((1 << (hi - lo + 1)) - 1) as usize) << lo;
+    return (v & ~mask) | ((field << lo) & mask);
+}
+fn rotl32(x: usize, n: int) -> usize { let v = x & 0xFFFFFFFF; return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF; }
+fn rotr32(x: usize, n: int) -> usize { return rotl32(x, 32 - n); }
+fn popcount(x: usize) -> int { var n = 0; var v = x; while (v != 0) { n = n + (v & 1) as int; v = v >> 1; } return n; }
+fn bswap32(x: usize) -> usize { return ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | ((x >> 24) & 0xFF); }
+fn align_up(v: int, a: int) -> int { return (v + a - 1) & (0 - a); }
+fn min_int(a: int, b: int) -> int { return a < b ? a : b; }
+fn max_int(a: int, b: int) -> int { return a > b ? a : b; }
+fn clamp_int(v: int, lo: int, hi: int) -> int { return v < lo ? lo : (v > hi ? hi : v); }
+
+// ------------------------------------------------------------------ memory-mapped GPIO bit helpers (one register, bit `pin`)
+fn gpio_set(reg: int, pin: int) { mmio_set32(reg, 1 << pin); }
+fn gpio_clear(reg: int, pin: int) { mmio_clr32(reg, 1 << pin); }
+fn gpio_toggle(reg: int, pin: int) { mmio_w32(reg, mmio_r32(reg) ^ (1 << pin)); }
+fn gpio_write(reg: int, pin: int, high: bool) { if (high) { gpio_set(reg, pin); } else { gpio_clear(reg, pin); } }
+fn gpio_read(reg: int, pin: int) -> bool { return (mmio_r32(reg) & (1 << pin)) != 0; }
+/// spin until a bit of a status register is set (or clear), with a bound; returns false on timeout
+fn wait_bit(reg: int, pin: int, high: bool, tries: int) -> bool {
+    var i = 0;
+    while (i < tries) { if (gpio_read(reg, pin) == high) { return true; } i++; }
+    return false;
+}
+
+// ------------------------------------------------------------------ checksums
+fn crc32(p: *u8, n: int) -> usize {                           // CRC-32 (IEEE 802.3, as zlib / Ethernet): crc32("123456789") = 0xCBF43926
+    var crc: usize = 0xFFFFFFFF;
+    var i = 0;
+    while (i < n) {
+        crc = crc ^ (p[i] as usize);
+        var k = 0;
+        while (k < 8) { if ((crc & 1) != 0) { crc = (crc >> 1) ^ 0xEDB88320; } else { crc = crc >> 1; } k++; }
+        i++;
+    }
+    return (~crc) & 0xFFFFFFFF;
+}
+fn crc16_ccitt(p: *u8, n: int) -> usize {                     // CRC-16/CCITT-FALSE: crc16("123456789") = 0x29B1
+    var crc: usize = 0xFFFF;
+    var i = 0;
+    while (i < n) {
+        crc = crc ^ ((p[i] as usize) << 8);
+        var k = 0;
+        while (k < 8) { if ((crc & 0x8000) != 0) { crc = ((crc << 1) ^ 0x1021) & 0xFFFF; } else { crc = (crc << 1) & 0xFFFF; } k++; }
+        i++;
+    }
+    return crc;
+}
+fn checksum8(p: *u8, n: int) -> int { var s = 0; var i = 0; while (i < n) { s = s + p[i] as int; i++; } return s & 255; }
+
+// ------------------------------------------------------------------ a byte ring buffer (UART receive queue between an ISR and main)
+const RING_SIZE = 64;                                         // a power of two
+struct Ring { buf: u8[64], head: int, tail: int }
+fn ring_init(r: *Ring) { r->head = 0; r->tail = 0; }
+fn ring_count(r: *Ring) -> int { return (r->head - r->tail) & (RING_SIZE - 1); }
+fn ring_full(r: *Ring) -> bool { return ring_count(r) == RING_SIZE - 1; }
+fn ring_empty(r: *Ring) -> bool { return r->head == r->tail; }
+fn ring_push(r: *Ring, b: int) -> bool {
+    if (ring_full(r)) { return false; }
+    r->buf[r->head] = b as u8;
+    r->head = (r->head + 1) & (RING_SIZE - 1);
+    return true;
+}
+/// the next byte, or -1 when the buffer is empty
+fn ring_pop(r: *Ring) -> int {
+    if (ring_empty(r)) { return -1; }
+    let b = r->buf[r->tail] as int;
+    r->tail = (r->tail + 1) & (RING_SIZE - 1);
+    return b;
+}
+
+// ------------------------------------------------------------------ Q16.16 fixed point in a 32-bit int (no 64-bit math, no FPU)
+const FX_ONE = 65536;
+fn fx_from_int(n: int) -> int { return n << 16; }
+fn fx_to_int(x: int) -> int { return x >> 16; }                                  // floor
+fn fx_mul(a: int, b: int) -> int {
+    let neg = (a < 0) != (b < 0);
+    let x = a < 0 ? 0 - a : a;
+    let y = b < 0 ? 0 - b : b;
+    let xh = x >> 16; let xl = x & 0xFFFF;
+    let yh = y >> 16; let yl = y & 0xFFFF;
+    // x * y / 65536 from 16-bit halves: nothing overflows 32 bits unless the result itself does
+    let r = ((xh * yh) << 16) + xh * yl + xl * yh + ((((xl as usize) * (yl as usize)) >> 16) as int);
+    return neg ? 0 - r : r;
+}
+fn fx_div(a: int, b: int) -> int {
+    let neg = (a < 0) != (b < 0);
+    let x = a < 0 ? 0 - a : a;
+    let y = b < 0 ? 0 - b : b;
+    var rem = (x % y) as usize;
+    let yy = y as usize;
+    var frac: usize = 0;                                                       // 16 fractional bits by long division
+    var i = 0;
+    while (i < 16) {
+        rem = rem << 1; frac = frac << 1;
+        if (rem >= yy) { rem = rem - yy; frac = frac | 1; }
+        i++;
+    }
+    let res = ((x / y) << 16) + (frac as int);
+    return neg ? 0 - res : res;
+}
+/// print a Q16.16 number with `decimals` digits after the point, e.g. 1.5 -> "1.500"
+fn print_fx(x: int, decimals: int) {
+    var v = x;
+    if (v < 0) { putc('-'); v = 0 - v; }
+    print_int(v >> 16);
+    putc('.');
+    var frac = v & 0xFFFF;
+    var i = 0;
+    while (i < decimals) { frac = frac * 10; putc('0' + (frac >> 16)); frac = frac & 0xFFFF; i++; }
+}

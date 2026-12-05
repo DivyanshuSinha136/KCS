@@ -1,0 +1,234 @@
+// can.kc -- CAN (classic, 11- and 29-bit identifiers): frames, bit-timing calculator, CRC-15, bus-load estimate, acceptance filters, J1939
+// helpers and a driver for the MCP2515 SPI controller (the common stand-alone CAN chip).   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "can.kc";
+import "spi.kc";
+
+const CAN_FLAG_EXT = 1;           // 29-bit identifier
+const CAN_FLAG_RTR = 2;           // remote transmission request
+
+struct CanFrame { id: int, flags: int, dlc: int, data: u8[8] }
+struct CanTiming { brp: int, prop: int, ph1: int, ph2: int, sjw: int, sample_permille: int }
+
+fn can_frame_std(f: *CanFrame, id: int, dlc: int) { f->id = id & 0x7FF; f->flags = 0; f->dlc = dlc & 15; for (i in 0..8) { f->data[i] = 0; } }
+fn can_frame_ext(f: *CanFrame, id: int, dlc: int) { f->id = id & 0x1FFFFFFF; f->flags = CAN_FLAG_EXT; f->dlc = dlc & 15; for (i in 0..8) { f->data[i] = 0; } }
+fn can_frame_is_ext(f: *CanFrame) -> bool { return (f->flags & CAN_FLAG_EXT) != 0; }
+fn can_frame_is_rtr(f: *CanFrame) -> bool { return (f->flags & CAN_FLAG_RTR) != 0; }
+/// data bytes on the wire: DLC 9..15 still carry 8 bytes, a remote frame carries none
+fn can_frame_len(f: *CanFrame) -> int { if (can_frame_is_rtr(f)) { return 0; } return f->dlc > 8 ? 8 : f->dlc; }
+fn can_frame_equal(a: *CanFrame, b: *CanFrame) -> bool {
+    if (a->id != b->id || a->flags != b->flags || a->dlc != b->dlc) { return false; }
+    for (i in 0..can_frame_len(a)) { if (a->data[i] != b->data[i]) { return false; } }
+    return true;
+}
+
+// ------------------------------------------------------------------ bit timing
+/// find prescaler and segment lengths for a bit rate: `clk_hz` is the CAN core clock, sample_permille the wanted sample point (875 = 87.5 %).
+/// Bit time = (1 + prop + ph1 + ph2) time quanta. Returns false when the clock cannot make the bit rate exactly.
+fn can_bit_timing(clk_hz: int, bitrate: int, sample_permille: int, max_brp: int, t: *CanTiming) -> bool {
+    var best = -1;
+    var best_err = 100000;
+    for (brp in 1..max_brp + 1) {
+        if (clk_hz % (brp * bitrate) != 0) { continue; }
+        let tq = clk_hz / (brp * bitrate);
+        if (tq < 8 || tq > 25) { continue; }
+        var seg1 = (tq * sample_permille + 500) / 1000 - 1;              // prop + ph1
+        if (seg1 < 2) { seg1 = 2; }
+        if (seg1 > 16) { seg1 = 16; }
+        let ph2 = tq - 1 - seg1;
+        if (ph2 < 2 || ph2 > 8) { continue; }
+        let sp = (1 + seg1) * 1000 / tq;
+        let err = sp > sample_permille ? sp - sample_permille : sample_permille - sp;
+        if (err < best_err) { best_err = err; best = brp; }
+    }
+    if (best < 0) { return false; }
+    let tq = clk_hz / (best * bitrate);
+    var seg1 = (tq * sample_permille + 500) / 1000 - 1;
+    if (seg1 < 2) { seg1 = 2; }
+    if (seg1 > 16) { seg1 = 16; }
+    var ph1 = seg1 / 2;
+    if (ph1 > 8) { ph1 = 8; }
+    t->brp = best; t->ph1 = ph1; t->prop = seg1 - ph1; t->ph2 = tq - 1 - seg1;
+    t->sjw = t->ph2 > 4 ? 4 : t->ph2;
+    t->sample_permille = (1 + seg1) * 1000 / tq;
+    return true;
+}
+
+// ------------------------------------------------------------------ CRC-15 and frame length on the wire
+/// feed one bit into the CAN CRC-15 (polynomial 0x4599)
+fn can_crc15_bit(crc: int, bit: int) -> int {
+    let fb = ((crc >> 14) & 1) ^ bit;
+    var c = (crc << 1) & 0x7FFF;
+    if (fb != 0) { c = c ^ 0x4599; }
+    return c;
+}
+/// the bits SOF..data of a frame, in transmission order, into `bits` (one 0/1 per byte); returns the count
+fn can_frame_bits(f: *CanFrame, bits: *u8) -> int {
+    var n = 0;
+    bits[n] = 0; n++;                                                    // SOF
+    if (can_frame_is_ext(f)) {
+        for (i in 0..11) { bits[n] = ((f->id >> (28 - i)) & 1) as u8; n++; }
+        bits[n] = 1; n++;                                                // SRR
+        bits[n] = 1; n++;                                                // IDE
+        for (i in 0..18) { bits[n] = ((f->id >> (17 - i)) & 1) as u8; n++; }
+        bits[n] = can_frame_is_rtr(f) ? 1 : 0; n++;
+        bits[n] = 0; n++; bits[n] = 0; n++;                              // r1, r0
+    } else {
+        for (i in 0..11) { bits[n] = ((f->id >> (10 - i)) & 1) as u8; n++; }
+        bits[n] = can_frame_is_rtr(f) ? 1 : 0; n++;
+        bits[n] = 0; n++;                                                // IDE
+        bits[n] = 0; n++;                                                // r0
+    }
+    for (i in 0..4) { bits[n] = ((f->dlc >> (3 - i)) & 1) as u8; n++; }
+    for (k in 0..can_frame_len(f)) { for (i in 0..8) { bits[n] = ((f->data[k] >> (7 - i)) & 1) as u8; n++; } }
+    return n;
+}
+fn can_frame_crc15(f: *CanFrame) -> int {
+    var bits: u8[128];
+    let n = can_frame_bits(f, &bits[0]);
+    var crc = 0;
+    for (i in 0..n) { crc = can_crc15_bit(crc, bits[i] as int); }
+    return crc;
+}
+/// total bit times the frame occupies on the bus: stuffing (a bit of opposite value after five equal ones, over SOF..CRC), delimiter, ACK, EOF and intermission
+fn can_frame_wire_bits(f: *CanFrame) -> int {
+    var bits: u8[160];
+    var n = can_frame_bits(f, &bits[0]);
+    let crc = can_frame_crc15(f);
+    for (i in 0..15) { bits[n] = ((crc >> (14 - i)) & 1) as u8; n++; }
+    var total = 0; var run = 0; var last = 2;
+    for (i in 0..n) {
+        let b = bits[i] as int;
+        total++;
+        if (b == last) { run++; } else { run = 1; last = b; }
+        if (run == 5) { total++; last = 1 - b; run = 1; }                // the stuff bit also starts a run
+    }
+    return total + 1 + 2 + 7 + 3;                                        // CRC delimiter, ACK slot + delimiter, EOF, IFS
+}
+/// bus load in percent for `frames_per_second` frames like f at `bitrate`
+fn can_bus_load_percent(f: *CanFrame, frames_per_second: int, bitrate: int) -> int { return can_frame_wire_bits(f) * frames_per_second * 100 / bitrate; }
+
+// ------------------------------------------------------------------ acceptance filters
+/// a frame with identifier `id` passes when (id ^ filter) & mask == 0 (mask bit 1 = must match)
+fn can_filter_match(id: int, filter: int, mask: int) -> bool { return ((id ^ filter) & mask) == 0; }
+
+// ------------------------------------------------------------------ SAE J1939 (29-bit identifier: priority 3, PGN 18, source address 8)
+fn j1939_id(prio: int, pgn: int, sa: int) -> int { return ((prio & 7) << 26) | ((pgn & 0x3FFFF) << 8) | (sa & 255); }
+fn j1939_prio(id: int) -> int { return (id >> 26) & 7; }
+fn j1939_sa(id: int) -> int { return id & 255; }
+/// PGN with the destination address masked out for PDU1 formats (PF < 240)
+fn j1939_pgn(id: int) -> int {
+    let pf = (id >> 16) & 255;
+    if (pf < 240) { return (id >> 8) & 0x3FF00; }
+    return (id >> 8) & 0x3FFFF;
+}
+fn j1939_da(id: int) -> int { if (((id >> 16) & 255) < 240) { return (id >> 8) & 255; } return 255; }
+
+// ------------------------------------------------------------------ MCP2515
+const MCP_RESET = 0xC0;
+const MCP_READ = 0x03;
+const MCP_WRITE = 0x02;
+const MCP_BITMOD = 0x05;
+const MCP_READ_STATUS = 0xA0;
+const MCP_RX_STATUS = 0xB0;
+const MCP_RTS = 0x80;
+const MCP_LOAD_TX = 0x40;
+const MCP_READ_RX = 0x90;
+const MCP_CANSTAT = 0x0E;
+const MCP_CANCTRL = 0x0F;
+const MCP_CNF3 = 0x28;
+const MCP_CNF2 = 0x29;
+const MCP_CNF1 = 0x2A;
+const MCP_CANINTE = 0x2B;
+const MCP_CANINTF = 0x2C;
+const MCP_EFLG = 0x2D;
+const MCP_TEC = 0x1C;
+const MCP_REC = 0x1D;
+const MCP_TXB0CTRL = 0x30;
+const MCP_RXB0CTRL = 0x60;
+const MCP_MODE_NORMAL = 0x00;
+const MCP_MODE_SLEEP = 0x20;
+const MCP_MODE_LOOPBACK = 0x40;
+const MCP_MODE_LISTEN = 0x60;
+const MCP_MODE_CONFIG = 0x80;
+
+fn mcp_reset(b: *SpiBus) { spi_begin(b); spi_byte(b, MCP_RESET); spi_end(b); }
+fn mcp_read_reg(b: *SpiBus, reg: int) -> int {
+    spi_begin(b); spi_byte(b, MCP_READ); spi_byte(b, reg); let v = spi_byte(b, 0xFF); spi_end(b); return v;
+}
+fn mcp_write_reg(b: *SpiBus, reg: int, v: int) { spi_begin(b); spi_byte(b, MCP_WRITE); spi_byte(b, reg); spi_byte(b, v); spi_end(b); }
+fn mcp_modify(b: *SpiBus, reg: int, mask: int, v: int) {
+    spi_begin(b); spi_byte(b, MCP_BITMOD); spi_byte(b, reg); spi_byte(b, mask); spi_byte(b, v); spi_end(b);
+}
+/// request an operation mode and wait until CANSTAT confirms it
+fn mcp_set_mode(b: *SpiBus, mode: int) -> bool {
+    mcp_modify(b, MCP_CANCTRL, 0xE0, mode);
+    for (i in 0..1000) { if ((mcp_read_reg(b, MCP_CANSTAT) & 0xE0) == mode) { return true; } }
+    return false;
+}
+/// reset, program the bit timing for `osc_hz` (the crystal, e.g. 8 or 16 MHz) and `bitrate`, enable the receive interrupts; the chip stays in configuration mode
+fn mcp_init(b: *SpiBus, osc_hz: int, bitrate: int) -> bool {
+    mcp_reset(b);
+    if ((mcp_read_reg(b, MCP_CANSTAT) & 0xE0) != MCP_MODE_CONFIG) { return false; }
+    var t: CanTiming;
+    if (!can_bit_timing(osc_hz / 2, bitrate, 875, 64, &t)) { return false; }      // the controller's time quantum is 2 / f_osc
+    mcp_write_reg(b, MCP_CNF1, ((t.sjw - 1) << 6) | (t.brp - 1));
+    mcp_write_reg(b, MCP_CNF2, 0x80 | ((t.ph1 - 1) << 3) | (t.prop - 1));           // BTLMODE: PS2 length from CNF3
+    mcp_write_reg(b, MCP_CNF3, t.ph2 - 1);
+    mcp_write_reg(b, MCP_CANINTE, 0x03);                                             // RX0IE | RX1IE
+    mcp_write_reg(b, MCP_RXB0CTRL, 0x60);                                            // receive everything (no filtering) until filters are set
+    return true;
+}
+/// acceptance filter n (0..5) and mask m (0..1), configuration mode only; ext = 29-bit identifier
+fn mcp_id_regs(b: *SpiBus, reg: int, id: int, ext: bool) {
+    spi_begin(b); spi_byte(b, MCP_WRITE); spi_byte(b, reg);
+    if (ext) { spi_byte(b, (id >> 21) & 255); spi_byte(b, (((id >> 18) & 7) << 5) | 0x08 | ((id >> 16) & 3)); spi_byte(b, (id >> 8) & 255); spi_byte(b, id & 255); }
+    else { spi_byte(b, (id >> 3) & 255); spi_byte(b, (id & 7) << 5); spi_byte(b, 0); spi_byte(b, 0); }
+    spi_end(b);
+}
+fn mcp_set_mask(b: *SpiBus, m: int, id: int, ext: bool) { mcp_id_regs(b, 0x20 + 4 * m, id, ext); }
+fn mcp_set_filter(b: *SpiBus, n: int, id: int, ext: bool) {
+    let reg = n < 3 ? 4 * n : 0x10 + 4 * (n - 3);
+    mcp_id_regs(b, reg, id, ext);
+}
+/// transmit; returns the buffer used (0..2) or -1 when all three are busy
+fn mcp_send(b: *SpiBus, f: *CanFrame) -> int {
+    for (n in 0..3) {
+        if ((mcp_read_reg(b, MCP_TXB0CTRL + 0x10 * n) & 0x08) != 0) { continue; }          // TXREQ still set
+        spi_begin(b); spi_byte(b, MCP_LOAD_TX | (n << 1));
+        if (can_frame_is_ext(f)) {
+            spi_byte(b, (f->id >> 21) & 255); spi_byte(b, (((f->id >> 18) & 7) << 5) | 0x08 | ((f->id >> 16) & 3));
+            spi_byte(b, (f->id >> 8) & 255); spi_byte(b, f->id & 255);
+        } else { spi_byte(b, (f->id >> 3) & 255); spi_byte(b, (f->id & 7) << 5); spi_byte(b, 0); spi_byte(b, 0); }
+        spi_byte(b, (f->dlc & 15) | (can_frame_is_rtr(f) ? 0x40 : 0));
+        for (i in 0..can_frame_len(f)) { spi_byte(b, f->data[i] as int); }
+        spi_end(b);
+        spi_begin(b); spi_byte(b, MCP_RTS | (1 << n)); spi_end(b);
+        return n;
+    }
+    return -1;
+}
+/// receive one frame if any is waiting
+fn mcp_receive(b: *SpiBus, f: *CanFrame) -> bool {
+    spi_begin(b); spi_byte(b, MCP_READ_STATUS); let st = spi_byte(b, 0xFF); spi_end(b);
+    var buf = -1;
+    if ((st & 1) != 0) { buf = 0; } else if ((st & 2) != 0) { buf = 1; }
+    if (buf < 0) { return false; }
+    spi_begin(b); spi_byte(b, MCP_READ_RX | (buf << 2));                                  // reading from SIDH also clears the RXnIF flag at the end
+    let sidh = spi_byte(b, 0xFF); let sidl = spi_byte(b, 0xFF); let eid8 = spi_byte(b, 0xFF); let eid0 = spi_byte(b, 0xFF); let dl = spi_byte(b, 0xFF);
+    f->flags = 0;
+    if ((sidl & 0x08) != 0) {
+        f->flags = CAN_FLAG_EXT;
+        f->id = (sidh << 21) | (((sidl >> 5) & 7) << 18) | ((sidl & 3) << 16) | (eid8 << 8) | eid0;
+    } else {
+        f->id = (sidh << 3) | ((sidl >> 5) & 7);
+    }
+    if ((dl & 0x40) != 0) { f->flags = f->flags | CAN_FLAG_RTR; }                          // RTR lives in bit 6 of RXBnDLC for both frame formats
+    f->dlc = dl & 15;
+    for (i in 0..8) { f->data[i] = 0; }
+    for (i in 0..can_frame_len(f)) { f->data[i] = spi_byte(b, 0xFF) as u8; }
+    spi_end(b);
+    return true;
+}
+fn mcp_error_flags(b: *SpiBus) -> int { return mcp_read_reg(b, MCP_EFLG); }
+fn mcp_tx_errors(b: *SpiBus) -> int { return mcp_read_reg(b, MCP_TEC); }
+fn mcp_rx_errors(b: *SpiBus) -> int { return mcp_read_reg(b, MCP_REC); }

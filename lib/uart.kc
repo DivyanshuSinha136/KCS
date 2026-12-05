@@ -1,0 +1,218 @@
+// uart.kc -- UART drivers: 16550 (QEMU virt, SiFive FU540, most SoCs and PCs), PL011 (Raspberry Pi, QEMU virt aarch64) and a bit-banged
+// software UART for any two GPIO pins.   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "uart.kc";
+import "hal.kc";
+
+const UART_OK = 0;
+const UART_ERR_TIMEOUT = -1;
+const UART_ERR_OVERRUN = -2;
+const UART_ERR_PARITY = -3;
+const UART_ERR_FRAMING = -4;
+const UART_ERR_BREAK = -5;
+
+const UART_PARITY_NONE = 0;
+const UART_PARITY_ODD = 1;
+const UART_PARITY_EVEN = 2;
+
+/// divisor of a 16x oversampling UART, rounded to nearest; and the resulting baud error in parts per thousand
+fn uart_divisor(clk_hz: int, baud: int) -> int { return (clk_hz + 8 * baud) / (16 * baud); }
+fn uart_baud_error_permille(clk_hz: int, baud: int) -> int {
+    let d = uart_divisor(clk_hz, baud);
+    let real = clk_hz / (16 * d);
+    let diff = real > baud ? real - baud : baud - real;
+    return diff * 1000 / baud;
+}
+
+// ------------------------------------------------------------------ 16550
+struct Uart16550 { base: int, shift: int }          // register i is at base + (i << shift): 0 for byte-wide maps, 2 for 32-bit maps
+
+const U16550_RBR = 0;
+const U16550_THR = 0;
+const U16550_DLL = 0;
+const U16550_IER = 1;
+const U16550_DLM = 1;
+const U16550_IIR = 2;
+const U16550_FCR = 2;
+const U16550_LCR = 3;
+const U16550_MCR = 4;
+const U16550_LSR = 5;
+const U16550_MSR = 6;
+const U16550_LSR_DR = 0x01;
+const U16550_LSR_OE = 0x02;
+const U16550_LSR_PE = 0x04;
+const U16550_LSR_FE = 0x08;
+const U16550_LSR_BI = 0x10;
+const U16550_LSR_THRE = 0x20;
+const U16550_LSR_TEMT = 0x40;
+const U16550_IER_RX = 0x01;
+const U16550_IER_TX = 0x02;
+const U16550_IER_LINE = 0x04;
+
+fn u16550_r(u: *Uart16550, reg: int) -> int { return mmio_r8(u->base + (reg << u->shift)); }
+fn u16550_w(u: *Uart16550, reg: int, v: int) { mmio_w8(u->base + (reg << u->shift), v); }
+
+fn u16550_set_format(u: *Uart16550, data_bits: int, parity: int, stop2: bool) {
+    var lcr = (data_bits - 5) & 3;
+    if (stop2) { lcr = lcr | 4; }
+    if (parity == UART_PARITY_ODD) { lcr = lcr | 0x08; } else if (parity == UART_PARITY_EVEN) { lcr = lcr | 0x18; }
+    u16550_w(u, U16550_LCR, lcr);
+}
+/// 8N1 at `baud`, FIFOs on; clk_hz is the UART input clock (e.g. 1843200 or 3686400; QEMU virt ignores it)
+fn u16550_init(u: *Uart16550, base: int, shift: int, clk_hz: int, baud: int) {
+    u->base = base; u->shift = shift;
+    let d = uart_divisor(clk_hz, baud);
+    u16550_w(u, U16550_IER, 0);
+    u16550_w(u, U16550_LCR, 0x80);                               // DLAB: divisor latch visible
+    u16550_w(u, U16550_DLL, d & 255);
+    u16550_w(u, U16550_DLM, (d >> 8) & 255);
+    u16550_w(u, U16550_LCR, 0x03);                               // 8N1, DLAB off
+    u16550_w(u, U16550_FCR, 0xC7);                               // enable + clear FIFOs, 14-byte receive trigger
+    u16550_w(u, U16550_MCR, 0x03);                               // DTR + RTS
+}
+fn u16550_loopback(u: *Uart16550, on: bool) { u16550_w(u, U16550_MCR, on ? 0x13 : 0x03); }
+fn u16550_tx_ready(u: *Uart16550) -> bool { return (u16550_r(u, U16550_LSR) & U16550_LSR_THRE) != 0; }
+fn u16550_rx_ready(u: *Uart16550) -> bool { return (u16550_r(u, U16550_LSR) & U16550_LSR_DR) != 0; }
+/// blocking send with a bounded wait; 0 or UART_ERR_TIMEOUT
+fn u16550_putc(u: *Uart16550, c: int) -> int {
+    var n = 0;
+    while (!u16550_tx_ready(u)) { n++; if (n > 1000000) { return UART_ERR_TIMEOUT; } }
+    u16550_w(u, U16550_THR, c);
+    return UART_OK;
+}
+fn u16550_write(u: *Uart16550, p: *u8, n: int) -> int {
+    for (i in 0..n) { let r = u16550_putc(u, p[i] as int); if (r != UART_OK) { return r; } }
+    return UART_OK;
+}
+fn u16550_puts(u: *Uart16550, s: *u8) { var i = 0; while (s[i] != 0) { u16550_putc(u, s[i] as int); i++; } }
+fn u16550_flush(u: *Uart16550) { while ((u16550_r(u, U16550_LSR) & U16550_LSR_TEMT) == 0) { } }
+/// the received byte (0..255), -1 when nothing is waiting, or a negative UART_ERR_* when the line status shows an error (the byte is still consumed)
+fn u16550_getc(u: *Uart16550) -> int {
+    let lsr = u16550_r(u, U16550_LSR);
+    if ((lsr & U16550_LSR_DR) == 0) {
+        if ((lsr & U16550_LSR_OE) != 0) { return UART_ERR_OVERRUN; }
+        return -1;
+    }
+    let c = u16550_r(u, U16550_RBR);
+    if ((lsr & U16550_LSR_BI) != 0) { return UART_ERR_BREAK; }
+    if ((lsr & U16550_LSR_FE) != 0) { return UART_ERR_FRAMING; }
+    if ((lsr & U16550_LSR_PE) != 0) { return UART_ERR_PARITY; }
+    if ((lsr & U16550_LSR_OE) != 0) { return UART_ERR_OVERRUN; }
+    return c;
+}
+/// wait up to `tries` polls for a byte
+fn u16550_getc_wait(u: *Uart16550, tries: int) -> int {
+    var i = 0;
+    while (i < tries) { let c = u16550_getc(u); if (c != -1) { return c; } i++; }
+    return UART_ERR_TIMEOUT;
+}
+/// read a line (without the newline) into buf; returns its length. Echoes characters and handles backspace when echo is true.
+fn u16550_readline(u: *Uart16550, buf: *u8, max: int, echo: bool) -> int {
+    var n = 0;
+    while (true) {
+        var c = u16550_getc(u);
+        while (c == -1) { c = u16550_getc(u); }
+        if (c < 0) { continue; }
+        if (c == '\r' || c == '\n') { if (echo) { u16550_putc(u, '\r'); u16550_putc(u, '\n'); } break; }
+        if ((c == 8 || c == 127) && n > 0) { n--; if (echo) { u16550_putc(u, 8); u16550_putc(u, ' '); u16550_putc(u, 8); } continue; }
+        if (n < max - 1 && c >= 32) { buf[n] = c as u8; n++; if (echo) { u16550_putc(u, c); } }
+    }
+    buf[n] = 0;
+    return n;
+}
+fn u16550_irq_rx_enable(u: *Uart16550) { u16550_w(u, U16550_IER, U16550_IER_RX | U16550_IER_LINE); }
+fn u16550_irq_disable(u: *Uart16550) { u16550_w(u, U16550_IER, 0); }
+/// call from the interrupt handler: moves everything the FIFO holds into the ring; returns the number of bytes stored, bytes dropped when the ring is full are counted in *dropped
+fn u16550_isr(u: *Uart16550, r: *Ring, dropped: *int) -> int {
+    var n = 0;
+    while ((u16550_r(u, U16550_LSR) & U16550_LSR_DR) != 0) {
+        let c = u16550_r(u, U16550_RBR);
+        if (ring_push(r, c)) { n++; } else { *dropped = *dropped + 1; }
+    }
+    return n;
+}
+
+// ------------------------------------------------------------------ PL011 (ARM PrimeCell)
+const PL011_DR = 0x00;
+const PL011_FR = 0x18;
+const PL011_IBRD = 0x24;
+const PL011_FBRD = 0x28;
+const PL011_LCRH = 0x2C;
+const PL011_CR = 0x30;
+const PL011_IMSC = 0x38;
+const PL011_MIS = 0x40;
+const PL011_ICR = 0x44;
+const PL011_FR_TXFF = 0x20;
+const PL011_FR_RXFE = 0x10;
+const PL011_FR_BUSY = 0x08;
+
+/// integer divisor (the Raspberry Pi: 48 MHz, 115200 baud -> 26)
+fn pl011_ibrd(clk_hz: int, baud: int) -> int { return clk_hz / (16 * baud); }
+/// fractional divisor in 1/64 units, rounded: 48 MHz / 115200 -> 3
+fn pl011_fbrd(clk_hz: int, baud: int) -> int {
+    let d = 16 * baud;
+    let rem = clk_hz - (clk_hz / d) * d;
+    return (rem * 64 + d / 2) / d;
+}
+fn pl011_init(base: int, clk_hz: int, baud: int) {
+    mmio_w32(base + PL011_CR, 0);                                // UART off
+    mmio_w32(base + PL011_ICR, 0x7FF);
+    mmio_w32(base + PL011_IBRD, pl011_ibrd(clk_hz, baud));
+    mmio_w32(base + PL011_FBRD, pl011_fbrd(clk_hz, baud));
+    mmio_w32(base + PL011_LCRH, 0x70);                           // 8 bits, FIFOs enabled
+    mmio_w32(base + PL011_CR, 0x301);                            // UART, TX and RX enabled
+}
+fn pl011_putc(base: int, c: int) { while ((mmio_r32(base + PL011_FR) & PL011_FR_TXFF) != 0) { } mmio_w32(base + PL011_DR, c); }
+fn pl011_getc(base: int) -> int {
+    if ((mmio_r32(base + PL011_FR) & PL011_FR_RXFE) != 0) { return -1; }
+    let d = mmio_r32(base + PL011_DR);
+    if ((d & 0xF00) != 0) { return UART_ERR_FRAMING; }          // framing / parity / break / overrun flags sit above the data byte
+    return d & 255;
+}
+fn pl011_flush(base: int) { while ((mmio_r32(base + PL011_FR) & PL011_FR_BUSY) != 0) { } }
+fn pl011_irq_rx_enable(base: int) { mmio_w32(base + PL011_IMSC, 0x10 | 0x40); }          // RX and receive-timeout interrupts
+fn pl011_isr(base: int, r: *Ring) -> int {
+    var n = 0;
+    while ((mmio_r32(base + PL011_FR) & PL011_FR_RXFE) == 0) { if (ring_push(r, mmio_r32(base + PL011_DR) & 255)) { n++; } }
+    mmio_w32(base + PL011_ICR, 0x7FF);
+    return n;
+}
+
+// ------------------------------------------------------------------ software UART (bit-banged, any two pins)
+struct SoftUart { tx: int, rx: int, bit_us: int, parity: int, stop2: int }
+
+fn suart_init(s: *SoftUart, tx: int, rx: int, bit_us: int) {
+    s->tx = tx; s->rx = rx; s->bit_us = bit_us; s->parity = UART_PARITY_NONE; s->stop2 = 0;
+    hal_pin_write(tx, 1); hal_pin_mode(tx, 1);                  // idle high
+    if (rx >= 0) { hal_pin_mode(rx, 0); }
+}
+fn suart_parity_bit(v: int, parity: int) -> int {
+    var ones = 0;
+    for (i in 0..8) { ones = ones + ((v >> i) & 1); }
+    if (parity == UART_PARITY_ODD) { return (ones & 1) == 0 ? 1 : 0; }
+    return (ones & 1);
+}
+/// 8 data bits LSB first, optional parity, 1 or 2 stop bits
+fn suart_putc(s: *SoftUart, c: int) {
+    hal_pin_write(s->tx, 0); hal_delay_us(s->bit_us);
+    for (i in 0..8) { hal_pin_write(s->tx, (c >> i) & 1); hal_delay_us(s->bit_us); }
+    if (s->parity != UART_PARITY_NONE) { hal_pin_write(s->tx, suart_parity_bit(c, s->parity)); hal_delay_us(s->bit_us); }
+    hal_pin_write(s->tx, 1); hal_delay_us(s->bit_us);
+    if (s->stop2 != 0) { hal_delay_us(s->bit_us); }
+}
+fn suart_puts(s: *SoftUart, str: *u8) { var i = 0; while (str[i] != 0) { suart_putc(s, str[i] as int); i++; } }
+/// wait for a start bit (up to `tries` polls), then sample every bit in its middle; returns the byte or a UART_ERR_* / -1 when no start bit came
+fn suart_getc(s: *SoftUart, tries: int) -> int {
+    var n = 0;
+    while (hal_pin_read(s->rx) != 0) { n++; if (n > tries) { return -1; } }
+    hal_delay_us(s->bit_us / 2);                                 // the middle of the start bit
+    if (hal_pin_read(s->rx) != 0) { return UART_ERR_FRAMING; }  // a glitch, not a start bit
+    var v = 0;
+    for (i in 0..8) { hal_delay_us(s->bit_us); v = v | (hal_pin_read(s->rx) << i); }
+    if (s->parity != UART_PARITY_NONE) {
+        hal_delay_us(s->bit_us);
+        if (hal_pin_read(s->rx) != suart_parity_bit(v, s->parity)) { return UART_ERR_PARITY; }
+    }
+    hal_delay_us(s->bit_us);
+    if (hal_pin_read(s->rx) == 0) { return UART_ERR_FRAMING; }  // the stop bit must be high
+    return v;
+}

@@ -1,0 +1,129 @@
+// spi.kc -- SPI master: a bit-banged driver (modes 0-3, MSB or LSB first, 1-32 bits per word), a hook for hardware SPI controllers, and
+// helpers for 25-series NOR flash.   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "spi.kc";
+import "hal.kc";
+
+struct SpiBus { sck: int, mosi: int, miso: int, cs: int, mode: int, half_us: int, lsb_first: int, hw: int }
+
+var spi_hw_hook: fn(int) -> int;      // hardware SPI: transfer one byte (needed when bus.hw = 1); assign your controller's shift routine
+
+/// cs = -1 when chip select is handled elsewhere; mode: bit 1 = CPOL (idle level of SCK), bit 0 = CPHA
+fn spi_init(b: *SpiBus, sck: int, mosi: int, miso: int, cs: int, mode: int, half_us: int) {
+    b->sck = sck; b->mosi = mosi; b->miso = miso; b->cs = cs; b->mode = mode & 3; b->half_us = half_us; b->lsb_first = 0; b->hw = 0;
+    hal_pin_mode(sck, 1); hal_pin_mode(mosi, 1); hal_pin_mode(miso, 0);
+    hal_pin_write(sck, (mode >> 1) & 1);
+    if (cs >= 0) { hal_pin_write(cs, 1); hal_pin_mode(cs, 1); }
+}
+/// use a hardware controller: every byte goes through spi_hw_hook; CS is still a GPIO pin
+fn spi_init_hw(b: *SpiBus, cs: int) {
+    b->sck = -1; b->mosi = -1; b->miso = -1; b->cs = cs; b->mode = 0; b->half_us = 0; b->lsb_first = 0; b->hw = 1;
+    if (cs >= 0) { hal_pin_write(cs, 1); hal_pin_mode(cs, 1); }
+}
+fn spi_set_mode(b: *SpiBus, mode: int) { b->mode = mode & 3; hal_pin_write(b->sck, (mode >> 1) & 1); }
+fn spi_set_bit_order(b: *SpiBus, lsb_first: bool) { b->lsb_first = lsb_first ? 1 : 0; }
+fn spi_begin(b: *SpiBus) { if (b->cs >= 0) { hal_pin_write(b->cs, 0); hal_delay_us(b->half_us); } }
+fn spi_end(b: *SpiBus) { hal_delay_us(b->half_us); if (b->cs >= 0) { hal_pin_write(b->cs, 1); } hal_delay_us(b->half_us); }
+
+/// shift one word of `bits` bits out and in at the same time
+fn spi_word(b: *SpiBus, v: int, bits: int) -> int {
+    let cpol = (b->mode >> 1) & 1;
+    let cpha = b->mode & 1;
+    var rx = 0;
+    for (i in 0..bits) {
+        let idx = b->lsb_first != 0 ? i : bits - 1 - i;
+        let out = (v >> idx) & 1;
+        var bit_in = 0;
+        if (cpha == 0) {
+            hal_pin_write(b->mosi, out); hal_delay_us(b->half_us);
+            hal_pin_write(b->sck, 1 - cpol);                             // leading edge: the slave samples, we sample
+            bit_in = hal_pin_read(b->miso);
+            hal_delay_us(b->half_us);
+            hal_pin_write(b->sck, cpol);                                 // trailing edge: the slave shifts
+        } else {
+            hal_pin_write(b->sck, 1 - cpol);                             // leading edge: the slave shifts
+            hal_pin_write(b->mosi, out); hal_delay_us(b->half_us);
+            hal_pin_write(b->sck, cpol);                                 // trailing edge: samples
+            bit_in = hal_pin_read(b->miso);
+            hal_delay_us(b->half_us);
+        }
+        if (b->lsb_first != 0) { rx = rx | (bit_in << i); } else { rx = (rx << 1) | bit_in; }
+    }
+    return rx;
+}
+fn spi_byte(b: *SpiBus, v: int) -> int {
+    if (b->hw != 0) { return spi_hw_hook(v & 255) & 255; }
+    return spi_word(b, v & 255, 8);
+}
+/// 16-bit transfer, most significant byte first
+fn spi_word16(b: *SpiBus, v: int) -> int { let hi = spi_byte(b, (v >> 8) & 255); let lo = spi_byte(b, v & 255); return (hi << 8) | lo; }
+/// full-duplex block transfer: tx and/or rx may be null (0xFF is sent / received data is dropped)
+fn spi_transfer(b: *SpiBus, tx: *u8, rx: *u8, n: int) {
+    for (i in 0..n) {
+        let o = (tx as int) != 0 ? (tx[i] as int) : 0xFF;
+        let v = spi_byte(b, o);
+        if ((rx as int) != 0) { rx[i] = v as u8; }
+    }
+}
+fn spi_write(b: *SpiBus, tx: *u8, n: int) { for (i in 0..n) { spi_byte(b, tx[i] as int); } }
+fn spi_read(b: *SpiBus, rx: *u8, n: int) { for (i in 0..n) { rx[i] = spi_byte(b, 0xFF) as u8; } }
+/// a register write / read in the common "address byte, then data" style (set bit 7 of the address for reads when your chip wants it)
+fn spi_reg_write(b: *SpiBus, reg: int, val: int) { spi_begin(b); spi_byte(b, reg); spi_byte(b, val); spi_end(b); }
+fn spi_reg_read(b: *SpiBus, reg: int) -> int { spi_begin(b); spi_byte(b, reg); let v = spi_byte(b, 0xFF); spi_end(b); return v; }
+
+// ------------------------------------------------------------------ 25-series NOR flash (W25Qxx, MX25, GD25, ...)
+const FLASH_WREN = 0x06;
+const FLASH_WRDI = 0x04;
+const FLASH_RDSR = 0x05;
+const FLASH_READ = 0x03;
+const FLASH_PP = 0x02;
+const FLASH_SE4K = 0x20;
+const FLASH_CE = 0xC7;
+const FLASH_JEDEC = 0x9F;
+const FLASH_PAGE = 256;
+const FLASH_SR_BUSY = 0x01;
+
+/// manufacturer << 16 | memory type << 8 | capacity
+fn flash_read_id(b: *SpiBus) -> int {
+    spi_begin(b);
+    spi_byte(b, FLASH_JEDEC);
+    let m = spi_byte(b, 0xFF); let t = spi_byte(b, 0xFF); let c = spi_byte(b, 0xFF);
+    spi_end(b);
+    return (m << 16) | (t << 8) | c;
+}
+fn flash_status(b: *SpiBus) -> int { spi_begin(b); spi_byte(b, FLASH_RDSR); let s = spi_byte(b, 0xFF); spi_end(b); return s; }
+fn flash_command(b: *SpiBus, cmd: int) { spi_begin(b); spi_byte(b, cmd); spi_end(b); }
+fn flash_write_enable(b: *SpiBus) { flash_command(b, FLASH_WREN); }
+/// wait until the busy bit clears; false on timeout
+fn flash_wait(b: *SpiBus, tries: int) -> bool {
+    var i = 0;
+    while (i < tries) { if ((flash_status(b) & FLASH_SR_BUSY) == 0) { return true; } i++; }
+    return false;
+}
+fn flash_addr(b: *SpiBus, a: int) { spi_byte(b, (a >> 16) & 255); spi_byte(b, (a >> 8) & 255); spi_byte(b, a & 255); }
+fn flash_read(b: *SpiBus, addr: int, buf: *u8, n: int) {
+    spi_begin(b); spi_byte(b, FLASH_READ); flash_addr(b, addr); spi_read(b, buf, n); spi_end(b);
+}
+/// program up to one page; the bytes must not cross a 256-byte page boundary (flash_write below splits for you)
+fn flash_page_program(b: *SpiBus, addr: int, buf: *u8, n: int) -> bool {
+    flash_write_enable(b);
+    spi_begin(b); spi_byte(b, FLASH_PP); flash_addr(b, addr); spi_write(b, buf, n); spi_end(b);
+    return flash_wait(b, 100000);
+}
+/// write any number of bytes to erased flash, page by page
+fn flash_write(b: *SpiBus, addr: int, buf: *u8, n: int) -> bool {
+    var done = 0;
+    while (done < n) {
+        let a = addr + done;
+        var chunk = FLASH_PAGE - (a % FLASH_PAGE);
+        if (chunk > n - done) { chunk = n - done; }
+        if (!flash_page_program(b, a, buf + done, chunk)) { return false; }
+        done = done + chunk;
+    }
+    return true;
+}
+fn flash_sector_erase(b: *SpiBus, addr: int) -> bool {
+    flash_write_enable(b);
+    spi_begin(b); spi_byte(b, FLASH_SE4K); flash_addr(b, addr); spi_end(b);
+    return flash_wait(b, 1000000);
+}
+fn flash_chip_erase(b: *SpiBus) -> bool { flash_write_enable(b); flash_command(b, FLASH_CE); return flash_wait(b, 1000000); }

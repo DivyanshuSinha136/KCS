@@ -1,0 +1,102 @@
+// rv.kc -- helpers for RISC-V machine-mode programs (microcontrollers, QEMU virt, bare-metal boards).   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "rv.kc";
+// Everything here is plain KingCobra on top of the csr_* / wfi / fence intrinsics; the register addresses follow the SiFive CLINT / PLIC
+// layout used by QEMU `virt`, FE310 and many other cores. Change the `*_base` variables for your chip before using the helpers.
+import "mcu.kc";
+
+// ------------------------------------------------------------------ CSR numbers and bits
+const CSR_MSTATUS = 0x300;
+const CSR_MISA = 0x301;
+const CSR_MIE = 0x304;
+const CSR_MTVEC = 0x305;
+const CSR_MSCRATCH = 0x340;
+const CSR_MEPC = 0x341;
+const CSR_MCAUSE = 0x342;
+const CSR_MTVAL = 0x343;
+const CSR_MIP = 0x344;
+const CSR_MCYCLE = 0xB00;
+const CSR_MCYCLEH = 0xB80;
+const CSR_MHARTID = 0xF14;
+
+const MSTATUS_MIE = 0x8;
+const MIE_MSIE = 0x8;               // software interrupt enable
+const MIE_MTIE = 0x80;              // timer interrupt enable
+const MIE_MEIE = 0x800;             // external interrupt enable
+
+// ------------------------------------------------------------------ hart, traps, interrupts
+fn hart_id() -> int { return csr_read(CSR_MHARTID); }
+fn cycle_count() -> int { return csr_read(CSR_MCYCLE); }                       // low word (the whole counter on riscv64)
+fn trap_vector_set(handler: int) { csr_write(CSR_MTVEC, handler & -4); }       // direct mode: every trap enters `handler`
+fn trap_cause() -> int { return csr_read(CSR_MCAUSE); }
+fn trap_pc() -> int { return csr_read(CSR_MEPC); }
+fn trap_value() -> int { return csr_read(CSR_MTVAL); }
+/// true when mcause describes an interrupt (top bit set), false for an exception
+fn trap_is_interrupt(cause: int) -> bool { return cause < 0; }
+/// the cause code without the interrupt bit: 7 = machine timer, 11 = machine external, 3 = software
+fn trap_code(cause: int) -> int { return cause & 0x7FFFFFF; }
+fn irq_unmask(mask: int) { csr_set(CSR_MIE, mask); }          // enable single sources: MIE_MTIE, MIE_MEIE, MIE_MSIE
+fn irq_mask(mask: int) { csr_clear(CSR_MIE, mask); }
+/// disable interrupts and return the previous state for irq_restore (critical sections)
+fn irq_save() -> int { return csr_clear(CSR_MSTATUS, MSTATUS_MIE) & MSTATUS_MIE; }
+fn irq_restore(state: int) { if (state != 0) { csr_set(CSR_MSTATUS, MSTATUS_MIE); } }
+/// skip the instruction that trapped (an ecall / ebreak handler): all RISC-V instructions kcs emits are 4 bytes
+fn trap_return_next() { csr_write(CSR_MEPC, csr_read(CSR_MEPC) + 4); }
+
+// ------------------------------------------------------------------ CLINT: machine timer (mtime / mtimecmp)
+var clint_base: int = 0x02000000;
+var mtime_hz: int = 10000000;                                  // QEMU virt: 10 MHz; set it for your chip
+
+fn mtime_lo() -> int { return *((clint_base + 0xBFF8) as *u32); }
+fn mtime_hi() -> int { return *((clint_base + 0xBFFC) as *u32); }
+/// the timer as it is read by ticks(): one word that wraps; compare with ticks_since()
+fn ticks() -> int { return mtime_lo(); }
+fn ticks_since(start: int) -> usize { return (mtime_lo() - start) as usize; }
+
+/// mtimecmp = absolute 64-bit time (hi, lo); written in the order the spec asks for so no spurious interrupt fires
+fn timer_set_cmp(hi: int, lo: int) {
+    let cmp = (clint_base + 0x4000) as *u32;
+    cmp[1] = 0xFFFFFFFF;
+    cmp[0] = lo;
+    cmp[1] = hi;
+}
+/// arrange the next machine-timer interrupt `delta` ticks from now (and clear a pending one by moving mtimecmp)
+fn timer_after(delta: usize) {
+    var hi = mtime_hi();
+    let lo = mtime_lo();
+    if (mtime_hi() != hi) { hi = mtime_hi(); }                 // the high word moved while we read the low one: read again
+    let nlo = (lo as usize) + delta;
+    var nhi = hi;
+    if (nlo < (lo as usize)) { nhi = hi + 1; }                 // carry
+    timer_set_cmp(nhi, nlo as int);
+}
+/// no timer interrupt until further notice
+fn timer_stop() { timer_set_cmp(0xFFFFFFFF, 0xFFFFFFFF); }
+/// start periodic or one-shot tick interrupts: enables MTIE and the global interrupt flag
+fn timer_irq_start(delta: usize) { timer_after(delta); irq_unmask(MIE_MTIE); irq_enable(); }
+
+fn delay_ticks(n: usize) { let t0 = ticks(); while (ticks_since(t0) < n) { } }
+fn delay_us(us: int) { delay_ticks(((mtime_hz / 1000000) * us) as usize); }
+fn delay_ms(ms: int) { var i = 0; while (i < ms) { delay_ticks((mtime_hz / 1000) as usize); i++; } }
+
+// ------------------------------------------------------------------ PLIC: external interrupts
+var plic_base: int = 0x0C000000;
+
+fn plic_set_priority(source: int, prio: int) { *((plic_base + 4 * source) as *u32) = prio; }
+/// enable one source for this hart (context 2 * hart_id = machine mode) and open the threshold
+fn plic_enable(source: int) {
+    let ctx = 2 * hart_id();
+    let en = (plic_base + 0x2000 + 0x80 * ctx + 4 * (source / 32)) as *u32;
+    *en = (*en) | (1 << (source % 32));
+    *((plic_base + 0x200000 + 0x1000 * ctx) as *u32) = 0;
+}
+/// the highest-priority pending source (0 = none); call plic_complete(id) when it is handled
+fn plic_claim() -> int { return *((plic_base + 0x200004 + 0x1000 * (2 * hart_id())) as *u32); }
+fn plic_complete(id: int) { *((plic_base + 0x200004 + 0x1000 * (2 * hart_id())) as *u32) = id; }
+
+// ------------------------------------------------------------------ atomics (need `a` in -march, e.g. -march=rv32ima)
+#ifdef __RISCV_ATOMIC__
+/// a spin lock: 0 = free, 1 = taken
+fn spin_lock(l: *int) { while (atomic_xchg(l, 1) != 0) { pause(); } fence(); }
+fn spin_unlock(l: *int) { fence(); *l = 0; }
+fn spin_trylock(l: *int) -> bool { if (atomic_xchg(l, 1) == 0) { fence(); return true; } return false; }
+#endif

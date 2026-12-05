@@ -1,0 +1,383 @@
+// usb.kc -- a USB 2.0 full-speed DEVICE stack: control-transfer state machine and the standard requests on endpoint 0, descriptor builders,
+// a CDC-ACM virtual serial port and a HID boot keyboard. It talks to the controller through five hooks; a controller driver (DWC2, USBHS,
+// Chipidea, ...) is the only chip-specific code you add.   Author: Divyanshu Sinha (MIT License)
+//   kcs prog.kc --target=riscv32 -I lib        then   import "usb.kc";
+//
+// Controller side:                                          the stack calls
+//   usb_hw_ep_open(addr, type, max_packet)                  open an endpoint (addr bit 7 = IN); type 0 control, 1 isochronous, 2 bulk, 3 interrupt
+//   usb_hw_ep_write(addr, data, len)                        start sending one packet (len 0 = zero-length packet); the data stays valid until usb_in_complete
+//   usb_hw_ep_arm_out(addr, buf, max)                       receive the next OUT packet into buf (at most max bytes)
+//   usb_hw_ep_stall(addr)                                   answer the endpoint with STALL
+//   usb_hw_set_address(a)                                   program the device address (after the status stage of SET_ADDRESS)
+// Events your controller driver reports:
+//   usb_bus_reset()   usb_setup(pkt8)   usb_out_complete(addr, n)   usb_in_complete(addr)
+import "mcu.kc";
+
+var usb_hw_ep_open: fn(int, int, int);
+var usb_hw_ep_write: fn(int, *u8, int);
+var usb_hw_ep_arm_out: fn(int, *u8, int);
+var usb_hw_ep_stall: fn(int);
+var usb_hw_set_address: fn(int);
+
+const USB_TYPE_STANDARD = 0;
+const USB_TYPE_CLASS = 1;
+const USB_REQ_GET_STATUS = 0;
+const USB_REQ_CLEAR_FEATURE = 1;
+const USB_REQ_SET_FEATURE = 3;
+const USB_REQ_SET_ADDRESS = 5;
+const USB_REQ_GET_DESCRIPTOR = 6;
+const USB_REQ_GET_CONFIGURATION = 8;
+const USB_REQ_SET_CONFIGURATION = 9;
+const USB_REQ_GET_INTERFACE = 10;
+const USB_REQ_SET_INTERFACE = 11;
+const USB_DESC_DEVICE = 1;
+const USB_DESC_CONFIG = 2;
+const USB_DESC_STRING = 3;
+const USB_DESC_INTERFACE = 4;
+const USB_DESC_ENDPOINT = 5;
+const USB_DESC_HID = 0x21;
+const USB_DESC_HID_REPORT = 0x22;
+const USB_STATE_DEFAULT = 0;
+const USB_STATE_ADDRESSED = 1;
+const USB_STATE_CONFIGURED = 2;
+
+// ------------------------------------------------------------------ stack state
+var usb_dev_desc: *u8;                   // 18-byte device descriptor
+var usb_cfg_desc: *u8;                   // configuration 1 (all its descriptors); usb_cfg_len = wTotalLength
+var usb_cfg_len: int;
+var usb_strings: **u8;                   // string table: index 1.. = usb_strings[i - 1] (ASCII)
+var usb_n_strings: int;
+var usb_hid_report: *u8;                 // HID report descriptor and its length
+var usb_hid_report_len: int;
+var usb_ep0_max: int = 64;
+
+var usb_state: int;
+var usb_config: int;
+var usb_pending_addr: int = -1;
+var usb_ctl_buf: *u8;                    // data stage IN: what is being sent
+var usb_ctl_len: int;                    // total to send (already limited by wLength)
+var usb_ctl_sent: int;
+var usb_ctl_zlp: int;                    // a zero-length packet must end the data stage
+var usb_ctl_out_need: int;               // data stage OUT: bytes still expected
+var usb_ctl_out_got: int;
+var usb_ctl_out_req: int;                // the request whose data stage is running
+var usb_ctl_out: u8[64];
+var usb_scratch: u8[64];                 // short descriptors and status words are built here
+var usb_halted: int;                     // bit n set = endpoint n (OUT) halted, bit 16+n = IN
+var usb_stat_setups: int;
+
+fn usb_u16(p: *u8, i: int) -> int { return (p[i] as int) | ((p[i + 1] as int) << 8); }
+fn usb_put16(p: *u8, i: int, v: int) { p[i] = (v & 255) as u8; p[i + 1] = ((v >> 8) & 255) as u8; }
+
+fn usb_stall_ep0() { usb_hw_ep_stall(0x80); usb_hw_ep_stall(0x00); }
+/// send up to one packet of the data stage; sets the ZLP flag when the transfer ends on a packet boundary
+fn usb_ctl_send_next() {
+    var n = usb_ctl_len - usb_ctl_sent;
+    if (n > usb_ep0_max) { n = usb_ep0_max; }
+    usb_hw_ep_write(0x80, usb_ctl_buf + usb_ctl_sent, n);
+    usb_ctl_sent = usb_ctl_sent + n;
+}
+/// begin an IN data stage of `len` bytes, never more than the host asked for (wLength); a short answer that ends exactly on a packet
+/// boundary needs a zero-length packet so the host knows it is over
+fn usb_ctl_in(buf: *u8, len: int, wlength: int) {
+    var n = len;
+    var short = false;
+    if (n > wlength) { n = wlength; } else { short = true; }
+    usb_ctl_buf = buf; usb_ctl_len = n; usb_ctl_sent = 0;
+    usb_ctl_zlp = (short && n > 0 && n % usb_ep0_max == 0) ? 1 : 0;
+    usb_ctl_send_next();
+}
+fn usb_ctl_status_in() { usb_hw_ep_write(0x80, usb_ctl_buf, 0); }       // zero-length IN packet
+
+// ------------------------------------------------------------------ descriptors
+/// UTF-16 string descriptor for index idx into usb_scratch; index 0 is the language id list (US English)
+fn usb_string_desc(idx: int) -> int {
+    if (idx == 0) { usb_scratch[0] = 4; usb_scratch[1] = 3; usb_scratch[2] = 0x09; usb_scratch[3] = 0x04; return 4; }
+    if (idx > usb_n_strings) { return -1; }
+    let s = usb_strings[idx - 1];
+    var n = 0;
+    while (s[n] != 0 && n < 31) { usb_scratch[2 + 2 * n] = s[n]; usb_scratch[3 + 2 * n] = 0; n++; }
+    usb_scratch[0] = (2 + 2 * n) as u8; usb_scratch[1] = 3;
+    return 2 + 2 * n;
+}
+
+/// device descriptor (18 bytes)
+fn usb_desc_device(b: *u8, cls: int, sub: int, proto: int, vid: int, pid: int, bcd: int, imanuf: int, iprod: int, iserial: int) -> int {
+    b[0] = 18; b[1] = 1; usb_put16(b, 2, 0x0200); b[4] = cls as u8; b[5] = sub as u8; b[6] = proto as u8; b[7] = 64;
+    usb_put16(b, 8, vid); usb_put16(b, 10, pid); usb_put16(b, 12, bcd);
+    b[14] = imanuf as u8; b[15] = iprod as u8; b[16] = iserial as u8; b[17] = 1;
+    return 18;
+}
+fn usb_desc_config(b: *u8, total: int, ninterfaces: int, istr: int, self_powered: bool, max_ma: int) -> int {
+    b[0] = 9; b[1] = 2; usb_put16(b, 2, total); b[4] = ninterfaces as u8; b[5] = 1; b[6] = istr as u8;
+    b[7] = (self_powered ? 0xC0 : 0x80) as u8; b[8] = (max_ma / 2) as u8;
+    return 9;
+}
+fn usb_desc_interface(b: *u8, num: int, neps: int, cls: int, sub: int, proto: int, istr: int) -> int {
+    b[0] = 9; b[1] = 4; b[2] = num as u8; b[3] = 0; b[4] = neps as u8; b[5] = cls as u8; b[6] = sub as u8; b[7] = proto as u8; b[8] = istr as u8;
+    return 9;
+}
+fn usb_desc_endpoint(b: *u8, addr: int, attr: int, max_packet: int, interval: int) -> int {
+    b[0] = 7; b[1] = 5; b[2] = addr as u8; b[3] = attr as u8; usb_put16(b, 4, max_packet); b[6] = interval as u8;
+    return 7;
+}
+
+// CDC-ACM virtual serial port: notification (interrupt IN), bulk OUT, bulk IN
+var cdc_ep_notify: int = 0x81;
+var cdc_ep_out: int = 0x02;
+var cdc_ep_in: int = 0x82;
+const CDC_BULK_MAX = 64;
+/// configuration with two interfaces (communication 0, data 1), returns its total length
+fn usb_desc_cdc_config(b: *u8, istr: int) -> int {
+    var n = 9;
+    // interface association: interfaces 0..1 form one function (class 2 / ACM / AT commands)
+    b[n] = 8; b[n + 1] = 0x0B; b[n + 2] = 0; b[n + 3] = 2; b[n + 4] = 2; b[n + 5] = 2; b[n + 6] = 1; b[n + 7] = 0; n = n + 8;
+    n = n + usb_desc_interface(b + n, 0, 1, 2, 2, 1, 0);
+    b[n] = 5; b[n + 1] = 0x24; b[n + 2] = 0; usb_put16(b, n + 3, 0x0110); n = n + 5;                   // header functional descriptor
+    b[n] = 5; b[n + 1] = 0x24; b[n + 2] = 1; b[n + 3] = 0; b[n + 4] = 1; n = n + 5;                    // call management: data over interface 1
+    b[n] = 4; b[n + 1] = 0x24; b[n + 2] = 2; b[n + 3] = 2; n = n + 4;                                  // ACM: line coding + control line state
+    b[n] = 5; b[n + 1] = 0x24; b[n + 2] = 6; b[n + 3] = 0; b[n + 4] = 1; n = n + 5;                    // union: master 0, slave 1
+    n = n + usb_desc_endpoint(b + n, cdc_ep_notify, 3, 8, 16);
+    n = n + usb_desc_interface(b + n, 1, 2, 0x0A, 0, 0, 0);
+    n = n + usb_desc_endpoint(b + n, cdc_ep_out, 2, CDC_BULK_MAX, 0);
+    n = n + usb_desc_endpoint(b + n, cdc_ep_in, 2, CDC_BULK_MAX, 0);
+    usb_desc_config(b, n, 2, istr, false, 100);
+    return n;
+}
+
+// HID boot keyboard
+var hid_ep_in: int = 0x81;
+var hid_kbd_report: u8[63] = [0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+    0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03,
+    0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0];
+fn usb_desc_hid_keyboard_config(b: *u8, istr: int) -> int {
+    var n = 9;
+    n = n + usb_desc_interface(b + n, 0, 1, 3, 1, 1, 0);                                              // HID, boot interface, keyboard
+    b[n] = 9; b[n + 1] = 0x21; usb_put16(b, n + 2, 0x0111); b[n + 4] = 0; b[n + 5] = 1; b[n + 6] = 0x22; usb_put16(b, n + 7, 63); n = n + 9;
+    n = n + usb_desc_endpoint(b + n, hid_ep_in, 3, 8, 10);
+    usb_desc_config(b, n, 1, istr, false, 100);
+    return n;
+}
+
+// ------------------------------------------------------------------ CDC-ACM and HID state
+var cdc_line: u8[7] = [0x00, 0xC2, 0x01, 0x00, 0, 0, 8];        // 115200 baud, 1 stop bit, no parity, 8 data bits
+var cdc_control: int;                                             // bit 0 DTR, bit 1 RTS
+var cdc_rx_ring: Ring;
+var cdc_rx_buf: u8[64];
+var cdc_tx_buf: u8[256];
+var cdc_tx_len: int;
+var cdc_tx_sent: int;
+var cdc_tx_busy: int;
+var cdc_tx_zlp: int;
+var cdc_break_ms: int;
+var cdc_rx_dropped: int;
+var hid_idle: int;
+var hid_protocol: int = 1;
+var hid_tx: u8[8];
+var hid_tx_busy: int;
+
+fn cdc_baud() -> int { return (cdc_line[0] as int) | ((cdc_line[1] as int) << 8) | ((cdc_line[2] as int) << 16) | ((cdc_line[3] as int) << 24); }
+fn cdc_stop_bits() -> int { return cdc_line[4] as int; }              // 0 = 1, 1 = 1.5, 2 = 2
+fn cdc_parity() -> int { return cdc_line[5] as int; }                // 0 none, 1 odd, 2 even, 3 mark, 4 space
+fn cdc_data_bits() -> int { return cdc_line[6] as int; }
+fn cdc_dtr() -> bool { return (cdc_control & 1) != 0; }
+fn cdc_rts() -> bool { return (cdc_control & 2) != 0; }
+fn cdc_connected() -> bool { return usb_state == USB_STATE_CONFIGURED && cdc_dtr(); }
+fn cdc_available() -> int { return ring_count(&cdc_rx_ring); }
+fn cdc_read() -> int { return ring_pop(&cdc_rx_ring); }
+fn cdc_tx_next() {
+    var n = cdc_tx_len - cdc_tx_sent;
+    if (n > CDC_BULK_MAX) { n = CDC_BULK_MAX; }
+    usb_hw_ep_write(cdc_ep_in, &cdc_tx_buf[0] + cdc_tx_sent, n);
+    cdc_tx_sent = cdc_tx_sent + n;
+}
+/// queue up to 256 bytes for the host; returns the bytes accepted (0 while the previous write is still on its way)
+fn cdc_write(p: *u8, n: int) -> int {
+    if (cdc_tx_busy != 0 || usb_state != USB_STATE_CONFIGURED) { return 0; }
+    var k = n;
+    if (k > 256) { k = 256; }
+    mem_copy(&cdc_tx_buf[0], p, k);
+    cdc_tx_len = k; cdc_tx_sent = 0; cdc_tx_busy = 1;
+    cdc_tx_zlp = (k > 0 && k % CDC_BULK_MAX == 0) ? 1 : 0;
+    cdc_tx_next();
+    return k;
+}
+fn cdc_puts(s: *u8) -> int { return cdc_write(s, str_len(s)); }
+
+/// ASCII to a keyboard usage id (low byte) and the shift flag (bit 8); 0 when the character has no key
+fn hid_ascii_to_key(c: int) -> int {
+    if (c >= 'a' && c <= 'z') { return 4 + (c - 'a'); }
+    if (c >= 'A' && c <= 'Z') { return (4 + (c - 'A')) | 0x100; }
+    if (c >= '1' && c <= '9') { return 30 + (c - '1'); }
+    if (c == '0') { return 39; }
+    if (c == '\n') { return 40; }
+    if (c == 27) { return 41; }
+    if (c == 8) { return 42; }
+    if (c == '\t') { return 43; }
+    if (c == ' ') { return 44; }
+    if (c == '-') { return 45; }
+    if (c == '=') { return 46; }
+    if (c == ',') { return 54; }
+    if (c == '.') { return 55; }
+    if (c == '/') { return 56; }
+    if (c == '!') { return 30 | 0x100; }
+    if (c == '@') { return 31 | 0x100; }
+    if (c == '#') { return 32 | 0x100; }
+    return 0;
+}
+/// send one 8-byte keyboard report: modifiers (bit 1 = left shift), then up to six key usage ids
+fn hid_send_report(mods: int, k0: int, k1: int, k2: int, k3: int, k4: int, k5: int) -> bool {
+    if (hid_tx_busy != 0 || usb_state != USB_STATE_CONFIGURED) { return false; }
+    hid_tx[0] = mods as u8; hid_tx[1] = 0; hid_tx[2] = k0 as u8; hid_tx[3] = k1 as u8; hid_tx[4] = k2 as u8; hid_tx[5] = k3 as u8; hid_tx[6] = k4 as u8; hid_tx[7] = k5 as u8;
+    hid_tx_busy = 1;
+    usb_hw_ep_write(hid_ep_in, &hid_tx[0], 8);
+    return true;
+}
+fn hid_press(c: int) -> bool { let k = hid_ascii_to_key(c); if (k == 0) { return false; } return hid_send_report((k & 0x100) != 0 ? 2 : 0, k & 255, 0, 0, 0, 0, 0); }
+fn hid_release() -> bool { return hid_send_report(0, 0, 0, 0, 0, 0, 0); }
+
+// ------------------------------------------------------------------ requests
+/// open every endpoint of the active configuration (found by walking its descriptors) and arm the OUT ones
+fn usb_open_endpoints() {
+    var i = 0;
+    while (i + 1 < usb_cfg_len && usb_cfg_desc[i] != 0) {
+        if (usb_cfg_desc[i + 1] == USB_DESC_ENDPOINT) {
+            let addr = usb_cfg_desc[i + 2] as int;
+            let mp = usb_u16(usb_cfg_desc, i + 4);
+            usb_hw_ep_open(addr, (usb_cfg_desc[i + 3] & 3) as int, mp);
+            if (addr == cdc_ep_out) { usb_hw_ep_arm_out(addr, &cdc_rx_buf[0], CDC_BULK_MAX); }
+        }
+        i = i + (usb_cfg_desc[i] as int);
+    }
+}
+fn usb_ep_bit(ep: int) -> int { return (ep & 0x80) != 0 ? (1 << (16 + (ep & 15))) : (1 << (ep & 15)); }
+
+/// answer a request that has no data stage with the status stage; or STALL
+fn usb_ok() { usb_ctl_status_in(); }
+
+fn usb_std_request(bm: int, req: int, wvalue: int, windex: int, wlength: int) {
+    let recipient = bm & 31;
+    if (req == USB_REQ_GET_STATUS) {
+        var st = 0;
+        if (recipient == 2) { st = (usb_halted & usb_ep_bit(windex)) != 0 ? 1 : 0; }
+        usb_put16(&usb_scratch[0], 0, st);
+        usb_ctl_in(&usb_scratch[0], 2, wlength);
+    } else if (req == USB_REQ_CLEAR_FEATURE || req == USB_REQ_SET_FEATURE) {
+        if (recipient == 2 && wvalue == 0) {                                // ENDPOINT_HALT
+            if (req == USB_REQ_SET_FEATURE) { usb_halted = usb_halted | usb_ep_bit(windex); usb_hw_ep_stall(windex); }
+            else { usb_halted = usb_halted & ~usb_ep_bit(windex); }
+            usb_ok();
+        } else if (recipient == 0) { usb_ok(); }                            // remote wakeup: accepted, unused
+        else { usb_stall_ep0(); }
+    } else if (req == USB_REQ_SET_ADDRESS) {
+        usb_pending_addr = wvalue & 127;
+        usb_ok();
+    } else if (req == USB_REQ_GET_DESCRIPTOR) {
+        let t = (wvalue >> 8) & 255;
+        let idx = wvalue & 255;
+        if (t == USB_DESC_DEVICE) { usb_ctl_in(usb_dev_desc, 18, wlength); }
+        else if (t == USB_DESC_CONFIG) { usb_ctl_in(usb_cfg_desc, usb_cfg_len, wlength); }
+        else if (t == USB_DESC_STRING) {
+            let n = usb_string_desc(idx);
+            if (n < 0) { usb_stall_ep0(); } else { usb_ctl_in(&usb_scratch[0], n, wlength); }
+        }
+        else if (t == USB_DESC_HID_REPORT && recipient == 1) { usb_ctl_in(usb_hid_report, usb_hid_report_len, wlength); }
+        else { usb_stall_ep0(); }                                           // device qualifier etc.: not a high-speed device
+    } else if (req == USB_REQ_GET_CONFIGURATION) {
+        usb_scratch[0] = usb_config as u8; usb_ctl_in(&usb_scratch[0], 1, wlength);
+    } else if (req == USB_REQ_SET_CONFIGURATION) {
+        if (wvalue > 1) { usb_stall_ep0(); return; }
+        usb_config = wvalue;
+        if (wvalue == 0) { usb_state = USB_STATE_ADDRESSED; }
+        else { usb_state = USB_STATE_CONFIGURED; usb_open_endpoints(); }
+        usb_ok();
+    } else if (req == USB_REQ_GET_INTERFACE) {
+        usb_scratch[0] = 0; usb_ctl_in(&usb_scratch[0], 1, wlength);
+    } else if (req == USB_REQ_SET_INTERFACE) {
+        if (wvalue == 0) { usb_ok(); } else { usb_stall_ep0(); }
+    } else { usb_stall_ep0(); }
+}
+
+fn usb_class_request(bm: int, req: int, wvalue: int, windex: int, wlength: int) {
+    if (req == 0x20) {                                                      // CDC SET_LINE_CODING: 7 bytes follow
+        if (wlength != 7) { usb_stall_ep0(); return; }
+        usb_ctl_out_need = 7; usb_ctl_out_got = 0; usb_ctl_out_req = req;
+        usb_hw_ep_arm_out(0x00, &usb_ctl_out[0], 7);
+    } else if (req == 0x21) { usb_ctl_in(&cdc_line[0], 7, wlength); }       // CDC GET_LINE_CODING
+    else if (req == 0x22) { cdc_control = wvalue & 3; usb_ok(); }           // SET_CONTROL_LINE_STATE: DTR / RTS
+    else if (req == 0x23) { cdc_break_ms = wvalue; usb_ok(); }              // SEND_BREAK
+    else if (req == 0x0A) { hid_idle = (wvalue >> 8) & 255; usb_ok(); }     // HID SET_IDLE
+    else if (req == 0x02) { usb_scratch[0] = hid_idle as u8; usb_ctl_in(&usb_scratch[0], 1, wlength); }     // GET_IDLE
+    else if (req == 0x0B) { hid_protocol = wvalue & 1; usb_ok(); }          // SET_PROTOCOL: 0 boot, 1 report
+    else if (req == 0x03) { usb_scratch[0] = hid_protocol as u8; usb_ctl_in(&usb_scratch[0], 1, wlength); }
+    else if (req == 0x01) { for (i in 0..8) { usb_scratch[i] = hid_tx[i]; } usb_ctl_in(&usb_scratch[0], 8, wlength); }     // GET_REPORT: the last input report
+    else if (req == 0x09) {                                                 // SET_REPORT (keyboard LEDs): take and ignore the data
+        usb_ctl_out_need = wlength > 8 ? 8 : wlength; usb_ctl_out_got = 0; usb_ctl_out_req = req;
+        if (usb_ctl_out_need == 0) { usb_ok(); } else { usb_hw_ep_arm_out(0x00, &usb_ctl_out[0], usb_ctl_out_need); }
+    }
+    else { usb_stall_ep0(); }
+}
+
+// ------------------------------------------------------------------ events from the controller
+fn usb_bus_reset() {
+    usb_state = USB_STATE_DEFAULT; usb_config = 0; usb_pending_addr = -1; usb_halted = 0;
+    cdc_control = 0; cdc_tx_busy = 0; hid_tx_busy = 0;
+    ring_init(&cdc_rx_ring);
+    usb_hw_ep_open(0x00, 0, usb_ep0_max);
+    usb_hw_ep_open(0x80, 0, usb_ep0_max);
+}
+/// an 8-byte SETUP packet arrived on endpoint 0
+fn usb_setup(pkt: *u8) {
+    usb_stat_setups++;
+    let bm = pkt[0] as int;
+    let req = pkt[1] as int;
+    let wvalue = usb_u16(pkt, 2);
+    let windex = usb_u16(pkt, 4);
+    let wlength = usb_u16(pkt, 6);
+    usb_ctl_out_need = 0; usb_ctl_len = 0; usb_ctl_sent = 0; usb_ctl_zlp = 0;
+    let t = (bm >> 5) & 3;
+    if (t == USB_TYPE_STANDARD) { usb_std_request(bm, req, wvalue, windex, wlength); }
+    else if (t == USB_TYPE_CLASS) { usb_class_request(bm, req, wvalue, windex, wlength); }
+    else { usb_stall_ep0(); }
+}
+/// an IN packet was sent and acknowledged by the host
+fn usb_in_complete(ep: int) {
+    if (ep == 0x80 || ep == 0) {
+        if (usb_pending_addr >= 0 && usb_ctl_len == 0) {                    // SET_ADDRESS takes effect after its status stage
+            usb_hw_set_address(usb_pending_addr);
+            usb_state = usb_pending_addr == 0 ? USB_STATE_DEFAULT : USB_STATE_ADDRESSED;
+            usb_pending_addr = -1;
+            return;
+        }
+        if (usb_ctl_sent < usb_ctl_len) { usb_ctl_send_next(); return; }
+        if (usb_ctl_zlp != 0) { usb_ctl_zlp = 0; usb_hw_ep_write(0x80, usb_ctl_buf, 0); return; }
+        if (usb_ctl_len > 0) { usb_hw_ep_arm_out(0x00, &usb_ctl_out[0], 0); }         // status stage of an IN transfer: the host sends a zero-length OUT
+        usb_ctl_len = 0;
+        return;
+    }
+    if (ep == cdc_ep_in) {
+        if (cdc_tx_sent < cdc_tx_len) { cdc_tx_next(); return; }
+        if (cdc_tx_zlp != 0) { cdc_tx_zlp = 0; usb_hw_ep_write(cdc_ep_in, &cdc_tx_buf[0], 0); return; }
+        cdc_tx_busy = 0;
+        return;
+    }
+    if (ep == hid_ep_in) { hid_tx_busy = 0; }
+}
+/// an OUT packet of n bytes arrived in the buffer given to usb_hw_ep_arm_out
+fn usb_out_complete(ep: int, n: int) {
+    if (ep == 0) {
+        if (usb_ctl_out_need > 0) {
+            usb_ctl_out_got = usb_ctl_out_got + n;
+            if (usb_ctl_out_got >= usb_ctl_out_need) {
+                if (usb_ctl_out_req == 0x20) { for (i in 0..7) { cdc_line[i] = usb_ctl_out[i]; } }
+                usb_ctl_out_need = 0;
+                usb_ctl_status_in();
+            }
+        }
+        return;
+    }
+    if (ep == cdc_ep_out) {
+        for (i in 0..n) { if (!ring_push(&cdc_rx_ring, cdc_rx_buf[i] as int)) { cdc_rx_dropped++; } }
+        usb_hw_ep_arm_out(ep, &cdc_rx_buf[0], CDC_BULK_MAX);
+    }
+}

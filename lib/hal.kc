@@ -1,0 +1,34 @@
+// hal.kc -- the pin and delay layer under the bit-banged drivers (i2c.kc, spi.kc, uart.kc soft UART).   Author: Divyanshu Sinha (MIT License)
+// A pin is a number (a bit of a GPIO register). By default pins are read from `hal_in_reg`, written through `hal_out_reg` and switched between
+// input and output with `hal_dir_reg` (1 = output), the layout of most memory-mapped GPIO blocks. For anything else replace the three hooks
+// (`hal_pin_write_hook`, `hal_pin_read_hook`, `hal_pin_mode_hook`) with your own functions, and `hal_delay_hook` for a precise delay.
+import "mcu.kc";
+
+var hal_in_reg: int = 0x10060000;
+var hal_out_reg: int = 0x10060004;
+var hal_dir_reg: int = 0x10060008;
+var hal_loops_per_us: int = 1;                      // calibrate: busy-loop iterations that take one microsecond
+
+fn hal_pin_write_mmio(pin: int, level: int) {
+    if (level != 0) { mmio_set32(hal_out_reg, 1 << pin); } else { mmio_clr32(hal_out_reg, 1 << pin); }
+}
+fn hal_pin_read_mmio(pin: int) -> int { return (mmio_r32(hal_in_reg) >> pin) & 1; }
+/// mode 1 = output (drive the latch), 0 = input (released: an external pull-up makes it high)
+fn hal_pin_mode_mmio(pin: int, output: int) {
+    if (output != 0) { mmio_set32(hal_dir_reg, 1 << pin); } else { mmio_clr32(hal_dir_reg, 1 << pin); }
+}
+fn hal_delay_busy(us: int) { delay_loops(us * hal_loops_per_us); }
+
+var hal_pin_write_hook: fn(int, int);               // unset (0) = the MMIO functions above
+var hal_pin_read_hook: fn(int) -> int;
+var hal_pin_mode_hook: fn(int, int);
+var hal_delay_hook: fn(int);
+
+fn hal_pin_write(pin: int, level: int) { if ((hal_pin_write_hook as int) != 0) { hal_pin_write_hook(pin, level); } else { hal_pin_write_mmio(pin, level); } }
+fn hal_pin_read(pin: int) -> int { if ((hal_pin_read_hook as int) != 0) { return hal_pin_read_hook(pin); } return hal_pin_read_mmio(pin); }
+fn hal_pin_mode(pin: int, output: int) { if ((hal_pin_mode_hook as int) != 0) { hal_pin_mode_hook(pin, output); } else { hal_pin_mode_mmio(pin, output); } }
+fn hal_delay_us(us: int) { if ((hal_delay_hook as int) != 0) { hal_delay_hook(us); } else { hal_delay_busy(us); } }
+
+/// open-drain helpers: low = drive 0, release = let the pull-up raise the line
+fn hal_pin_low(pin: int) { hal_pin_write(pin, 0); hal_pin_mode(pin, 1); }
+fn hal_pin_release(pin: int) { hal_pin_mode(pin, 0); }
