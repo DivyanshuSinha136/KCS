@@ -1,0 +1,1061 @@
+// o1em.kc -- -O1: x86-64 emission from the allocated IR.   Author: Divyanshu Sinha (MIT License)
+//
+// Scratch registers (never allocated): rax, rcx, rdx, r11 and two xmm registers hold spilled operands, constants,
+// the dividend / divisor of div, shift counts and the temporaries of parallel moves.
+import "o1ra.kc";
+
+var lab_x: int[65536];
+var mo_kind: int;              // 0 [base + idx*scale + disp], 1 [rip + section offset]
+var mo_b: int;
+var mo_x: int;
+var mo_s: int;
+var mo_d: int;
+var mo_sec: int;
+var em_frame_at: int;
+var opt_fma: int;              // -mfma: fuse a*b+c in double arithmetic (changes rounding, needs an FMA3 CPU)
+var opt_avx2: int;             // -mavx2: 256-bit VEX vector loops
+var opt_vec: int = 1;          // SSE2 loop vectoriser
+
+fn spilled(v: int) -> bool { return v_reg[v] < 0 && !is_remat(v); }
+
+/// value of general vreg `v` in a register (loads spills / materialises constants into `sc`)
+fn rd(v: int, sc: int) -> int {
+    if (is_remat(v)) { mov_ri(sc, v_kval[v]); return sc; }
+    if (v_reg[v] < 0) { load(sc, RBP, v_slot[v], 8, 0); return sc; }
+    return v_reg[v];
+}
+fn rdf(v: int, sc: int) -> int {
+    if (v_reg[v] < 0) { movsd_load(sc, RBP, -1, 1, v_slot[v]); return sc; }
+    return v_reg[v];
+}
+fn wd(v: int, sc: int) -> int { if (v_reg[v] >= 0) { return v_reg[v]; } return sc; }
+fn wc(v: int, r: int) { if (v_reg[v] < 0 && v_slot[v] != 0) { store(RBP, v_slot[v], r, 8); } }
+fn wcf(v: int, r: int) { if (v_reg[v] < 0 && v_slot[v] != 0) { movsd_store(RBP, -1, 1, v_slot[v], r); } }
+
+// ---- memory operands
+var mo_extra: int;             // bytes that follow a rip-relative displacement (an immediate)
+fn mo_rex(w: int, reg: int, force: int) {
+    rex_x(w, reg, (mo_kind == 0 && mo_x >= 0) ? mo_x : 0, (mo_kind == 0 && mo_b >= 0) ? mo_b : 0, force);
+}
+fn mo_modrm(reg: int) {
+    if (mo_kind == 1) {
+        xb(((reg & 7) << 3) | 5);
+        let at = tx->len;
+        xd(0);
+        add_reloc(SEC_TEXT, at, REL_PC32, mo_sec, mo_d, null, -4 - mo_extra);
+        return;
+    }
+    modrm_sib(reg, mo_b, mo_x, mo_s, mo_d);
+}
+fn mo_load(reg: int, size: int, sgn: int) {
+    if (size == 1) { if (sgn != 0) { mo_rex(1, reg, 0); xb(0x0F); xb(0xBE); } else { mo_rex(0, reg, 0); xb(0x0F); xb(0xB6); } }
+    else if (size == 2) { if (sgn != 0) { mo_rex(1, reg, 0); xb(0x0F); xb(0xBF); } else { mo_rex(0, reg, 0); xb(0x0F); xb(0xB7); } }
+    else if (size == 4) { if (sgn != 0) { mo_rex(1, reg, 0); xb(0x63); } else { mo_rex(0, reg, 0); xb(0x8B); } }
+    else { mo_rex(1, reg, 0); xb(0x8B); }
+    mo_modrm(reg);
+}
+fn mo_store(reg: int, size: int) {
+    if (size == 1) { mo_rex(0, reg, reg >= 4 ? 1 : 0); xb(0x88); }
+    else if (size == 2) { xb(0x66); mo_rex(0, reg, 0); xb(0x89); }
+    else if (size == 4) { mo_rex(0, reg, 0); xb(0x89); }
+    else { mo_rex(1, reg, 0); xb(0x89); }
+    mo_modrm(reg);
+}
+fn mo_lea(reg: int) { mo_rex(1, reg, 0); xb(0x8D); mo_modrm(reg); }
+fn mo_alu(op: int, reg: int) { mo_rex(1, reg, 0); xb(op * 8 + 3); mo_modrm(reg); }
+fn mo_sse(prefix: int, op: int, x: int) {
+    if (prefix != 0) { xb(prefix); }
+    mo_rex(0, x, 0); xb(0x0F); xb(op); mo_modrm(x);
+}
+
+/// the address operand of instruction i (scratch: rax for the base, rcx for the index)
+fn mem_setup(i: int) {
+    let f = i_f[i];
+    mo_d = i_m[i];
+    mo_s = i_s[i];
+    mo_x = -1; mo_b = -1;
+    if ((f & 4) != 0) { mo_kind = 1; mo_sec = i_x[i]; return; }
+    mo_kind = 0;
+    if ((f & 2) != 0) { mo_b = RBP; }
+    else if (i_a[i] >= 0) { mo_b = rd(i_a[i], RAX); }
+    if (i_x[i] >= 0) { mo_x = rd(i_x[i], RCX); }
+    if (mo_b < 0 && mo_x >= 0 && mo_s == 1) { mo_b = mo_x; mo_x = -1; }
+}
+
+// ---- parallel moves
+var pm_d: int[96];
+var pm_sk: int[96];            // source: 0 register, 1 immediate, 2 frame memory
+var pm_sv: int[96];
+var pm_cls: int[96];
+var pm_dk: int[96];            // destination: 0 register, 1 frame slot
+var pm_n: int;
+var pm_done: int[96];
+
+fn pm_add_gp(dk: int, dv: int, v: int) {
+    pm_d[pm_n] = dv; pm_dk[pm_n] = dk; pm_cls[pm_n] = 0;
+    if (is_remat(v)) { pm_sk[pm_n] = 1; pm_sv[pm_n] = v_kval[v]; }
+    else if (v_reg[v] < 0) { pm_sk[pm_n] = 2; pm_sv[pm_n] = v_slot[v]; }
+    else { pm_sk[pm_n] = 0; pm_sv[pm_n] = v_reg[v]; }
+    pm_n++;
+}
+fn pm_add_fp(dk: int, dv: int, v: int) {
+    pm_d[pm_n] = dv; pm_dk[pm_n] = dk; pm_cls[pm_n] = 1;
+    if (v_reg[v] < 0) { pm_sk[pm_n] = 2; pm_sv[pm_n] = v_slot[v]; }
+    else { pm_sk[pm_n] = 0; pm_sv[pm_n] = v_reg[v]; }
+    pm_n++;
+}
+
+fn pm_emit(i: int) {
+    let d = pm_d[i];
+    if (pm_cls[i] == 0) {
+        if (pm_sk[i] == 0) { if (d != pm_sv[i]) { mov_rr(d, pm_sv[i]); } }
+        else if (pm_sk[i] == 1) { mov_ri(d, pm_sv[i]); }
+        else { load(d, RBP, pm_sv[i], 8, 0); }
+    } else {
+        if (pm_sk[i] == 0) { movaps_xx(d, pm_sv[i]); }
+        else { movsd_load(d, RBP, -1, 1, pm_sv[i]); }
+    }
+}
+
+fn pm_run() {
+    // moves into frame slots first: they only read registers
+    for (i in 0..pm_n) {
+        pm_done[i] = 0;
+        if (pm_dk[i] == 1) {
+            pm_done[i] = 1;
+            if (pm_cls[i] == 0) {
+                var r = 0;
+                if (pm_sk[i] == 0) { r = pm_sv[i]; } else if (pm_sk[i] == 1) { r = RAX; mov_ri(RAX, pm_sv[i]); } else { r = RAX; load(RAX, RBP, pm_sv[i], 8, 0); }
+                store(RBP, pm_d[i], r, 8);
+            } else {
+                var r = 0;
+                if (pm_sk[i] == 0) { r = pm_sv[i]; } else { r = fs0; movsd_load(fs0, RBP, -1, 1, pm_sv[i]); }
+                movsd_store(RBP, -1, 1, pm_d[i], r);
+            }
+        }
+    }
+    var left = 0;
+    for (i in 0..pm_n) {
+        if (pm_done[i] == 0) {
+            if (pm_sk[i] == 0 && pm_cls[i] == pm_cls[i] && pm_sv[i] == pm_d[i]) { pm_done[i] = 1; } else { left++; }
+        }
+    }
+    while (left > 0) {
+        var progress = false;
+        for (i in 0..pm_n) {
+            if (pm_done[i] != 0) { continue; }
+            var blocked = false;
+            for (j in 0..pm_n) {
+                if (j != i && pm_done[j] == 0 && pm_sk[j] == 0 && pm_cls[j] == pm_cls[i] && pm_sv[j] == pm_d[i]) { blocked = true; break; }
+            }
+            if (blocked) { continue; }
+            pm_emit(i);
+            pm_done[i] = 1; left--; progress = true;
+        }
+        if (!progress) {
+            var c = -1;
+            for (i in 0..pm_n) { if (pm_done[i] == 0) { c = i; break; } }
+            let tmp = pm_cls[c] == 0 ? RAX : fs0;
+            if (pm_cls[c] == 0) { mov_rr(RAX, pm_d[c]); } else { movaps_xx(fs0, pm_d[c]); }
+            for (j in 0..pm_n) {
+                if (pm_done[j] == 0 && pm_sk[j] == 0 && pm_cls[j] == pm_cls[c] && pm_sv[j] == pm_d[c]) { pm_sv[j] = tmp; }
+            }
+        }
+    }
+    pm_n = 0;
+}
+
+// ---- helpers
+fn em_cmp(i: int, ra: int) {
+    if ((i_f[i] & 1) != 0) {
+        if (i_m[i] == 0) { test_rr(ra, ra); } else { alu_ri(ALU_CMP, ra, i_m[i]); }
+        return;
+    }
+    let b = i_b[i];
+    if (spilled(b)) { alu_rm(ALU_CMP, ra, RBP, -1, 1, v_slot[b]); return; }
+    alu_rr(ALU_CMP, ra, rd(b, RCX));
+}
+
+fn is_commutative(kind: int) -> bool { return kind != ALU_SUB; }
+
+fn em_bin(i: int) {
+    let d = i_d[i];
+    let kind = i_s[i];
+    let ra = rd(i_a[i], RAX);
+    let dr = wd(d, RDX);
+    if ((i_f[i] & 1) != 0) {
+        let imm = i_m[i];
+        if (dr == ra) { alu_ri(kind, dr, imm); }
+        else if (kind == ALU_ADD && ra != dr) { lea_m(dr, ra, -1, 1, imm); }
+        else if (kind == ALU_SUB && ra != dr && imm != -2147483648) { lea_m(dr, ra, -1, 1, 0 - imm); }
+        else { mov_rr(dr, ra); alu_ri(kind, dr, imm); }
+        wc(d, dr);
+        return;
+    }
+    let b = i_b[i];
+    if (spilled(b)) {
+        if (dr != ra) { mov_rr(dr, ra); }
+        alu_rm(kind, dr, RBP, -1, 1, v_slot[b]);
+        wc(d, dr);
+        return;
+    }
+    let rb = rd(b, RCX);
+    if (dr == ra) { alu_rr(kind, dr, rb); }
+    else if (dr == rb) {
+        if (is_commutative(kind)) { alu_rr(kind, dr, ra); }
+        else { mov_rr(R11, ra); alu_rr(kind, R11, rb); mov_rr(dr, R11); }
+    }
+    else if (kind == ALU_ADD) { lea_m(dr, ra, rb, 1, 0); }
+    else { mov_rr(dr, ra); alu_rr(kind, dr, rb); }
+    wc(d, dr);
+}
+
+fn em_mul(i: int) {
+    let d = i_d[i];
+    let ra = rd(i_a[i], RAX);
+    let dr = wd(d, RDX);
+    if ((i_f[i] & 1) != 0) { imul_rri(dr, ra, i_m[i]); wc(d, dr); return; }
+    let b = i_b[i];
+    if (spilled(b)) {
+        if (dr != ra) { mov_rr(dr, ra); }
+        imul_rm(dr, RBP, -1, 1, v_slot[b]);
+        wc(d, dr);
+        return;
+    }
+    let rb = rd(b, RCX);
+    if (dr == ra) { imul_rr(dr, rb); }
+    else if (dr == rb) { imul_rr(dr, ra); }
+    else { mov_rr(dr, ra); imul_rr(dr, rb); }
+    wc(d, dr);
+}
+
+fn em_shift(i: int) {
+    let d = i_d[i];
+    let kind = i_s[i];
+    if ((i_f[i] & 1) != 0) {
+        let ra = rd(i_a[i], RAX);
+        let dr = wd(d, RDX);
+        if (dr != ra) {
+            if (kind == 4 && i_m[i] <= 3 && i_m[i] >= 1) { lea_m(dr, -1, ra, 1 << i_m[i], 0); wc(d, dr); return; }
+            mov_rr(dr, ra);
+        }
+        shift_i(kind, dr, i_m[i]);
+        wc(d, dr);
+        return;
+    }
+    let rb = rd(i_b[i], RCX);
+    if (rb != RCX) { mov_rr(RCX, rb); }
+    let ra = rd(i_a[i], RAX);
+    let dr = wd(d, RDX);
+    if (dr != ra) { mov_rr(dr, ra); }
+    shift_cl(kind, dr);
+    wc(d, dr);
+}
+
+fn em_div(i: int) {
+    let d = i_d[i];
+    let ra = rd(i_a[i], RAX);
+    if (ra != RAX) { mov_rr(RAX, ra); }
+    let rb = rd(i_b[i], RCX);
+    if ((i_s[i] & 2) != 0) { alu_rr(ALU_XOR, RDX, RDX); div_r(rb); } else { cqo(); idiv_r(rb); }
+    let dr = wd(d, R11);
+    mov_rr(dr, (i_s[i] & 1) != 0 ? RDX : RAX);
+    wc(d, dr);
+}
+
+fn em_mulh(i: int) {
+    let d = i_d[i];
+    let ra = rd(i_a[i], RAX);
+    if (ra != RAX) { mov_rr(RAX, ra); }
+    mov_ri(RCX, i_m[i]);
+    if (i_s[i] != 0) { imul1_r(RCX); } else { mul_r(RCX); }
+    let dr = wd(d, R11);
+    mov_rr(dr, RDX);
+    wc(d, dr);
+}
+
+fn em_setcc(i: int) {
+    let d = i_d[i];
+    let ra = rd(i_a[i], RAX);
+    em_cmp(i, ra);
+    let dr = wd(d, RDX);
+    setcc_r(i_s[i], dr);
+    wc(d, dr);
+}
+
+fn em_cmov(i: int) {
+    let d = i_d[i];
+    // r11 = false value; cmp; cmovcc r11, true value; d = r11
+    let rf = rd(i_c[i], R11);
+    if (rf != R11) { mov_rr(R11, rf); }
+    let t = i_x[i];
+    var rt = -1;
+    if (!spilled(t)) { rt = rd(t, RDX); }      // may emit xor: must precede the compare
+    let ra = rd(i_a[i], RAX);
+    em_cmp(i, ra);
+    if (rt < 0) { cmov_rm(i_s[i], R11, RBP, v_slot[t]); }
+    else { cmov_rr(i_s[i], R11, rt); }
+    let dr = wd(d, RDX);
+    mov_rr(dr, R11);
+    wc(d, dr);
+}
+
+fn em_br(i: int) {
+    let ra = rd(i_a[i], RAX);
+    if ((i_f[i] & 16) != 0) { rex(1, 0, ra, 0); xb(0xF7); xb(0xC0 | (ra & 7)); xd(i_m[i]); }       // test ra, imm32
+    else { em_cmp(i, ra); }
+    jcc(i_s[i], lab_x[i_k[i]]);
+}
+
+fn ucomisd_(a: int, b: int) { sse2(0x66, 0x2E, a, b); }
+
+fn em_fbr(i: int) {
+    let ra = rdf(i_a[i], fs0);
+    let rb = rdf(i_b[i], fs1);
+    let lab = lab_x[i_k[i]];
+    let kind = i_s[i];
+    let neg = (i_f[i] & 2) != 0;
+    if (kind == 0 || kind == 1) { if (kind == 0) { ucomisd_(rb, ra); } else { ucomisd_(ra, rb); } jcc(neg ? CC_BE : CC_A, lab); return; }
+    if (kind == 2 || kind == 3) { if (kind == 2) { ucomisd_(rb, ra); } else { ucomisd_(ra, rb); } jcc(neg ? CC_B : CC_AE, lab); return; }
+    ucomisd_(ra, rb);
+    let wants_eq = (kind == 4) != neg;       // jump when "equal and ordered"
+    if (wants_eq) {
+        let skip = label_new();
+        jcc(0xA, skip);
+        jcc(CC_E, lab);
+        label_bind(skip);
+    } else { jcc(0xA, lab); jcc(CC_NE, lab); }
+}
+
+fn em_fset(i: int) {
+    let d = i_d[i];
+    let ra = rdf(i_a[i], fs0);
+    let rb = rdf(i_b[i], fs1);
+    let kind = i_s[i];
+    if (kind == 0) { ucomisd_(rb, ra); xb(0x0F); xb(0x97); xb(0xC0); }
+    else if (kind == 1) { ucomisd_(ra, rb); xb(0x0F); xb(0x97); xb(0xC0); }
+    else if (kind == 2) { ucomisd_(rb, ra); xb(0x0F); xb(0x93); xb(0xC0); }
+    else if (kind == 3) { ucomisd_(ra, rb); xb(0x0F); xb(0x93); xb(0xC0); }
+    else if (kind == 4) { ucomisd_(ra, rb); xb(0x0F); xb(0x94); xb(0xC0); xb(0x0F); xb(0x9B); xb(0xC1); xb(0x20); xb(0xC8); }
+    else { ucomisd_(ra, rb); xb(0x0F); xb(0x95); xb(0xC0); xb(0x0F); xb(0x9A); xb(0xC1); xb(0x08); xb(0xC8); }
+    xb(0x48); xb(0x0F); xb(0xB6); xb(0xC0);
+    let dr = wd(d, RDX);
+    mov_rr(dr, RAX);
+    wc(d, dr);
+}
+
+fn em_fbin(i: int) {
+    let d = i_d[i];
+    let kind = i_s[i];
+    var op = 0x58;
+    if (kind == 1) { op = 0x5C; } else if (kind == 2) { op = 0x59; } else if (kind == 3) { op = 0x5E; }
+    let ra = rdf(i_a[i], fs0);
+    let b = i_b[i];
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    var rb = -1;
+    if (v_reg[b] >= 0) { rb = v_reg[b]; }
+    if (rb >= 0 && rb == dr && dr != ra) {
+        if (kind == 0 || kind == 2) { sse2(0xF2, op, dr, ra); wcf(d, dr); return; }
+        movaps_xx(fs1, ra); sse2(0xF2, op, fs1, rb); movaps_xx(dr, fs1); wcf(d, dr); return;
+    }
+    movaps_xx(dr, ra);
+    if (v_reg[b] < 0) { sse2_m(0xF2, op, dr, RBP, -1, 1, v_slot[b]); }
+    else { sse2(0xF2, op, dr, rb); }
+    wcf(d, dr);
+}
+
+fn em_fmov_imm(x: int, bits: int) {
+    if (bits == 0) { pxor_xx(x, x); return; }
+    mov_ri(RAX, bits);
+    movq_xr2(x, RAX);
+}
+
+fn em_fma(i: int) {
+    // d = a*b + c (kinds: 0 a*b+c, 1 a*b-c, 2 -(a*b)+c, 3 -(a*b)-c) with the 231 form on a scratch copy of c
+    let d = i_d[i];
+    let c = i_c[i];
+    if (v_reg[d] < 0 && (v_reg[i_a[i]] < 0 || v_reg[i_b[i]] < 0)) {
+        // not enough scratch registers for a fused form: multiply, then add/subtract
+        let xa = rdf(i_a[i], fs0);
+        if (xa != fs0) { movaps_xx(fs0, xa); }
+        if (v_reg[i_b[i]] < 0) { sse2_m(0xF2, 0x59, fs0, RBP, -1, 1, v_slot[i_b[i]]); } else { sse2(0xF2, 0x59, fs0, v_reg[i_b[i]]); }
+        let kd = i_s[i];
+        if (kd >= 2) { // negate the product: 0 - p
+            pxor_xx(fs1, fs1); sse2(0xF2, 0x5C, fs1, fs0); movaps_xx(fs0, fs1);
+        }
+        let op = (kd == 1 || kd == 3) ? 0x5C : 0x58;
+        if (kd == 2) { if (v_reg[c] < 0) { sse2_m(0xF2, 0x58, fs0, RBP, -1, 1, v_slot[c]); } else { sse2(0xF2, 0x58, fs0, v_reg[c]); } }
+        else if (v_reg[c] < 0) { sse2_m(0xF2, op, fs0, RBP, -1, 1, v_slot[c]); } else { sse2(0xF2, op, fs0, v_reg[c]); }
+        wcf(d, fs0);
+        return;
+    }
+    let ra = rdf(i_a[i], fs0);
+    let rb = rdf(i_b[i], fs1);
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    if (v_reg[c] >= 0 && v_reg[c] == dr) { fma_sd(i_s[i], 3, dr, ra, rb); wcf(d, dr); return; }
+    if (dr == ra || dr == rb) {
+        // d aliases a multiplicand: use the 213 / 132 forms or a copy
+        let rc = rdf(c, fs1 == rb ? fs0 : fs1);
+        if (dr == ra) { fma_sd(i_s[i], 2, dr, rb, rc); } else { fma_sd(i_s[i], 2, dr, ra, rc); }
+        wcf(d, dr);
+        return;
+    }
+    if (v_reg[c] >= 0) { movaps_xx(dr, v_reg[c]); } else { movsd_load(dr, RBP, -1, 1, v_slot[c]); }
+    fma_sd(i_s[i], 3, dr, ra, rb);
+    wcf(d, dr);
+}
+
+fn em_ret(i: int) {
+    let s = i_s[i];
+    if (s == 1) { let r = rd(i_a[i], RAX); if (r != RAX) { mov_rr(RAX, r); } }
+    else if (s >= 2) {
+        let r = rdf(i_a[i], 0);
+        movaps_xx(0, r);
+        if (s == 3) { sse2(0xF2, 0x5A, 0, 0); }
+    }
+    em_epilogue();
+}
+
+var sw_pre: int;                // 1 while emitting code that runs before the (shrink-wrapped) frame exists
+fn em_epilogue() {
+    if (sw_pre != 0) { ret_(); return; }
+    for (k in 0..n_callee_list) {
+        let r = callee_list[k];
+        if (((used_callee >> r) & 1) != 0) { load(r, RBP, 0 - 8 * (k + 1), 8, 0); }
+    }
+    leave_();
+    ret_();
+}
+
+var sysreg: int[7];
+
+/// the `syscall(number, a1 .. a6)` intrinsic: number in rax, arguments in rdi rsi rdx r10 r8 r9
+fn em_syscall(i: int) {
+    sysreg[0] = R11; sysreg[1] = RDI; sysreg[2] = RSI; sysreg[3] = RDX; sysreg[4] = R10; sysreg[5] = R8; sysreg[6] = R9;
+    let nargs = i_m[i];
+    let base = i_k[i];
+    pm_n = 0;
+    for (q in 0..nargs) { pm_add_gp(0, sysreg[ca_idx[base + q]], ca_v[base + q]); }
+    pm_run();
+    mov_rr(RAX, R11);
+    if (out_kind == OUT_MACHO || out_kind == OUT_DYLIB) { mov_ri(R11, 0x2000000); alu_rr(ALU_OR, RAX, R11); }
+    syscall_();
+    let d = i_d[i];
+    if (d < 0) { return; }
+    let dr = wd(d, RAX);
+    mov_rr(dr, RAX);
+    wc(d, dr);
+}
+
+/// try / catch / throw, emitted exactly like the stock generator does (see gen_try / gen_throw)
+/// instructions with a memory operand: I_BINM, I_RMW, I_RMWI
+fn em_memop(i: int) {
+    let op = i_op[i];
+    let kind = i_k[i];
+    mem_setup(i);
+    if (op == I_BINM) {
+        let d = i_d[i];
+        let rb = rd(i_b[i], R11);
+        let dr = wd(d, RDX);
+        if (dr == rb) { mo_alu(kind, dr); }
+        else if (mo_kind == 0 && (dr == mo_b || dr == mo_x)) {
+            if (rb != R11) { mov_rr(R11, rb); }
+            mo_alu(kind, R11); mov_rr(dr, R11);
+        } else { mov_rr(dr, rb); mo_alu(kind, dr); }
+        wc(d, dr);
+        return;
+    }
+    if (op == I_RMW) {
+        let rb = rd(i_b[i], RDX);
+        mo_rex(1, rb, 0); xb(kind * 8 + 1); mo_modrm(rb);
+        return;
+    }
+    let imm = i_c[i];
+    if (imm >= -128 && imm <= 127) { mo_extra = 1; mo_rex(1, 0, 0); xb(0x83); mo_modrm(kind); xb(imm & 255); }
+    else { mo_extra = 4; mo_rex(1, 0, 0); xb(0x81); mo_modrm(kind); xd(imm); }
+    mo_extra = 0;
+}
+
+fn em_try(i: int) {
+    let op = i_op[i];
+    let frame = i_m[i];
+    let c = exc_cells();
+    if (op == I_TRYIN) {
+        global_addr(c);
+        load(RCX, RAX, 0, 8, 0);
+        store(RBP, frame, RCX, 8);
+        store(RBP, frame + 8, RSP, 8);
+        store(RBP, frame + 16, RBP, 8);
+        lea_label(RCX, lab_x[i_k[i]]);
+        store(RBP, frame + 24, RCX, 8);
+        save_callee(frame + 32);
+        lea(RCX, RBP, frame);
+        store(RAX, 0, RCX, 8);
+        return;
+    }
+    if (op == I_TRYOUT) { pop_handler(frame); return; }
+    if (op == I_TRYCATCH) {
+        restore_callee(frame + 32);
+        pop_handler(frame);
+        global_addr(c);
+        load(RCX, RAX, 8, 8, 0);
+        let d = i_d[i];
+        if (d >= 0) { let dr = wd(d, RCX); mov_rr(dr, RCX); wc(d, dr); }
+        return;
+    }
+    // I_THROW
+    let ra = rd(i_a[i], RCX);
+    mov_rr(RCX, ra);
+    global_addr(c);
+    store(RAX, 8, RCX, 8);
+    load(RDX, RAX, 0, 8, 0);
+    let lun = label_new();
+    test_rr(RDX, RDX);
+    jcc(CC_E, lun);
+    load(RSP, RDX, 8, 8, 0);
+    load(RBP, RDX, 16, 8, 0);
+    jmp_mem(RDX, 24);
+    label_bind(lun);
+    if (out_kind == OUT_EXE || out_kind == OUT_SO || out_kind == OUT_OBJ) {
+        let msg = "uncaught exception\n";
+        let so = str_literal(msg, slen(msg));
+        let at = lea_rip(RSI);
+        add_reloc(SEC_TEXT, at, REL_PC32, SEC_RODATA, so, null, -4);
+        mov_ri(RDI, 2); mov_ri(RDX, slen(msg)); mov_ri(RAX, 1); syscall_();
+        mov_ri(RDI, 70); mov_ri(RAX, 231); syscall_();
+    }
+    xb(0x0F); xb(0x0B);
+}
+
+fn em_call(i: int) {
+    let f = call_sym_ir[i] as *Sym;
+    if (f == null) { em_syscall(i); return; }
+    let nargs = i_m[i];
+    let base = i_k[i];
+    // stack arguments first (they only use scratch registers)
+    var sj = 0;
+    for (q in 0..nargs) {
+        if (ca_kind[base + q] != 2) { continue; }
+        let v = ca_v[base + q];
+        let off = (win64 != 0 ? 32 : 0) + 8 * sj;
+        if (v_cls[v] == 1) { let r = rdf(v, fs0); movsd_store(RSP, -1, 1, off, r); }
+        else { let r = rd(v, RDX); store(RSP, off, r, 8); }
+        sj++;
+    }
+    pm_n = 0;
+    for (q in 0..nargs) {
+        let v = ca_v[base + q];
+        if (ca_kind[base + q] == 0) { pm_add_gp(0, argreg[ca_idx[base + q]], v); }
+        else if (ca_kind[base + q] == 1) { pm_add_fp(0, ca_idx[base + q], v); }
+    }
+    pm_run();
+    for (q in 0..nargs) {
+        if (ca_kind[base + q] == 1 && ca_f32[base + q] != 0) { sse2(0xF2, 0x5A, ca_idx[base + q], ca_idx[base + q]); }
+    }
+    if (f->is_ext != 0 && win64 == 0) { mov_ri(RAX, i_s[i]); }
+    if (f->is_ext != 0) {
+        if (out_kind == OUT_OBJ) {
+            let at = call_rel();
+            ext_register(f);
+            add_reloc(SEC_TEXT, at, REL_EXT_CALL, 0, 0, f, -4);
+        } else {
+            let at = call_mem_rip();
+            ext_register(f);
+            add_reloc(SEC_TEXT, at, REL_EXT_GOT, 0, 0, f, -4);
+        }
+    } else {
+        let at = call_rel();
+        if (n_calls >= 262144) { die("too many calls"); }
+        call_at[n_calls] = at; call_sym[n_calls] = f as int; n_calls++;
+    }
+    let d = i_d[i];
+    if (d < 0) { return; }
+    let rc = i_c[i];
+    if (rc == 1 || rc == 2) {
+        if (rc == 2) { sse2(0xF3, 0x5A, 0, 0); }
+        let dr = v_reg[d] >= 0 ? v_reg[d] : 0;
+        movaps_xx(dr, 0);
+        wcf(d, dr);
+        return;
+    }
+    if (rc == 3) { extend(RAX, 1, 0); }
+    else if (rc >= 4) { extend(RAX, (rc - 4) / 2, (rc - 4) & 1); }
+    let dr = wd(d, RAX);
+    mov_rr(dr, RAX);
+    wc(d, dr);
+}
+
+fn em_zero(i: int) {
+    let off = i_m[i];
+    let size = i_k[i];
+    if (size <= 256) {
+        pxor_xx(fs0, fs0);
+        var done = 0;
+        while (done + 16 <= size) { movdqu_store(RBP, -1, 1, off + done, fs0); done = done + 16; }
+        if (done < size) {
+            alu_rr(ALU_XOR, RAX, RAX);
+            while (done + 8 <= size) { store(RBP, off + done, RAX, 8); done = done + 8; }
+            while (done + 4 <= size) { store(RBP, off + done, RAX, 4); done = done + 4; }
+            while (done < size) { store(RBP, off + done, RAX, 1); done++; }
+        }
+        return;
+    }
+    pxor_xx(fs0, fs0);
+    lea(RDX, RBP, off);
+    mov_ri(RCX, size / 16);
+    let top = label_new();
+    label_bind(top);
+    movdqu_store(RDX, -1, 1, 0, fs0);
+    alu_ri(ALU_ADD, RDX, 16);
+    alu_ri(ALU_SUB, RCX, 1);
+    jcc(CC_NE, top);
+    var done = size / 16 * 16;
+    if (done < size) {
+        alu_rr(ALU_XOR, RAX, RAX);
+        while (done < size) { store(RBP, off + done, RAX, 1); done++; }
+    }
+}
+
+fn em_insn(i: int) {
+    let op = i_op[i];
+    let d = i_d[i];
+    if (op == I_NOP) { return; }
+    if (op == I_LABEL) { label_bind(lab_x[i_k[i]]); return; }
+    if (op == I_JMP) { jmp(lab_x[i_k[i]]); return; }
+    if (op == I_BR) { em_br(i); return; }
+    if (op == I_FBR) { em_fbr(i); return; }
+    if (op == I_RET) { em_ret(i); return; }
+    if (op == I_MOVI) { if (is_remat(d)) { return; } let r = wd(d, RAX); mov_ri(r, i_m[i]); wc(d, r); return; }
+    if (op == I_MOV) {
+        if (v_reg[d] >= 0) { let ra = rd(i_a[i], v_reg[d]); if (ra != v_reg[d]) { mov_rr(v_reg[d], ra); } return; }
+        let ra = rd(i_a[i], RAX); wc(d, ra); return;
+    }
+    if (op == I_BIN) { em_bin(i); return; }
+    if (op == I_MUL) { em_mul(i); return; }
+    if (op == I_SHIFT) { em_shift(i); return; }
+    if (op == I_NEG || op == I_NOT) {
+        let ra = rd(i_a[i], RAX);
+        let dr = wd(d, RDX);
+        if (dr != ra) { mov_rr(dr, ra); }
+        if (op == I_NEG) { neg_r(dr); } else { not_r(dr); }
+        wc(d, dr);
+        return;
+    }
+    if (op == I_DIV) { em_div(i); return; }
+    if (op == I_MULH) { em_mulh(i); return; }
+    if (op == I_EXT) {
+        let ra = rd(i_a[i], RAX);
+        let dr = wd(d, RDX);
+        ext_rr(dr, ra, i_k[i], i_s[i]);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_LEA) {
+        mem_setup(i);
+        let dr = wd(d, RDX);
+        mo_lea(dr);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_GADDR) {
+        let dr = wd(d, RDX);
+        rex(1, dr, 0, 0); xb(0x8D); xb(((dr & 7) << 3) | 5);
+        let at = tx->len;
+        xd(0);
+        add_reloc(SEC_TEXT, at, REL_PC32, i_k[i], i_m[i], null, -4);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_LOAD) {
+        mem_setup(i);
+        let dr = wd(d, RDX);
+        mo_load(dr, i_k[i], i_c[i]);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_STORE) {
+        mem_setup(i);
+        let rs = rd(i_b[i], RDX);
+        mo_store(rs, i_k[i]);
+        return;
+    }
+    if (op == I_SETCC) { em_setcc(i); return; }
+    if (op == I_CMOV) { em_cmov(i); return; }
+    if (op == I_CALL) { em_call(i); return; }
+    if (op == I_ZERO) { em_zero(i); return; }
+    // ---- floating point
+    if (op == I_FMOVI) { let r = v_reg[d] >= 0 ? v_reg[d] : fs0; em_fmov_imm(r, i_m[i]); wcf(d, r); return; }
+    if (op == I_FMOV) {
+        if (v_reg[d] >= 0) { let ra = rdf(i_a[i], v_reg[d]); movaps_xx(v_reg[d], ra); return; }
+        let ra = rdf(i_a[i], fs0); wcf(d, ra); return;
+    }
+    if (op == I_FBIN) { em_fbin(i); return; }
+    if (op == I_FMA) { em_fma(i); return; }
+    if (op == I_FSQRT) {
+        let ra = rdf(i_a[i], fs0);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        sse2(0xF2, 0x51, dr, ra);
+        wcf(d, dr);
+        return;
+    }
+    if (op == I_FNEG || op == I_FABS) {
+        let ra = rdf(i_a[i], fs0);
+        movq_rx2(RAX, ra);
+        if (op == I_FNEG) { btc63(RAX); } else { btr63(RAX); }
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        movq_xr2(dr, RAX);
+        wcf(d, dr);
+        return;
+    }
+    if (op == I_FSET) { em_fset(i); return; }
+    if (op == I_CVTIF) {
+        let ra = rd(i_a[i], RAX);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        pxor_xx(dr, dr);
+        cvtsi2sd2(dr, ra);
+        wcf(d, dr);
+        return;
+    }
+    if (op == I_CVTFI) {
+        let ra = rdf(i_a[i], fs0);
+        let dr = wd(d, RDX);
+        cvttsd2si2(dr, ra);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_FROUND) {
+        let ra = rdf(i_a[i], fs0);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if (i_s[i] == 0) { sse2(0xF2, 0x5A, fs1, ra); sse2(0xF3, 0x5A, dr, fs1); }
+        else { sse2(0xF3, 0x5A, dr, ra); }
+        wcf(d, dr);
+        return;
+    }
+    if (op == I_FBITS) {
+        let ra = rdf(i_a[i], fs0);
+        let dr = wd(d, RDX);
+        movq_rx2(dr, ra);
+        wc(d, dr);
+        return;
+    }
+    if (op == I_FLOAD) {
+        mem_setup(i);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if (i_k[i] == 4) { mo_sse(0xF3, 0x10, dr); sse2(0xF3, 0x5A, dr, dr); } else { mo_sse(0xF2, 0x10, dr); }
+        wcf(d, dr);
+        return;
+    }
+    if (op == I_FSTORE) {
+        mem_setup(i);
+        var rs = rdf(i_b[i], fs0);
+        if (i_k[i] == 4) { sse2(0xF2, 0x5A, fs1, rs); mo_sse(0xF3, 0x11, fs1); } else { mo_sse(0xF2, 0x11, rs); }
+        return;
+    }
+    if (op >= I_VLOAD && op <= I_VZERO) { em_vec(i); return; }
+    if (op == I_VCMP) { em_vcmp(i); return; }
+    if (op == I_VBLEND) { em_vblend(i); return; }
+    if (op == I_VZUP) { xb(0xC5); xb(0xF8); xb(0x77); return; }
+    if (op >= I_TRYIN && op <= I_THROW) { em_try(i); return; }
+    if (op >= I_BINM && op <= I_RMWI) { em_memop(i); return; }
+    die("internal: -O1 cannot emit an instruction");
+}
+
+fn rdv(v: int, sc: int) -> int {
+    if (v_reg[v] < 0) {
+        if (opt_avx2 != 0) { vex3(sc, 0, 0, 1, 0, 0, 1, 2); xb(0x6F); modrm_sib(sc, RBP, -1, 1, v_slot[v]); }
+        else { movdqu_load(sc, RBP, -1, 1, v_slot[v]); }
+        return sc;
+    }
+    return v_reg[v];
+}
+fn wcv(v: int, r: int) {
+    if (v_reg[v] < 0 && v_slot[v] != 0) {
+        if (opt_avx2 != 0) { vex3(r, 0, 0, 1, 0, 0, 1, 2); xb(0x7F); modrm_sib(r, RBP, -1, 1, v_slot[v]); }
+        else { movdqu_store(RBP, -1, 1, v_slot[v], r); }
+    }
+}
+
+// ---- AVX2 (VEX) forms: 256-bit packed integer / double operations, three-operand
+fn vex_rr(pp: int, map: int, w: int, l: int, opc: int, dst: int, vv: int, src: int) {
+    vex3(dst, 0, src, map, w, vv, l, pp); xb(opc); modrm_rr(dst, src);
+}
+fn mo_vex(pp: int, map: int, w: int, l: int, vv: int, reg: int) {
+    vex3(reg, (mo_kind == 0 && mo_x >= 0) ? mo_x : 0, (mo_kind == 0 && mo_b >= 0) ? mo_b : 0, map, w, vv, l, pp);
+}
+
+/// a rm operand of a VEX instruction: the register of vreg v, or its spill slot
+fn vex_rm_v(v: int, reg: int, vv: int, pp: int, map: int, opc: int) {
+    if (v_reg[v] >= 0) { vex3(reg, 0, v_reg[v], map, 0, vv, 1, pp); xb(opc); modrm_rr(reg, v_reg[v]); }
+    else { vex3(reg, 0, 0, map, 0, vv, 1, pp); xb(opc); modrm_sib(reg, RBP, -1, 1, v_slot[v]); }
+}
+
+fn em_vcmp(i: int) {
+    let d = i_d[i];
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    let dbl = (i_f[i] & 1) != 0;
+    if (opt_avx2 != 0) {
+        let ra = rdv(i_a[i], fs0);
+        if (dbl) { vex_rm_v(i_b[i], dr, ra, 1, 1, 0xC2); xb(i_s[i]); }
+        else {
+            let opc = i_s[i] == 0 ? (i_k[i] == 8 ? 0x37 : 0x66) : (i_k[i] == 8 ? 0x29 : 0x76);
+            vex_rm_v(i_b[i], dr, ra, 1, i_k[i] == 8 ? 2 : 1, opc);
+        }
+        wcv(d, dr);
+        return;
+    }
+    // SSE2: 32-bit integer lanes and doubles
+    let ra = rdv(i_a[i], fs0);
+    let rb = rdv(i_b[i], fs1);
+    var t = dr;
+    if (dr == rb && dr != ra) { t = fs0; }
+    movaps_xx(t, ra);
+    if (dbl) { sse2(0x66, 0xC2, t, rb); xb(i_s[i]); }
+    else { sse2(0x66, i_s[i] == 0 ? 0x66 : 0x76, t, rb); }
+    movaps_xx(dr, t);
+    wcv(d, dr);
+}
+
+fn em_vblend(i: int) {
+    let d = i_d[i];
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    if (opt_avx2 != 0) {
+        let ra = rdv(i_a[i], fs0);
+        let rk = rdv(i_x[i], fs1);
+        vex_rm_v(i_b[i], dr, ra, 1, 3, (i_f[i] & 1) != 0 ? 0x4B : 0x4C);     // vblendvpd / vpblendvb  dr, ra, b, mask (is4 follows)
+        xb(rk << 4);
+        wcv(d, dr);
+        return;
+    }
+    // SSE2: dr = a ^ ((a ^ b) & mask)
+    let ra0 = rdv(i_a[i], fs1);
+    movaps_xx(fs1, ra0);
+    let rb = rdv(i_b[i], fs0);
+    sse2(0x66, 0xEF, fs1, rb);
+    let rk = rdv(i_x[i], fs0);
+    sse2(0x66, 0xDB, fs1, rk);
+    let ra = rdv(i_a[i], fs0);
+    movaps_xx(dr, ra);
+    sse2(0x66, 0xEF, dr, fs1);
+    wcv(d, dr);
+}
+
+fn em_vec_avx(i: int) {
+    let op = i_op[i];
+    let d = i_d[i];
+    if (op == I_VLOAD) {
+        mem_setup(i);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if (i_c[i] == 1) { mo_vex(1, 1, 0, 1, 0, dr); xb(0x10); } else { mo_vex(2, 1, 0, 1, 0, dr); xb(0x6F); }     // vmovupd / vmovdqu ymm, [m]
+        mo_modrm(dr);
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VSTORE) {
+        mem_setup(i);
+        let rs = rdv(i_b[i], fs0);
+        if (i_c[i] == 1) { mo_vex(1, 1, 0, 1, 0, rs); xb(0x11); } else { mo_vex(2, 1, 0, 1, 0, rs); xb(0x7F); }
+        mo_modrm(rs);
+        return;
+    }
+    if (op == I_VZERO) {
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        vex_rr(1, 1, 0, 1, 0xEF, dr, dr, dr);                       // vpxor
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VSPLAT) {
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if ((i_f[i] & 1) != 0) {
+            let ra = rdf(i_a[i], fs1);
+            vex_rr(1, 2, 0, 1, 0x19, dr, 0, ra);                    // vbroadcastsd ymm, xmm
+        } else {
+            let ra = rd(i_a[i], RAX);
+            if (i_k[i] == 8) { vex3(dr, 0, ra, 1, 1, 0, 0, 1); xb(0x6E); modrm_rr(dr, ra); vex_rr(1, 2, 0, 1, 0x59, dr, 0, dr); }       // vmovq ; vpbroadcastq
+            else { vex3(dr, 0, ra, 1, 0, 0, 0, 1); xb(0x6E); modrm_rr(dr, ra); vex_rr(1, 2, 0, 1, 0x58, dr, 0, dr); }                 // vmovd ; vpbroadcastd
+        }
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VRED) {
+        let ra = rdv(i_a[i], fs0);
+        let kind = i_s[i];
+        var opc = 0xEB;
+        if (kind == ALU_ADD) { opc = 0xD4; } else if (kind == ALU_XOR) { opc = 0xEF; }
+        vex3(ra, 0, fs1, 3, 0, 0, 1, 1); xb(0x39); modrm_rr(ra, fs1); xb(1);       // vextracti128 xmm1, ymm, 1
+        vex_rr(1, 1, 0, 0, opc, fs1, fs1, ra);                                       // fold the halves (xmm form of ra = its low half)
+        vex_rr(1, 1, 0, 0, 0x70, fs0, 0, fs1); xb(0x4E);                             // vpshufd fs0, fs1, 0x4e
+        vex_rr(1, 1, 0, 0, opc, fs1, fs1, fs0);
+        let dr = wd(d, RDX);
+        vex3(fs1, 0, dr, 1, 1, 0, 0, 1); xb(0x7E); modrm_rr(fs1, dr);                // vmovq r64, xmm
+        wc(d, dr);
+        return;
+    }
+    // I_VBIN
+    let ra = rdv(i_a[i], fs0);
+    let rb = rdv(i_b[i], fs1);
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    vex_rr(1, 1, 0, 1, vbin_op(i_s[i], i_k[i], i_f[i] & 1), dr, ra, rb);
+    wcv(d, dr);
+}
+
+/// packed arithmetic: s 0 add, 1 sub, 2 and, 3 or, 4 xor, 5 mul, 6 div; k element size, f&1 double
+fn vbin_op(s: int, k: int, dbl: int) -> int {
+    if (s == 2) { return 0xDB; }
+    if (s == 3) { return 0xEB; }
+    if (s == 4) { return 0xEF; }
+    if (dbl != 0) { if (s == 0) { return 0x58; } if (s == 1) { return 0x5C; } if (s == 5) { return 0x59; } return 0x5E; }
+    if (s == 0) { return k == 8 ? 0xD4 : 0xFE; }
+    return k == 8 ? 0xFB : 0xFA;
+}
+
+fn em_vec(i: int) {
+    if (opt_avx2 != 0) { em_vec_avx(i); return; }
+    let op = i_op[i];
+    let d = i_d[i];
+    if (op == I_VLOAD) {
+        mem_setup(i);
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if (i_c[i] == 1) { mo_sse(0x66, 0x10, dr); } else { mo_sse(0xF3, 0x6F, dr); }      // movupd for doubles: stays in the FP domain
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VSTORE) {
+        mem_setup(i);
+        let rs = rdv(i_b[i], fs0);
+        if (i_c[i] == 1) { mo_sse(0x66, 0x11, rs); } else { mo_sse(0xF3, 0x7F, rs); }
+        return;
+    }
+    if (op == I_VZERO) {
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        pxor_xx(dr, dr);
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VSPLAT) {
+        let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+        if ((i_f[i] & 1) != 0) {
+            let ra = rdf(i_a[i], fs1);
+            movaps_xx(dr, ra);
+            sse2(0x66, 0x14, dr, dr);
+        } else {
+            let ra = rd(i_a[i], RAX);
+            if (i_k[i] == 8) { movq_xr2(dr, ra); punpcklqdq(dr, dr); }
+            else { movd_xr(dr, ra); pshufd(dr, dr, 0); }
+        }
+        wcv(d, dr);
+        return;
+    }
+    if (op == I_VRED) {
+        let ra = rdv(i_a[i], fs0);
+        pshufd(fs1, ra, 0x4E);
+        let kind = i_s[i];
+        if (kind == ALU_ADD) { sse2(0x66, 0xD4, fs1, ra); } else if (kind == ALU_XOR) { sse2(0x66, 0xEF, fs1, ra); } else { sse2(0x66, 0xEB, fs1, ra); }
+        let dr = wd(d, RDX);
+        movq_rx2(dr, fs1);
+        wc(d, dr);
+        return;
+    }
+    // I_VBIN
+    let ra = rdv(i_a[i], fs0);
+    let b = i_b[i];
+    let dr = v_reg[d] >= 0 ? v_reg[d] : fs0;
+    let code = vbin_op(i_s[i], i_k[i], i_f[i] & 1);
+    var rb = rdv(b, fs1);
+    if (rb == dr && dr != ra) {
+        let comm = i_s[i] == 0 || i_s[i] == 2 || i_s[i] == 3 || i_s[i] == 4 || i_s[i] == 5;
+        if (comm) { sse2(0x66, code, dr, ra); wcv(d, dr); return; }
+        movaps_xx(fs0, ra); sse2(0x66, code, fs0, rb); movaps_xx(dr, fs0); wcv(d, dr); return;
+    }
+    movaps_xx(dr, ra);
+    sse2(0x66, code, dr, rb);
+    wcv(d, dr);
+}
+
+var pro_frame: int;
+var pro_patch: int;
+fn em_prologue() {
+    push_r(RBP);
+    mov_rr(RBP, RSP);
+    rex(1, 0, RSP, 0); xb(0x81); modrm_rr(5, RSP);
+    pro_patch = tx->len;
+    xd(pro_frame);
+    for (k in 0..n_callee_list) {
+        let r = callee_list[k];
+        if (((used_callee >> r) & 1) != 0) { store(RBP, 0 - 8 * (k + 1), r, 8); }
+    }
+}
+
+fn sw_reg_ok(v: int) -> bool {
+    if (v < 0) { return true; }
+    if (v_cls[v] != 0 || v_reg[v] < 0) { return false; }
+    for (k in 0..n_callee_list) { if (callee_list[k] == v_reg[v]) { return false; } }
+    return true;
+}
+
+/// the code before the frame marker must not touch the frame, call, or use a callee-saved register
+fn sw_check(mk: int) -> bool {
+    for (q in 0..mk) {
+        let op = i_op[q];
+        if (op == I_NOP || op == I_LABEL || op == I_JMP) { continue; }
+        if (op == I_CALL || op == I_STORE || op == I_LOAD || op == I_ZERO || op == I_TRYIN || op == I_DIV || op == I_LEA) {
+            if (op == I_CALL || op == I_ZERO || op == I_TRYIN || op == I_STORE || op == I_LOAD || (i_f[q] & 2) != 0) { return false; }
+        }
+        if (!sw_reg_ok(i_d[q])) { return false; }
+        ins_uses(q);
+        for (u in 0..n_us) { if (!sw_reg_ok(us[u])) { return false; } }
+    }
+    return true;
+}
+
+/// emit the whole function: prologue, body, epilogue stubs. Returns false when the frame is too big for the Windows probe.
+fn o1_emit(f: *Node) -> bool {
+    let s = f->sym;
+    var out_area = 8 * (out_max + (win64 != 0 ? 4 : 0));
+    if (out_max == 0 && lw_has_call != 0 && win64 != 0) { out_area = 32; }
+    if (lw_has_call == 0) { out_area = 0; }
+    fr_cur = fr_max;
+    let frame = align_up(fr_max + out_area, 16);
+    if (win64 != 0 && frame > 3000) { return false; }
+    while (tx->len % 16 != 0) { xb(0xCC); }
+    s->off = tx->len;
+    s->defined = 1;
+    pro_frame = frame;
+    sw_pre = 0;
+    var mk = -1;
+    for (q in 0..n_i) { if (i_op[q] == I_PROLOG) { mk = q; } }
+    if (mk >= 0 && sw_check(mk)) { sw_pre = 1; } else { em_prologue(); }
+    for (l in 0..n_lab) { lab_x[l] = label_new(); }
+    var i = 0;
+    while (i < n_i) {
+        if (i_op[i] == I_ARGIN) {
+            // the leading run of ARGIN instructions is one parallel move
+            pm_n = 0;
+            let first = i;
+            while (i < n_i && i_op[i] == I_ARGIN) {
+                let d = i_d[i];
+                if (i_s[i] != 2) {
+                    pm_d[pm_n] = v_reg[d] >= 0 ? v_reg[d] : v_slot[d];
+                    pm_dk[pm_n] = v_reg[d] >= 0 ? 0 : 1;
+                    pm_cls[pm_n] = v_cls[d];
+                    pm_sk[pm_n] = 0; pm_sv[pm_n] = i_m[i];
+                    pm_n++;
+                }
+                i++;
+            }
+            pm_run();
+            for (q in first..i) {                      // stack parameters are loaded after the registers have moved
+                if (i_s[q] != 2) { continue; }
+                let d = i_d[q];
+                if (v_cls[d] == 1) { if (v_reg[d] >= 0) { movsd_load(v_reg[d], RBP, -1, 1, i_m[q]); } else { movsd_load(fs0, RBP, -1, 1, i_m[q]); movsd_store(RBP, -1, 1, v_slot[d], fs0); } }
+                else { let r = wd(d, RAX); load(r, RBP, i_m[q], 8, 0); wc(d, r); }
+            }
+            continue;
+        }
+        if (i_op[i] == I_PROLOG) { if (sw_pre != 0) { sw_pre = 0; em_prologue(); } i++; continue; }
+        em_insn(i);
+        i++;
+    }
+    patch32(tx, pro_patch, frame);
+    labels_resolve();
+    return true;
+}

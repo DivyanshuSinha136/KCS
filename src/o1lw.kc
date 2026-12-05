@@ -1,0 +1,947 @@
+// o1lw.kc -- -O1: lowering of expressions (typing, scopes, addressing modes) from the AST to the virtual-register IR.
+// Author: Divyanshu Sinha (MIT License)
+import "o1ir.kc";
+
+// ---- scopes: names of locals -> virtual register or frame slot
+var sc_name: int[4096];
+var sc_ty: int[4096];
+var sc_v: int[4096];
+var sc_off: int[4096];
+var sc_kind: int[4096];          // 0 register, 1 frame memory (rbp + off)
+var sc_n: int;
+var sc_base: int;                // locals below this index belong to an enclosing (not inlined-into) function
+var o1_has_try: int;         // the function contains try: its named locals live in memory so a catch sees their current values
+var as_set: *Map;                // names assigned (=, op=, ++, --) somewhere in the function
+var at_set: *Map;                // names whose address is taken somewhere in the function
+var fr_cur: int;
+var fr_max: int;
+var out_max: int;                // stack argument slots of the largest call
+var lw_ret: *Type;
+var lw_retl: int;                // return label of an inlined body, -1 outside
+var lw_retv: int;                // result vreg of an inlined body
+var lw_inl_depth: int;
+var lw_fn: *Node;
+var lw_has_call: int;
+
+const FR_RESERVED = 64;
+
+fn sc_find(name: *u8) -> int {
+    var i = sc_n - 1;
+    while (i >= sc_base) {
+        if (sc_name[i] == (name as int)) { return i; }
+        i--;
+    }
+    return -1;
+}
+
+fn fr_alloc(size: int, align: int) -> int {
+    var a = align;
+    if (a < 1) { a = 1; }
+    var sz = size;
+    if (sz < 1) { sz = 1; }
+    fr_cur = align_up(fr_cur + sz, a);
+    if (fr_cur > fr_max) { fr_max = fr_cur; }
+    return 0 - fr_cur;
+}
+
+fn type_is_scalar_reg(t: *Type) -> bool { return t->kind == T_INT || t->kind == T_BOOL || t->kind == T_PTR || t->kind == T_FN || t->kind == T_FLT; }
+fn cls_of(t: *Type) -> int { return t->kind == T_FLT ? 1 : 0; }
+
+fn sc_add(name: *u8, t: *Type, kind: int, v: int, off: int) -> int {
+    if (sc_n >= 4096) { o1_bail("too many locals"); }
+    sc_name[sc_n] = name as int; sc_ty[sc_n] = t as int; sc_kind[sc_n] = kind; sc_v[sc_n] = v; sc_off[sc_n] = off;
+    sc_n++;
+    return sc_n - 1;
+}
+
+/// declare a local; scalars whose address is never taken live in a virtual register
+fn declare_local(name: *u8, t: *Type) -> int {
+    if (t->kind == T_STRUCT && t->sd->defined == 0) { o1_bail("incomplete struct"); }
+    if (type_is_scalar_reg(t) && map_get(at_set, name) == null && o1_has_try == 0) {
+        let v = nv(cls_of(t));
+        v_loc[v] = 1;
+        return sc_add(name, t, 0, v, 0);
+    }
+    let off = fr_alloc(t->size, t->align);
+    return sc_add(name, t, 1, -1, off);
+}
+
+// ---- tree helpers
+fn has_assign(n: *Node) -> bool {
+    if (n == null) { return false; }
+    if (n->kind == N_ASSIGN || n->kind == N_INCDEC) { return true; }
+    if (n->kind == N_CALL) { return true; }
+    if (has_assign(n->a) || has_assign(n->b) || has_assign(n->c)) { return true; }
+    if (n->kind == N_CALL || n->kind == N_MATCH || n->kind == N_ARRLIT) { return true; }
+    if (n->kind != N_BLOCK && has_assign(n->next)) { return true; }
+    return false;
+}
+
+/// an expression with no calls, assignments or memory accesses: safe to duplicate, drop or reorder
+fn is_pure_reg(n: *Node) -> bool {
+    if (n == null) { return true; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL || k == N_NULL || k == N_FLT || k == N_SIZEOF || k == N_ALIGNOF || k == N_OFFSETOF) { return true; }
+    if (k == N_ID) {
+        let s = sc_find(n->name);
+        if (s >= 0) { return sc_kind[s] == 0; }
+        return map_get(syms, n->name) == null && const_find(n->name) != null;
+    }
+    if (k == N_UNARY) { return (n->op == '-' || n->op == '~' || n->op == '!') && is_pure_reg(n->a); }
+    if (k == N_BIN) { return n->op != '/' && n->op != '%' && is_pure_reg(n->a) && is_pure_reg(n->b); }
+    if (k == N_LOGIC) { return is_pure_reg(n->a) && is_pure_reg(n->b); }
+    if (k == N_TERN) { return is_pure_reg(n->a) && is_pure_reg(n->b) && is_pure_reg(n->c); }
+    if (k == N_CAST) { return n->ty->kind != T_STRUCT && is_pure_reg(n->a); }
+    if (k == N_FIELD && n->op == 0 && n->a->kind == N_ID && sc_find(n->a->name) < 0 && map_get(syms, n->a->name) == null) { return const_find(qualified(n->a->name, n->name)) != null; }
+    return false;
+}
+
+fn decay(t: *Type) -> *Type {
+    if (t->kind == T_ARR) { return ptr_to(t->base); }
+    return t;
+}
+
+/// the type of the object an lvalue designates (arrays stay arrays)
+fn lv_type(n: *Node) -> *Type {
+    if (n->kind == N_ID) {
+        let s = sc_find(n->name);
+        if (s >= 0) { return sc_ty[s] as *Type; }
+        let g = map_get(syms, n->name) as *Sym;
+        if (g != null && g->kind == S_GLOBAL) { return g->ty; }
+        o1_bail("lvalue name");
+    }
+    if (n->kind == N_UNARY && n->op == '*') {
+        let t = lw_type(n->a);
+        if (t->kind != T_PTR) { o1_bail("deref"); }
+        return t->base;
+    }
+    if (n->kind == N_INDEX) {
+        var bt: *Type;
+        if (is_lvalue_kind(n->a)) { bt = lv_type(n->a); } else { bt = lw_type(n->a); }
+        if (bt->kind != T_ARR && bt->kind != T_PTR) { o1_bail("index"); }
+        return bt->base;
+    }
+    if (n->kind == N_FIELD) {
+        var st: *Type;
+        if (n->op == 1) { st = lw_type(n->a); } else if (is_lvalue_kind(n->a)) { st = lv_type(n->a); } else { o1_bail("field of rvalue"); }
+        if (st->kind == T_PTR) { st = st->base; }
+        if (st->kind != T_STRUCT || st->sd->defined == 0) { o1_bail("field"); }
+        let f = find_field(st->sd, n->name);
+        if (f == null) { o1_bail("no field"); }
+        return f->ty;
+    }
+    o1_bail("not an lvalue");
+    return null;
+}
+
+fn is_const_field(n: *Node) -> bool {
+    return n->kind == N_FIELD && n->a->kind == N_ID && n->op == 0 && sc_find(n->a->name) < 0 && map_get(syms, n->a->name) == null && const_find(qualified(n->a->name, n->name)) != null;
+}
+
+/// the type of an rvalue (arrays decay to pointers); memoized in the node
+fn lw_type(n: *Node) -> *Type {
+    if (n->ot != null) { return n->ot; }
+    let t = lw_type_raw(n);
+    n->ot = t;
+    return t;
+}
+
+fn lw_type_raw(n: *Node) -> *Type {
+    let k = n->kind;
+    if (k == N_INT || k == N_SIZEOF || k == N_ALIGNOF || k == N_OFFSETOF) { return ty_int; }
+    if (k == N_BOOL) { return ty_bool; }
+    if (k == N_FLT) { return ty_f64; }
+    if (k == N_NULL) { return ty_voidp; }
+    if (k == N_STR) { return ty_u8p; }
+    if (k == N_ID) {
+        let s = sc_find(n->name);
+        if (s >= 0) { return decay(sc_ty[s] as *Type); }
+        let g = map_get(syms, n->name) as *Sym;
+        if (g == null) { if (const_find(n->name) != null) { return ty_int; } o1_bail("undefined"); }
+        if (g->kind == S_GLOBAL) { return decay(g->ty); }
+        o1_bail("function value");
+    }
+    if (k == N_FIELD) {
+        if (is_const_field(n)) { return ty_int; }
+        return decay(lv_type(n));
+    }
+    if (k == N_INDEX) { return decay(lv_type(n)); }
+    if (k == N_UNARY) {
+        if (n->op == '&') {
+            if (n->a->kind == N_ID && sc_find(n->a->name) < 0 && map_get(syms, n->a->name) != null && (map_get(syms, n->a->name) as *Sym)->kind == S_FUNC) { o1_bail("function address"); }
+            return ptr_to(lv_type(n->a));
+        }
+        if (n->op == '*') { return decay(lv_type(n)); }
+        if (n->op == '!') { return ty_bool; }
+        let t = lw_type(n->a);
+        if (t->kind == T_FLT) { return t; }
+        return is_u64(t) ? ty_u64 : ty_int;
+    }
+    if (k == N_LOGIC) { return ty_bool; }
+    if (k == N_BIN) {
+        let op = n->op;
+        if (is_cmp_op(op)) { return ty_bool; }
+        let lt = lw_type(n->a);
+        let rt = lw_type(n->b);
+        if (lt->kind == T_FLT || rt->kind == T_FLT) { return ty_f64; }
+        if (op == '+') {
+            if (lt->kind == T_PTR && is_intlike(rt)) { return lt; }
+            if (is_intlike(lt) && rt->kind == T_PTR) { return rt; }
+        }
+        if (op == '-') {
+            if (lt->kind == T_PTR && is_intlike(rt)) { return lt; }
+            if (lt->kind == T_PTR && rt->kind == T_PTR) { return ty_int; }
+        }
+        if (op == OP_SHL) { return lt->kind == T_BOOL ? ty_int : (is_u64(lt) ? ty_u64 : ty_int); }
+        if (op == OP_SHR || op == OP_SHRU) { return is_u64(lt) ? ty_u64 : ty_int; }
+        return int_result(lt, rt);
+    }
+    if (k == N_TERN) {
+        let t1 = lw_type(n->b);
+        let t2 = lw_type(n->c);
+        if (t1->kind == T_FLT) { return ty_f64; }
+        if (t1->kind == T_PTR) { return t1; }
+        if (t2->kind == T_PTR) { return t2; }
+        return int_result(t1, t2);
+    }
+    if (k == N_CAST) { return n->ty; }
+    if (k == N_ASSIGN || k == N_INCDEC) { return decay(lv_type(n->a)); }
+    if (k == N_CALL) {
+        if (n->a->kind != N_ID) { o1_bail("indirect call"); }
+        let f = map_get(syms, n->a->name) as *Sym;
+        if (f == null && sc_find(n->a->name) < 0 && is_name(n->a, "syscall")) { return ty_int; }
+        if (f == null || f->kind != S_FUNC || sc_find(n->a->name) >= 0) { o1_bail("call target"); }
+        return f->ty;
+    }
+    o1_bail("unsupported expression");
+    return null;
+}
+
+// ---- conversions
+fn conv_bool(v: int, from: *Type) -> int {
+    if (from->kind == T_BOOL) { return v; }
+    if (from->kind == T_FLT) {
+        let b = nv(0);
+        emit_ir(I_FBITS, b, v, -1, -1, 0, 0, 0, 0, -1);
+        let s = e_shifti(4, -1, b, 1);                 // drop the sign bit: -0.0 counts as zero
+        return e_setcc(-1, CC_NE, s, e_movi(-1, 0));
+    }
+    return e_setcc(-1, CC_NE, v, e_movi(-1, 0));
+}
+
+fn to_flt(v: int, from: *Type) -> int {
+    if (from->kind == T_FLT) { return v; }
+    let r = nv(1);
+    emit_ir(I_CVTIF, r, v, -1, -1, 0, 0, 0, 0, -1);
+    return r;
+}
+
+/// implicit conversion of an assigned / passed / returned value of type `from` to type `to`
+fn conv_assign(v: int, from: *Type, to: *Type, dst: int) -> int {
+    if (to->kind == T_BOOL) { return from->kind == T_BOOL ? v : conv_bool(v, from); }
+    if (to->kind == T_FLT) {
+        var f = to_flt(v, from);
+        if (to->size == 4) { let r = nv(1); emit_ir(I_FROUND, r, f, -1, -1, 0, 0, 0, 0, -1); f = r; }
+        else if (from->kind == T_FLT && from->size == 4 && false) { }
+        return f;
+    }
+    if (to->kind == T_INT && to->size < 8) {
+        if (from->kind == T_INT && from->size == to->size && from->sgn == to->sgn) { return v; }
+        return e_ext(dst, v, to->size, to->sgn);
+    }
+    return v;
+}
+
+/// explicit cast
+fn conv_cast(v: int, from: *Type, to: *Type) -> int {
+    if (to->kind == T_BOOL) { return conv_bool(v, from); }
+    if (to->kind == T_FLT) {
+        if (from->kind == T_FLT) {
+            if (to->size == 4) { let r = nv(1); emit_ir(I_FROUND, r, v, -1, -1, 0, 0, 0, 0, -1); return r; }
+            return v;
+        }
+        var f = to_flt(v, from);
+        if (to->size == 4) { let r = nv(1); emit_ir(I_FROUND, r, f, -1, -1, 0, 0, 0, 0, -1); f = r; }
+        return f;
+    }
+    if (from->kind == T_FLT) {
+        let r = nv(0);
+        emit_ir(I_CVTFI, r, v, -1, -1, 0, 0, 0, 0, -1);
+        if (to->kind == T_INT && to->size < 8) { return e_ext(-1, r, to->size, to->sgn); }
+        return r;
+    }
+    if (to->kind == T_INT && to->size < 8) { return e_ext(-1, v, to->size, to->sgn); }
+    return v;
+}
+
+// ---- addresses
+/// load the scalar designated by the pending address, extended per its type (arrays yield their address)
+fn lw_load_pending(t: *Type, dst: int) -> int {
+    if (t->kind == T_ARR) { return e_lea(dst); }
+    if (t->kind == T_STRUCT) { o1_bail("struct value"); }
+    if (t->kind == T_FLT) { return e_fload(dst, st_size(t) == 5 ? 4 : 8); }
+    return e_load(dst, st_size(t), ld_sgn(t));
+}
+
+fn ad_reset() { ad_v = -1; ad_i = -1; ad_s = 1; ad_o = 0; ad_fl = 0; ad_sec = 0; }
+
+/// fold the pending address into a single register (for an index that needs more than base + idx*scale)
+fn ad_to_reg() {
+    let t = e_lea(-1);
+    ad_reset();
+    ad_v = t;
+}
+
+/// the pending address holds a pointer value: load it and make it the base
+fn ad_load_ptr() {
+    let p = e_load(-1, 8, 0);
+    ad_reset();
+    ad_v = p;
+}
+
+fn lw_addr(n: *Node) -> *Type {
+    if (n->kind == N_ID) {
+        let s = sc_find(n->name);
+        ad_reset();
+        if (s >= 0) {
+            if (sc_kind[s] == 0) { o1_bail("address of a register variable"); }
+            ad_fl = 2; ad_o = sc_off[s];
+            return sc_ty[s] as *Type;
+        }
+        let g = map_get(syms, n->name) as *Sym;
+        if (g != null && g->kind == S_GLOBAL) { ad_fl = 4; ad_sec = g->sec; ad_o = g->off; return g->ty; }
+        o1_bail("lvalue name");
+    }
+    if (n->kind == N_UNARY && n->op == '*') {
+        let t = lw_type(n->a);
+        let v = lw(n->a, -1);
+        ad_reset();
+        ad_v = v;
+        return t->base;
+    }
+    if (n->kind == N_INDEX) {
+        var et: *Type;
+        if (is_lvalue_kind(n->a) && lv_type(n->a)->kind == T_ARR) {
+            let bt = lw_addr(n->a);
+            et = bt->base;
+        } else {
+            let bt = lw_type(n->a);
+            if (bt->kind != T_PTR) { o1_bail("index"); }
+            let v = lw(n->a, -1);
+            ad_reset();
+            ad_v = v;
+            et = bt->base;
+        }
+        let esz = et->size;
+        if (esz == 0) { o1_bail("void element"); }
+        if (n->b->kind == N_INT) { ad_o = ad_o + n->b->ival * esz; return et; }
+        let sv_v = ad_v; let sv_i = ad_i; let sv_s = ad_s; let sv_o = ad_o; let sv_fl = ad_fl; let sv_sec = ad_sec;
+        var idx = lw(n->b, -1);
+        if (has_assign(n->b) && (sv_v >= 0 && v_loc[sv_v] != 0)) { }      // the base was captured before the index ran
+        ad_v = sv_v; ad_i = sv_i; ad_s = sv_s; ad_o = sv_o; ad_fl = sv_fl; ad_sec = sv_sec;
+        if (v_loc[idx] != 0 && has_assign(n->b)) { idx = e_mov(-1, idx); }
+        if (ad_fl == 4 || ad_i >= 0) { ad_to_reg(); }
+        if (esz == 1 || esz == 2 || esz == 4 || esz == 8) { ad_i = idx; ad_s = esz; }
+        else { ad_i = lw_scale(idx, esz); ad_s = 1; }
+        return et;
+    }
+    if (n->kind == N_FIELD) {
+        var st: *Type;
+        if (n->op == 1) {
+            let pt = lw_type(n->a);
+            if (pt->kind != T_PTR) { o1_bail("-> on a non-pointer"); }
+            st = pt->base;
+            let v = lw(n->a, -1);
+            ad_reset();
+            ad_v = v;
+        } else if (is_lvalue_kind(n->a) && lv_type(n->a)->kind == T_STRUCT) {
+            st = lw_addr(n->a);
+        } else if (lw_type(n->a)->kind == T_PTR) {
+            st = lw_type(n->a)->base;
+            let v = lw(n->a, -1);
+            ad_reset();
+            ad_v = v;
+        } else { o1_bail("field of an rvalue"); }
+        if (st->kind != T_STRUCT || st->sd->defined == 0) { o1_bail("field access"); }
+        let f = find_field(st->sd, n->name);
+        if (f == null) { o1_bail("no such field"); }
+        ad_o = ad_o + f->off;
+        return f->ty;
+    }
+    o1_bail("not an lvalue");
+    return null;
+}
+
+/// idx * esz for sizes that are not an addressing scale
+fn lw_scale(idx: int, esz: int) -> int {
+    let s = pow2_shift(esz);
+    if (s >= 0) { return e_shifti(4, -1, idx, s); }
+    return e_mul(-1, idx, e_movi(-1, esz));
+}
+
+// ---- expressions
+fn int_const_node(n: *Node) -> bool { return n->kind == N_INT; }
+
+fn lw_fold(n: *Node, dst: int) -> int {
+    fold_ok = 1;
+    let v = fold(n);
+    if (fold_ok == 0) { return -2; }
+    return e_movi(dst, v);
+}
+
+/// does `n` fold to a constant that legacy code would fold too (no variables involved)
+fn lw_const_tree(n: *Node) -> bool {
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return true; }
+    if (k == N_ID) { return sc_find(n->name) < 0 && map_get(syms, n->name) == null && const_find(n->name) != null; }
+    if (k == N_FIELD) { return is_const_field(n); }
+    if (k == N_SIZEOF || k == N_ALIGNOF) { return true; }
+    if (k == N_UNARY) { return (n->op == '-' || n->op == '~' || n->op == '!') && lw_const_tree(n->a); }
+    if (k == N_BIN) {
+        if ((n->op == '/' || n->op == '%') && lw_const_tree(n->b)) { fold_ok = 1; if (fold(n->b) == 0) { return false; } }
+        return lw_const_tree(n->a) && lw_const_tree(n->b);
+    }
+    if (k == N_LOGIC) { return lw_const_tree(n->a) && lw_const_tree(n->b); }
+    if (k == N_TERN) { return lw_const_tree(n->a) && lw_const_tree(n->b) && lw_const_tree(n->c); }
+    if (k == N_CAST) { return (n->ty->kind == T_INT || n->ty->kind == T_BOOL) && !is_u64(n->ty) && lw_const_tree(n->a); }
+    return false;
+}
+
+/// value of expression `n` in a (possibly fresh) virtual register; `dst` is a preferred destination or -1.
+/// Float values live in xmm-class registers, everything else in general registers.
+fn lw(n0: *Node, dst: int) -> int {
+    let n = o1_simplify(n0);
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return e_movi(dst, n->ival); }
+    if (k == N_NULL) { return e_movi(dst, 0); }
+    if (k == N_FLT) {
+        var r = dst;
+        if (r < 0) { r = nv(1); }
+        emit_ir(I_FMOVI, r, -1, -1, -1, n->ival, 0, 0, 0, -1);
+        return r;
+    }
+    if (k == N_STR) {
+        let off = str_literal(n->name, n->slen);
+        var r = dst;
+        if (r < 0) { r = nv(0); }
+        emit_ir(I_GADDR, r, -1, -1, -1, off, SEC_RODATA, 0, 0, -1);
+        return r;
+    }
+    if (k == N_ID) {
+        let s = sc_find(n->name);
+        if (s >= 0 && sc_kind[s] == 0) {
+            if (dst >= 0 && dst != sc_v[s]) { return e_mov(dst, sc_v[s]); }
+            return sc_v[s];
+        }
+        if (s < 0) {
+            let g = map_get(syms, n->name) as *Sym;
+            if (g == null) {
+                let c = const_find(n->name);
+                if (c == null) { o1_bail("undefined name"); }
+                return e_movi(dst, c->ival);
+            }
+            if (g->kind != S_GLOBAL) { o1_bail("function value"); }
+        }
+        let t = lw_addr(n);
+        return lw_load_pending(t, dst);
+    }
+    if (k == N_SIZEOF) { return e_movi(dst, tsize(n->ty, n)); }
+    if (k == N_ALIGNOF) { return e_movi(dst, n->ty->align); }
+    if (k == N_OFFSETOF) {
+        fold_ok = 1;
+        let v = fold(n);
+        if (fold_ok == 0) { o1_bail("offsetof"); }
+        return e_movi(dst, v);
+    }
+    if (k == N_FIELD && is_const_field(n)) { return e_movi(dst, const_find(qualified(n->a->name, n->name))->ival); }
+    if (k == N_FIELD || k == N_INDEX) {
+        let t = lw_addr(n);
+        return lw_load_pending(t, dst);
+    }
+    if (k == N_UNARY || k == N_BIN || k == N_LOGIC || k == N_TERN || k == N_CAST) {
+        if (lw_const_tree(n) && !fold_unsigned_op(n)) {
+            let c = lw_fold(n, dst);
+            if (c != -2) { return c; }
+        }
+    }
+    if (k == N_UNARY) { return lw_unary(n, dst); }
+    if (k == N_BIN) { return lw_bin(n, dst); }
+    if (k == N_LOGIC) {
+        let lf = new_label();
+        let le = new_label();
+        var r = dst;
+        if (r < 0) { r = nv(0); }
+        lw_jf(n, lf);
+        e_movi(r, 1);
+        e_jmp(le);
+        e_label(lf);
+        e_movi(r, 0);
+        e_label(le);
+        return r;
+    }
+    if (k == N_TERN) { return lw_tern(n, dst); }
+    if (k == N_CAST) {
+        let to = n->ty;
+        if (to->kind == T_ARR || to->kind == T_STRUCT || to->kind == T_VOID) { o1_bail("cast target"); }
+        let from = lw_type(n->a);
+        let v = lw(n->a, -1);
+        let r = conv_cast(v, from, to);
+        if (dst >= 0 && r != dst) { return e_mov(dst, r); }
+        return r;
+    }
+    if (k == N_ASSIGN) { return lw_assign(n, dst, 0); }
+    if (k == N_INCDEC) { return lw_incdec(n, dst, 0); }
+    if (k == N_CALL) { return lw_call(n, dst); }
+    o1_bail("unsupported expression kind");
+    return -1;
+}
+
+fn lw_unary(n: *Node, dst: int) -> int {
+    let op = n->op;
+    if (op == '&') {
+        lw_addr(n->a);
+        return e_lea(dst);
+    }
+    if (op == '*') {
+        let t = lw_addr(n);
+        return lw_load_pending(t, dst);
+    }
+    let t = lw_type(n->a);
+    let v = lw(n->a, -1);
+    if (op == '-' && t->kind == T_FLT) {
+        var r = dst;
+        if (r < 0) { r = nv(1); }
+        emit_ir(I_FNEG, r, v, -1, -1, 0, 0, 0, 0, -1);
+        return r;
+    }
+    if (op == '!') {
+        if (t->kind == T_FLT) { o1_bail("! on a float"); }
+        return e_setcc(dst, CC_E, v, e_movi(-1, 0));
+    }
+    if (op == '-') { return e_un(I_NEG, dst, v); }
+    return e_un(I_NOT, dst, v);
+}
+
+fn alu_of(op: int) -> int {
+    if (op == '+') { return ALU_ADD; }
+    if (op == '-') { return ALU_SUB; }
+    if (op == '&') { return ALU_AND; }
+    if (op == '|') { return ALU_OR; }
+    return ALU_XOR;
+}
+
+/// result = a <op> b for already lowered operands (also used by compound assignment); returns the vreg holding the result
+fn lw_arith(op: int, a: int, b: int, lt: *Type, rt: *Type, dst: int, n: *Node) -> int {
+    if (lt->kind == T_FLT || rt->kind == T_FLT) {
+        let fa = to_flt(a, lt);
+        let fb = to_flt(b, rt);
+        var kd = 0;
+        if (op == '+') { kd = 0; } else if (op == '-') { kd = 1; } else if (op == '*') { kd = 2; } else if (op == '/') { kd = 3; }
+        else { o1_bail("float operator"); }
+        return e_fbin(kd, dst, fa, fb);
+    }
+    if (op == '+') {
+        if (lt->kind == T_PTR && is_intlike(rt)) { return lw_ptr_add(a, b, pointee_size(lt), dst, 0); }
+        if (is_intlike(lt) && rt->kind == T_PTR) { return lw_ptr_add(b, a, pointee_size(rt), dst, 0); }
+    }
+    if (op == '-') {
+        if (lt->kind == T_PTR && is_intlike(rt)) { return lw_ptr_add(a, b, pointee_size(lt), dst, 1); }
+        if (lt->kind == T_PTR && rt->kind == T_PTR) {
+            var d = e_bin(ALU_SUB, -1, a, b);
+            let sz = pointee_size(lt);
+            if (sz != 1) { return lw_divmod(0, d, e_movi(-1, sz), 0, dst); }
+            if (dst >= 0) { return e_mov(dst, d); }
+            return d;
+        }
+    }
+    let res = int_result(lt, rt);
+    if (op == '+' || op == '-' || op == '&' || op == '|' || op == '^') { return e_bin(alu_of(op), dst, a, b); }
+    if (op == '*') { return lw_mul(dst, a, b); }
+    if (op == '/' || op == '%') { return lw_divmod(op == '%' ? 1 : 0, a, b, is_u64(res) ? 1 : 0, dst); }
+    if (op == OP_SHL) { return e_shift(4, dst, a, b); }
+    if (op == OP_SHR) { return e_shift(is_u64(lt) ? 5 : 7, dst, a, b); }
+    if (op == OP_SHRU) { return e_shift(5, dst, a, b); }
+    if (op == OP_ROL) { return e_shift(0, dst, a, b); }
+    o1_bail("binary operator");
+    return -1;
+}
+
+/// p + i*size (sub = 1: p - i*size)
+fn lw_ptr_add(p: int, i: int, size: int, dst: int, sub: int) -> int {
+    if (is_k(i)) {
+        let d = v_kval[i] * size;
+        return e_bin(sub != 0 ? ALU_SUB : ALU_ADD, dst, p, e_movi(-1, d));
+    }
+    var idx = i;
+    if (sub != 0) { idx = e_un(I_NEG, -1, i); }
+    ad_reset();
+    ad_v = p;
+    if (size == 1 || size == 2 || size == 4 || size == 8) { ad_i = idx; ad_s = size; }
+    else { ad_i = lw_scale(idx, size); ad_s = 1; }
+    return e_lea(dst);
+}
+
+fn lw_mul(dst: int, a: int, b: int) -> int {
+    var x = a;
+    var y = b;
+    if (is_k(x)) { x = b; y = a; }
+    if (is_k(y)) {
+        let c = v_kval[y];
+        if (c == 0) { return e_movi(dst, 0); }
+        if (c == 1) { return e_mov(dst, x); }
+        if (c == -1) { return e_un(I_NEG, dst, x); }
+        let s = pow2_shift(c);
+        if (s >= 0) { return e_shifti(4, dst, x, s); }
+        if (c == 3 || c == 5 || c == 9) {                        // lea r, [x + x*(c-1)]
+            ad_reset(); ad_v = x; ad_i = x; ad_s = c - 1;
+            return e_lea(dst);
+        }
+        if (c > 0 && c < 4096) {
+            // c = 2^k + 1, 2^k - 1, 3*2^k, 5*2^k, 9*2^k: shift/add sequences are shorter than imul's latency
+            let s1 = pow2_shift(c - 1);
+            if (s1 > 0) { let t = e_shifti(4, -1, x, s1); return e_bin(ALU_ADD, dst, t, x); }
+            let s2 = pow2_shift(c + 1);
+            if (s2 > 0) { let t = e_shifti(4, -1, x, s2); return e_bin(ALU_SUB, dst, t, x); }
+        }
+    }
+    return e_mul(dst, x, y);
+}
+
+/// quotient (rem = 0) or remainder of a / b; unsigned = 1 for u64 semantics
+fn lw_divmod(rem: int, a: int, b: int, uns: int, dst: int) -> int {
+    var r = dst;
+    if (r < 0) { r = nv(0); }
+    if (is_k(b)) {
+        let c = v_kval[b];
+        let s = pow2_shift(c);
+        if (uns != 0 && s >= 0) {
+            if (rem == 0) { return e_shifti(5, r, a, s); }
+            return e_bin(ALU_AND, r, a, e_movi(-1, c - 1));
+        }
+        if (c != 0) {
+            let q = div_by_const(rem, a, c, uns, r);
+            if (q >= 0) { return q; }
+        }
+    }
+    emit_ir(I_DIV, r, a, b, -1, 0, 0, (rem != 0 ? 1 : 0) | (uns != 0 ? 2 : 0), 0, -1);
+    return r;
+}
+
+/// float / integer comparison materialised as 0/1
+fn lw_cmp_value(n: *Node, dst: int) -> int {
+    let lt = lw_type(n->a);
+    let rt = lw_type(n->b);
+    let a0 = lw(n->a, -1);
+    var a = a0;
+    if (v_loc[a] != 0 && has_assign(n->b)) { a = e_mov(-1, a); }
+    let b = lw(n->b, -1);
+    if (!(is_scalar(lt) && is_scalar(rt))) { o1_bail("compare"); }
+    if (lt->kind == T_FLT || rt->kind == T_FLT) {
+        let fa = to_flt(a, lt);
+        let fb = to_flt(b, rt);
+        var r = dst;
+        if (r < 0) { r = nv(0); }
+        emit_ir(I_FSET, r, fa, fb, -1, 0, 0, fcmp_kind(n->op), 0, -1);
+        return r;
+    }
+    return e_setcc(dst, cc_for(n->op, lt, rt), a, b);
+}
+
+fn fcmp_kind(op: int) -> int {
+    if (op == '<') { return 0; }
+    if (op == '>') { return 1; }
+    if (op == OP_LE) { return 2; }
+    if (op == OP_GE) { return 3; }
+    if (op == OP_EQEQ) { return 4; }
+    return 5;
+}
+
+fn lw_bin(n: *Node, dst: int) -> int {
+    let op = n->op;
+    if (is_cmp_op(op)) { return lw_cmp_value(n, dst); }
+    let lt = lw_type(n->a);
+    let rt = lw_type(n->b);
+    if (!((is_intlike(lt) || lt->kind == T_PTR || lt->kind == T_FLT) && (is_intlike(rt) || rt->kind == T_PTR || rt->kind == T_FLT))) { o1_bail("operands"); }
+    if (op == '+' && lt->kind != T_FLT && rt->kind != T_FLT && lt->kind != T_PTR && rt->kind != T_PTR) {
+        let r = lw_add_lea(n, dst);
+        if (r >= 0) { return r; }
+    }
+    var a = lw(n->a, -1);
+    if (v_loc[a] != 0 && has_assign(n->b)) { a = e_mov(-1, a); }
+    let b = lw(n->b, -1);
+    return lw_arith(op, a, b, lt, rt, dst, n);
+}
+
+fn lw_tern(n: *Node, dst: int) -> int {
+    let t1 = lw_type(n->b);
+    let t2 = lw_type(n->c);
+    let rtp = lw_type(n);
+    var r = dst;
+    if (r < 0) { r = nv(cls_of(rtp)); }
+    if (o1_try_cmov(n, r)) { return r; }
+    let lf = new_label();
+    let le = new_label();
+    lw_jf(n->a, lf);
+    let x = lw(n->b, r);
+    if (x != r) { e_mov(r, x); }
+    e_jmp(le);
+    e_label(lf);
+    let y = lw(n->c, r);
+    if (y != r) { e_mov(r, y); }
+    e_label(le);
+    return r;
+}
+
+// ---- conditions: jumps to `lab` when the condition is false / true; compare+branch pairs stay adjacent (macro-fusion)
+fn lw_jf(n0: *Node, lab: int) { lw_cond(n0, lab, 0); }
+fn lw_jt(n0: *Node, lab: int) { lw_cond(n0, lab, 1); }
+
+fn lw_cond(n0: *Node, lab: int, sense: int) {
+    let n = o1_simplify(n0);
+    if (n->kind == N_LOGIC) {
+        if (n->op == OP_ANDAND) {
+            if (sense == 0) { lw_cond(n->a, lab, 0); lw_cond(n->b, lab, 0); return; }
+            let no = new_label();
+            lw_cond(n->a, no, 0);
+            lw_cond(n->b, lab, 1);
+            e_label(no);
+            return;
+        }
+        if (sense == 1) { lw_cond(n->a, lab, 1); lw_cond(n->b, lab, 1); return; }
+        let ok = new_label();
+        lw_cond(n->a, ok, 1);
+        lw_cond(n->b, lab, 0);
+        e_label(ok);
+        return;
+    }
+    if (n->kind == N_UNARY && n->op == '!') {
+        let t = lw_type(n->a);
+        if (t->kind != T_FLT) { lw_cond(n->a, lab, 1 - sense); return; }
+    }
+    if (n->kind == N_BOOL || n->kind == N_INT) {
+        if ((n->ival != 0) == (sense == 1)) { e_jmp(lab); }
+        return;
+    }
+    if (n->kind == N_BIN && is_cmp_op(n->op)) {
+        let lt = lw_type(n->a);
+        let rt = lw_type(n->b);
+        if (!(is_scalar(lt) && is_scalar(rt))) { o1_bail("compare"); }
+        let a0 = lw(n->a, -1);
+        var a = a0;
+        if (v_loc[a] != 0 && has_assign(n->b)) { a = e_mov(-1, a); }
+        let b = lw(n->b, -1);
+        if (lt->kind == T_FLT || rt->kind == T_FLT) {
+            let fa = to_flt(a, lt);
+            let fb = to_flt(b, rt);
+            emit_ir(I_FBR, -1, fa, fb, -1, 0, lab, fcmp_kind(n->op), sense == 0 ? 2 : 0, -1);
+            return;
+        }
+        var cc = cc_for(n->op, lt, rt);
+        if (sense == 0) { cc = invert_cc(cc); }
+        e_br(cc, a, b, lab);
+        return;
+    }
+    let t = lw_type(n);
+    var v = lw(n, -1);
+    if (t->kind == T_FLT) { let b = nv(0); emit_ir(I_FBITS, b, v, -1, -1, 0, 0, 0, 0, -1); v = b; }
+    e_br(sense == 1 ? CC_NE : CC_E, v, e_movi(-1, 0), lab);
+}
+
+// ---- assignment
+fn lw_assign(n: *Node, dst: int, unused: int) -> int {
+    let op = n->op;
+    let lhs = n->a;
+    let lt = lv_type(lhs);
+    if (lt->kind == T_ARR) { o1_bail("assign to an array"); }
+    if (lt->kind == T_STRUCT) { o1_bail("struct assignment"); }
+    if (!is_scalar(lt)) { o1_bail("assignment target"); }
+    // register variable
+    if (lhs->kind == N_ID) {
+        let s = sc_find(lhs->name);
+        if (s >= 0 && sc_kind[s] == 0) {
+            let v = sc_v[s];
+            if (op == '=') {
+                let rt = lw_type(n->b);
+                let r = lw(n->b, (lt->kind == rt->kind && !(lt->kind == T_BOOL && rt->kind != T_BOOL)) ? v : -1);
+                var c = conv_assign(r, rt, lt, v);
+                if (c != v) { e_mov(v, c); }
+                return v;
+            }
+            let rt = lw_type(n->b);
+            let r = lw(n->b, -1);
+            let res = lw_arith(compound_op(op), v, r, lt, rt, -1, n);
+            var c = conv_assign(res, lt->kind == T_FLT ? ty_f64 : lw_arith_type(compound_op(op), lt, rt), lt, v);
+            if (c != v) { e_mov(v, c); }
+            return v;
+        }
+    }
+    // memory
+    lw_addr(lhs);
+    var a_v = ad_v; var a_i = ad_i; var a_s = ad_s; var a_o = ad_o; var a_fl = ad_fl; var a_sec = ad_sec;
+    let rt = lw_type(n->b);
+    if (has_assign(n->b)) {
+        if (a_v >= 0 && v_loc[a_v] != 0) { a_v = e_mov(-1, a_v); }
+        if (a_i >= 0 && v_loc[a_i] != 0) { a_i = e_mov(-1, a_i); }
+    }
+    var val = -1;
+    if (op == '=') {
+        val = lw(n->b, -1);
+        val = conv_assign(val, rt, lt, -1);
+    } else {
+        let sz = st_size(lt);
+        ad_v = a_v; ad_i = a_i; ad_s = a_s; ad_o = a_o; ad_fl = a_fl; ad_sec = a_sec;
+        let old = lw_load_pending(lt, -1);
+        let r = lw(n->b, -1);
+        let res = lw_arith(compound_op(op), old, r, lt, rt, -1, n);
+        val = conv_assign(res, lt->kind == T_FLT ? ty_f64 : lw_arith_type(compound_op(op), lt, rt), lt, -1);
+    }
+    ad_v = a_v; ad_i = a_i; ad_s = a_s; ad_o = a_o; ad_fl = a_fl; ad_sec = a_sec;
+    if (lt->kind == T_FLT) { e_fstore(val, st_size(lt) == 5 ? 4 : 8); } else { e_store(val, st_size(lt)); }
+    return val;
+}
+
+fn compound_op(op: int) -> int {
+    if (op == OP_PLUSEQ) { return '+'; }
+    if (op == OP_MINUSEQ) { return '-'; }
+    if (op == OP_MULEQ) { return '*'; }
+    if (op == OP_DIVEQ) { return '/'; }
+    if (op == OP_MODEQ) { return '%'; }
+    if (op == OP_ANDEQ) { return '&'; }
+    if (op == OP_OREQ) { return '|'; }
+    if (op == OP_XOREQ) { return '^'; }
+    if (op == OP_SHLEQ) { return OP_SHL; }
+    if (op == OP_SHREQ) { return OP_SHR; }
+    return OP_SHRU;
+}
+
+/// the (pre-assignment) type of `lhs <op> rhs` for conversion back into lhs
+fn lw_arith_type(op: int, lt: *Type, rt: *Type) -> *Type {
+    if (lt->kind == T_PTR) { return lt; }
+    if (op == OP_SHL) { return is_u64(lt) ? ty_u64 : ty_int; }
+    if (op == OP_SHR || op == OP_SHRU) { return is_u64(lt) ? ty_u64 : ty_int; }
+    return int_result(lt, rt);
+}
+
+fn lw_incdec(n: *Node, dst: int, unused: int) -> int {
+    let lt = lv_type(n->a);
+    if (!(is_intlike(lt) || lt->kind == T_PTR)) { o1_bail("++/--"); }
+    var step = 1;
+    if (lt->kind == T_PTR) { step = pointee_size(lt); }
+    let kind = n->op == OP_INC ? ALU_ADD : ALU_SUB;
+    if (n->a->kind == N_ID) {
+        let s = sc_find(n->a->name);
+        if (s >= 0 && sc_kind[s] == 0) {
+            let v = sc_v[s];
+            var old = -1;
+            if (n->flag == 0 && unused == 0) { old = e_mov(-1, v); }
+            let r = e_bini(kind, v, v, step);
+            var c = conv_assign(r, ty_int, lt, v);
+            if (c != v) { e_mov(v, c); }
+            if (n->flag == 0 && unused == 0) { return old; }
+            return v;
+        }
+    }
+    lw_addr(n->a);
+    let a_v = ad_v; let a_i = ad_i; let a_s = ad_s; let a_o = ad_o; let a_fl = ad_fl; let a_sec = ad_sec;
+    let old = lw_load_pending(lt, -1);
+    let nw = e_bini(kind, -1, old, step);
+    ad_v = a_v; ad_i = a_i; ad_s = a_s; ad_o = a_o; ad_fl = a_fl; ad_sec = a_sec;
+    e_store(nw, st_size(lt));
+    if (n->flag == 0) { return old; }
+    return conv_assign(nw, ty_int, lt, -1);
+}
+
+// ---- calls
+fn lw_call(n: *Node, dst: int) -> int {
+    let c = n->a;
+    if (c->kind != N_ID) { o1_bail("indirect call"); }
+    if (sc_find(c->name) >= 0) { o1_bail("call through a variable"); }
+    let f = map_get(syms, c->name) as *Sym;
+    if (f == null && is_name(c, "syscall")) { return lw_syscall(n, dst); }
+    if (f == null) { o1_bail("callee is a generic or an intrinsic"); }
+    if (f->kind != S_FUNC) { o1_bail("call through a global"); }
+    if (f->ty->kind == T_STRUCT) { o1_bail("struct result"); }
+    if (f->sec == 77) { o1_bail("function pointer"); }
+    let r = o1_try_inline(n, f, dst);
+    if (r != -2) { return r; }
+    let r2 = o1_inline_call(n, f, dst);
+    if (r2 != -2) { return r2; }
+    return lw_call_real(n, f, dst);
+}
+
+fn lw_call_real(n: *Node, f: *Sym, dst: int) -> int {
+    f->used = 1;
+    if (n->ival != f->nparams) { o1_bail("argument count"); }
+    if (n->ival > 60) { o1_bail("too many arguments"); }
+    var rp = f->params;
+    while (rp != null) { if (rp->flag == 2) { o1_bail("...rest callee"); } rp = rp->next; }
+    let nstack = classify(n->ival, f->params, 0);
+    var lk: int[64];
+    var lx: int[64];
+    for (k in 0..n->ival) { lk[k] = cl_kind[k]; lx[k] = cl_idx[k]; }
+    let nxmm = cl_nxmm;
+    var a = n->b;
+    var p = f->params;
+    var i = 0;
+    var vals: int[64];
+    while (a != null) {
+        if (p->ty->kind == T_STRUCT || p->ty->kind == T_ARR) { o1_bail("aggregate argument"); }
+        let at = lw_type(a);
+        var v = lw(a, -1);
+        v = conv_assign(v, at, p->ty, -1);
+        if (v_loc[v] != 0 && has_assign(a->next)) { v = e_mov(-1, v); }
+        vals[i] = v;
+        a = a->next; p = p->next; i++;
+    }
+    p = f->params;
+    let base = n_ca;
+    for (j in 0..i) {
+        if (n_ca >= 4096) { o1_bail("too many call arguments"); }
+        ca_v[n_ca] = vals[j]; ca_kind[n_ca] = lk[j]; ca_idx[n_ca] = lx[j]; ca_f32[n_ca] = (p->ty->kind == T_FLT && p->ty->size == 4) ? 1 : 0;
+        n_ca++;
+        p = p->next;
+    }
+    if (nstack > out_max) { out_max = nstack; }
+    lw_has_call = 1;
+    let rt = f->ty;
+    var d = -1;
+    var rcode = 0;
+    if (rt->kind != T_VOID) {
+        d = nv(cls_of(rt));
+        if (rt->kind == T_FLT) { rcode = rt->size == 4 ? 2 : 1; }
+        else if (rt->kind == T_BOOL) { rcode = 3; }
+        else if (rt->kind == T_INT && rt->size < 8) { rcode = 4 + rt->size * 2 + rt->sgn; }
+    }
+    // x: callee symbol; m: argument count; k: first argument; s: xmm count for varargs; c: result code
+    let ci = emit_ir(I_CALL, d, -1, -1, nstack, i, base, nxmm, 0, rcode);
+    call_sym_ir[ci] = f as int;
+    if (d >= 0 && dst >= 0 && dst != d) { return e_mov(dst, d); }
+    if (d < 0) { return e_movi(-1, 0); }
+    return d;
+}
+var call_sym_ir: int[65536];
+
+fn lw_syscall(n: *Node, dst: int) -> int {
+    if (win64 != 0) { o1_bail("syscall on Windows"); }
+    if (n->ival < 1 || n->ival > 7) { o1_bail("syscall argument count"); }
+    var vals: int[8];
+    var a = n->b;
+    var i = 0;
+    while (a != null) {
+        let at = lw_type(a);
+        if (!is_scalar(at) || at->kind == T_FLT) { o1_bail("syscall argument type"); }
+        var v = lw(a, -1);
+        if (v_loc[v] != 0 && has_assign(a->next)) { v = e_mov(-1, v); }
+        vals[i] = v;
+        a = a->next; i++;
+    }
+    let base = n_ca;
+    if (n_ca + i >= 4096) { o1_bail("too many call arguments"); }
+    for (j in 0..i) { ca_v[n_ca] = vals[j]; ca_kind[n_ca] = 0; ca_idx[n_ca] = j; ca_f32[n_ca] = 0; n_ca++; }
+    lw_has_call = 1;
+    let d = nv(0);
+    let ci = emit_ir(I_CALL, d, -1, -1, 0, i, base, 0, 8, 0);
+    call_sym_ir[ci] = 0;
+    if (dst >= 0 && dst != d) { return e_mov(dst, d); }
+    return d;
+}

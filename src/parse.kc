@@ -1,0 +1,1838 @@
+// parse.kc -- AST and recursive-descent parser of kcs.   Author: Divyanshu Sinha (MIT License)
+import "lex.kc";
+import "types.kc";
+
+// expressions
+const N_INT = 1;
+const N_STR = 2;
+const N_ID = 3;
+const N_UNARY = 4;
+const N_BIN = 5;
+const N_LOGIC = 6;
+const N_TERN = 7;
+const N_ASSIGN = 8;
+const N_CAST = 9;
+const N_SIZEOF = 10;
+const N_CALL = 11;
+const N_INDEX = 12;
+const N_FIELD = 13;
+const N_INCDEC = 14;
+const N_ARRLIT = 15;
+const N_NULL = 16;
+const N_BOOL = 17;
+const N_ALIGNOF = 18;
+const N_OFFSETOF = 19;
+const N_STRLIT = 34;
+const N_FIELDINIT = 35;
+const N_DEFER = 36;
+const N_MATCH = 37;
+const N_ARM = 38;
+const N_LAMBDA = 39;
+const N_FLT = 52;
+const N_TRY = 50;
+const N_THROW = 51;
+const N_LABEL = 53;
+const N_GOTO = 54;
+const N_COALESCE = 55;
+const N_CLOSURE = 56;
+const N_SLICE = 57;
+const N_DESTR = 58;
+const N_VARPACK = 59;
+// statements
+const N_BLOCK = 20;
+const N_EXPR = 21;
+const N_LET = 22;
+const N_IF = 23;
+const N_WHILE = 24;
+const N_DOWHILE = 25;
+const N_FOR = 26;
+const N_FORIN = 27;
+const N_RETURN = 28;
+const N_BREAK = 29;
+const N_CONTINUE = 30;
+const N_SWITCH = 31;
+const N_CASE = 32;
+const N_EMPTY = 33;
+// declarations
+const N_FN = 40;
+const N_PARAM = 41;
+const N_GLOBAL = 42;
+
+// symbol kinds
+const S_LOCAL = 1;
+const S_GLOBAL = 2;
+const S_FUNC = 3;
+const S_CONST = 4;
+
+struct Sym {
+    kind: int, name: *u8, ty: *Type, off: int, ival: int, node: *Node,
+    is_static: int, is_ext: int, lib: *u8, nparams: int, defined: int, id: int, params: *Node, sec: int, next: *Sym, used: int
+}
+
+struct Node {
+    kind: int, op: int, line: int, col: int, file: *u8,
+    a: *Node, b: *Node, c: *Node, d: *Node, next: *Node,
+    ival: int, name: *u8, slen: int, ty: *Type, flag: int, sym: *Sym, weak: int, done: int, ot: *Type, so: *Node
+}
+
+var p_toks: *Tok;
+var p_n: int;
+var p_pos: int;
+var p_file: *u8;
+var prog_head: *Node;
+var prog_tail: *Node;
+var const_map: *Map;
+var imported: *Map;
+var fold_ok: int;
+var inc_dirs: int[64];
+var n_inc: int;
+var dep_files: int[2048];
+var n_deps: int;
+var lambda_count: int;
+var p_ns: *u8;                    // namespace prefix of the file being parsed (import "x.kc" as ns), or null
+var p_ns_names: *Map;             // top-level names declared by that file
+var ns_alias: *Map;               // alias -> prefix
+var p_locals: int[2048];
+var p_nlocals: int;
+var gen_map: *Map;
+var gen_inst_mode: int;
+var gen_inst_name: *u8;
+var p_weak: int;                  // 1 while the built-in runtime (builtins.kc) is being parsed: its functions yield to user definitions
+var no_builtins: int;             // -ffreestanding / -nostdlib / --target=flat: do not add builtins.kc automatically
+var builtins_loaded: int;
+var bi_names: *Map;               // the names builtins.kc provides (interned) ...
+var bi_list: int[512];
+var bi_cmap: *Map;                // the constants builtins.kc provides: any use of the name (not only a call) loads the runtime
+var n_bi: int;
+var bi_used: *Map;                // ... which ones the program calls ...
+var bi_defined: *Map;             // ... and which ones it defines itself
+
+struct GenFn { name: *u8, nt: int, tnames: *int, toks: *Tok, ntoks: int, start: int, file: *u8, ns: *u8, ns_names: *Map }
+var id_from: *u8;
+var id_type: *u8;
+var id_union: *u8;
+var id_typedef: *u8;
+var id_packed: *u8;
+var id_impl: *u8;
+var id_self: *u8;
+var id_defer: *u8;
+var id_match: *u8;
+var id_try: *u8;
+var id_unsafe: *u8;
+var p_statics: int[64];           // function-local `static` variables: (name, mangled global name) pairs of the current function
+var p_nstat: int;
+var p_fn_name: *u8;
+var static_count: int;
+var p_pending_gt: int;            // a '>>' closed two nested generic argument lists: one '>' is still owed
+var p_used_closure: int;          // a lambda captured variables: the program needs builtins.kc (closure stubs)
+var decls_registered: int;        // set once register_decls has run: later function instances must register themselves
+// capturing lambdas: for every nesting level the locals of the enclosing context, and what the lambda captured
+var p_lam_depth: int;
+var p_lam_base: int;
+var p_enc: int[4096];
+var p_enc_top: int;
+var enc_lo: int[16];
+var enc_hi: int[16];
+var lam_caps: int[512];
+var lam_ncap: int[16];
+// generic structs
+struct GenStruct { name: *u8, nt: int, tnames: *int, toks: *Tok, ntoks: int, start: int, file: *u8, is_union: int, packed: int, ninst: int, insts: int[64] }
+struct GenImpl { gs: *GenStruct, nt: int, tnames: *int, toks: *Tok, ntoks: int, start: int, file: *u8 }
+struct PSave { toks: *Tok, n: int, pos: int, file: *u8, ns: *u8, nsn: *Map, impl_ty: *Type, impl_name: *u8, nlocals: int, locals: *int, nstat: int, statics: *int, fn_name: *u8, inst_mode: int, inst_name: *u8, sinst_name: *u8, lam_base: int, weak: int }
+var gs_map: *Map;
+var gimpls: int[64];
+var n_gimpls: int;
+var gen_sinst_name: *u8;
+var id_catch: *u8;
+var id_throw: *u8;
+var p_impl_ty: *Type;
+var p_impl_name: *u8;
+
+fn local_declare(name: *u8) { if (p_nlocals < 2048) { p_locals[p_nlocals] = name as int; p_nlocals++; } }
+fn is_local_name(name: *u8) -> bool {
+    var i = p_nlocals - 1;
+    while (i >= 0) { if (p_locals[i] == (name as int)) { return true; } i--; }
+    return false;
+}
+/// a name used inside a namespaced file: its own top-level names are prefixed, locals are not
+fn ns_resolve(name: *u8) -> *u8 {
+    if (p_ns != null && map_get(p_ns_names, name) != null && !is_local_name(name)) { return qualified(p_ns, name); }
+    return name;
+}
+fn ns_declare(name: *u8) -> *u8 {
+    if (p_ns != null) { return qualified(p_ns, name); }
+    return name;
+}
+
+fn is_id(name: *u8) -> bool { let t = cur(); return t->kind == TK_ID && t->s == name; }
+
+fn new_node(kind: int, t: *Tok) -> *Node {
+    let n = alloc(sizeof(Node)) as *Node;
+    n->kind = kind;
+    n->line = t->line;
+    n->col = t->col;
+    n->file = t->file;
+    return n;
+}
+
+fn perr(t: *Tok, msg: *u8) { die_at(t->file, t->line, t->col, msg); }
+fn nerr(n: *Node, msg: *u8) { die_at(n->file, n->line, n->col, msg); }
+
+fn cur() -> *Tok { return &p_toks[p_pos]; }
+fn peek_at(k: int) -> *Tok {
+    if (p_pos + k >= p_n) { return &p_toks[p_n - 1]; }
+    return &p_toks[p_pos + k];
+}
+fn advance() -> *Tok {
+    let t = &p_toks[p_pos];
+    if (p_pos < p_n - 1) { p_pos++; }
+    return t;
+}
+fn is_op(code: int) -> bool { let t = cur(); return t->kind == TK_OP && t->op == code; }
+fn is_kw(code: int) -> bool { let t = cur(); return t->kind == TK_KW && t->op == code; }
+fn op_at(k: int, code: int) -> bool { let t = peek_at(k); return t->kind == TK_OP && t->op == code; }
+fn accept_op(code: int) -> bool { if (is_op(code)) { advance(); return true; } return false; }
+fn accept_kw(code: int) -> bool { if (is_kw(code)) { advance(); return true; } return false; }
+
+fn expect_op(code: int) {
+    if (!is_op(code)) {
+        let b = buf_new();
+        put_str(b, "expected '");
+        var c = code;
+        while (c != 0) { put8(b, c & 255); c = c >>> 8; }
+        put_str(b, "'");
+        put8(b, 0);
+        perr(cur(), b->p);
+    }
+    advance();
+}
+fn expect_kw(code: int, what: *u8) { if (!is_kw(code)) { perr(cur(), what); } advance(); }
+fn expect_id() -> *u8 {
+    let t = cur();
+    if (t->kind != TK_ID) { perr(t, "expected a name"); }
+    advance();
+    return t->s;
+}
+
+// ------------------------------------------------------------------ paths
+fn path_dir(p: *u8) -> *u8 {
+    var i = slen(p) - 1;
+    while (i >= 0 && p[i] != '/' && p[i] != '\\') { i--; }
+    if (i < 0) { return intern("."); }
+    if (i == 0) { return intern("/"); }
+    return intern_n(p, i);
+}
+
+/// Join and normalise: drops "." segments and resolves "..".
+fn path_join(dir: *u8, rel: *u8) -> *u8 {
+    let full = buf_new();
+    if (rel[0] == '/' || rel[1] == ':') { put_str(full, rel); } else { put_str(full, dir); put8(full, '/'); put_str(full, rel); }
+    put8(full, 0);
+    let out = buf_new();
+    let abs = full->p[0] == '/';
+    var segs: int[256];
+    var lens: int[256];
+    var ns = 0;
+    var i = 0;
+    while (full->p[i] != 0) {
+        while (full->p[i] == '/') { i++; }
+        if (full->p[i] == 0) { break; }
+        let st = i;
+        while (full->p[i] != 0 && full->p[i] != '/') { i++; }
+        let ln = i - st;
+        if (ln == 1 && full->p[st] == '.') { continue; }
+        if (ln == 2 && full->p[st] == '.' && full->p[st + 1] == '.' && ns > 0 && !(lens[ns - 1] == 2 && (segs[ns - 1] as *u8)[0] == '.' && (segs[ns - 1] as *u8)[1] == '.')) { ns--; continue; }
+        if (ns >= 256) { die("path too deep"); }
+        segs[ns] = (full->p + st) as int;
+        lens[ns] = ln;
+        ns++;
+    }
+    if (abs) { put8(out, '/'); }
+    for (k in 0..ns) {
+        if (k > 0) { put8(out, '/'); }
+        put_bytes(out, segs[k] as *u8, lens[k]);
+    }
+    put8(out, 0);
+    return intern(out->p);
+}
+
+// ------------------------------------------------------------------ constants
+fn const_find(name: *u8) -> *Sym { return map_get(const_map, name) as *Sym; }
+
+fn const_define(name: *u8, v: int, t: *Tok) {
+    if (const_find(name) != null) { if (p_weak != 0) { return; } perr(t, "constant defined twice"); }   // a built-in constant yields to the program's own
+    let s = alloc(sizeof(Sym)) as *Sym;
+    s->kind = S_CONST;
+    s->name = name;
+    s->ival = v;
+    s->ty = ty_int;
+    map_put(const_map, name, s as *u8);
+}
+
+fn qualified(a: *u8, b: *u8) -> *u8 {
+    let x = buf_new();
+    put_str(x, a); put8(x, '.'); put_str(x, b); put8(x, 0);
+    return intern(x->p);
+}
+
+fn type_size_for_fold(t: *Type, n: *Node) -> int {
+    if (t->kind == T_STRUCT && t->sd->defined == 0) { nerr(n, "sizeof of an incomplete struct"); }
+    return t->size;
+}
+
+/// Evaluate a constant integer expression. Clears fold_ok when it is not constant.
+fn fold(n: *Node) -> int {
+    if (n->kind == N_INT || n->kind == N_BOOL) { return n->ival; }
+    if (n->kind == N_NULL) { return 0; }
+    if (n->kind == N_ID) {
+        let s = const_find(n->name);
+        if (s == null) { fold_ok = 0; return 0; }
+        return s->ival;
+    }
+    if (n->kind == N_FIELD && n->a->kind == N_ID && n->op == 0) {
+        let s = const_find(qualified(n->a->name, n->name));
+        if (s == null) { fold_ok = 0; return 0; }
+        return s->ival;
+    }
+    if (n->kind == N_SIZEOF) { return type_size_for_fold(n->ty, n); }
+    if (n->kind == N_ALIGNOF) { return n->ty->align; }
+    if (n->kind == N_OFFSETOF) {
+        if (n->ty->kind != T_STRUCT) { fold_ok = 0; return 0; }
+        let f = find_field(n->ty->sd, n->name);
+        if (f == null) { fold_ok = 0; return 0; }
+        return f->off;
+    }
+    if (n->kind == N_CAST) {
+        let v = fold(n->a);
+        let t = n->ty;
+        if (t->kind == T_INT) {
+            if (t->size == 1) { if (t->sgn != 0) { return ((v & 255) ^ 128) - 128; } return v & 255; }
+            if (t->size == 2) { if (t->sgn != 0) { return ((v & 65535) ^ 32768) - 32768; } return v & 65535; }
+            if (t->size == 4) { if (t->sgn != 0) { return ((v & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000; } return v & 0xFFFFFFFF; }
+            return v;
+        }
+        if (t->kind == T_BOOL) { if (v != 0) { return 1; } return 0; }
+        if (t->kind == T_PTR) { return v; }
+        fold_ok = 0;
+        return 0;
+    }
+    if (n->kind == N_UNARY) {
+        if (n->op == '-' || n->op == '~' || n->op == '!') {
+            let v = fold(n->a);
+            if (n->op == '-') { return 0 - v; }
+            if (n->op == '~') { return ~v; }
+            if (v == 0) { return 1; }
+            return 0;
+        }
+        fold_ok = 0;
+        return 0;
+    }
+    if (n->kind == N_TERN) {
+        let c = fold(n->a);
+        let x = fold(n->b);
+        let y = fold(n->c);
+        if (c != 0) { return x; }
+        return y;
+    }
+    if (n->kind == N_LOGIC) {
+        let x = fold(n->a);
+        let y = fold(n->b);
+        if (n->op == OP_ANDAND) { if (x != 0 && y != 0) { return 1; } return 0; }
+        if (x != 0 || y != 0) { return 1; }
+        return 0;
+    }
+    if (n->kind == N_BIN) {
+        let x = fold(n->a);
+        let y = fold(n->b);
+        let op = n->op;
+        if (op == '+') { return x + y; }
+        if (op == '-') { return x - y; }
+        if (op == '*') { return x * y; }
+        if (op == '/' || op == '%') {
+            if (y == 0) { nerr(n, "division by zero in a constant expression"); }
+            if (op == '/') { return x / y; }
+            return x % y;
+        }
+        if (op == '&') { return x & y; }
+        if (op == '|') { return x | y; }
+        if (op == '^') { return x ^ y; }
+        if (op == OP_SHL) { return x << y; }
+        if (op == OP_SHR) { return x >> y; }
+        if (op == OP_SHRU) { return x >>> y; }
+        if (op == OP_EQEQ) { if (x == y) { return 1; } return 0; }
+        if (op == OP_NE) { if (x != y) { return 1; } return 0; }
+        if (op == '<') { if (x < y) { return 1; } return 0; }
+        if (op == '>') { if (x > y) { return 1; } return 0; }
+        if (op == OP_LE) { if (x <= y) { return 1; } return 0; }
+        if (op == OP_GE) { if (x >= y) { return 1; } return 0; }
+    }
+    fold_ok = 0;
+    return 0;
+}
+
+fn const_expr(n: *Node, what: *u8) -> int {
+    fold_ok = 1;
+    let v = fold(n);
+    if (fold_ok == 0) { nerr(n, what); }
+    return v;
+}
+
+// ------------------------------------------------------------------ types
+// ------------------------------------------------------------------ generic structs
+fn ps_save() -> *PSave {
+    let s = alloc(sizeof(PSave)) as *PSave;
+    s->toks = p_toks; s->n = p_n; s->pos = p_pos; s->file = p_file; s->ns = p_ns; s->nsn = p_ns_names;
+    s->impl_ty = p_impl_ty; s->impl_name = p_impl_name; s->nlocals = p_nlocals; s->nstat = p_nstat; s->fn_name = p_fn_name;
+    s->inst_mode = gen_inst_mode; s->inst_name = gen_inst_name; s->sinst_name = gen_sinst_name; s->lam_base = p_lam_base; s->weak = p_weak;
+    s->locals = alloc((p_nlocals + 1) * 8) as *int;
+    for (i in 0..p_nlocals) { s->locals[i] = p_locals[i]; }
+    s->statics = alloc((p_nstat * 2 + 2) * 8) as *int;
+    for (i in 0..p_nstat * 2) { s->statics[i] = p_statics[i]; }
+    return s;
+}
+
+fn ps_restore(s: *PSave) {
+    p_toks = s->toks; p_n = s->n; p_pos = s->pos; p_file = s->file; p_ns = s->ns; p_ns_names = s->nsn;
+    p_impl_ty = s->impl_ty; p_impl_name = s->impl_name; p_nlocals = s->nlocals; p_nstat = s->nstat; p_fn_name = s->fn_name;
+    gen_inst_mode = s->inst_mode; gen_inst_name = s->inst_name; gen_sinst_name = s->sinst_name; p_lam_base = s->lam_base; p_weak = s->weak;
+    for (i in 0..p_nlocals) { p_locals[i] = s->locals[i]; }
+    for (i in 0..p_nstat * 2) { p_statics[i] = s->statics[i]; }
+}
+
+/// parse the generic parameter list `<T, U>` (the '<' is the current token); returns the names, count in *cnt
+fn parse_tparams(cnt: *int) -> *int {
+    expect_op('<');
+    let tn = alloc(16 * 8) as *int;
+    var nt = 0;
+    while (!is_op('>')) {
+        if (nt >= 16) { perr(cur(), "too many type parameters"); }
+        tn[nt] = expect_id() as int;
+        nt++;
+        if (!accept_op(',')) { break; }
+    }
+    expect_gt();
+    *cnt = nt;
+    return tn;
+}
+
+fn expect_gt() {
+    if (p_pending_gt > 0) { p_pending_gt--; return; }
+    if (is_op('>')) { advance(); return; }
+    if (is_op(OP_SHR)) { advance(); p_pending_gt++; return; }      // `Pair<Pair<int>>`: the '>>' closes two lists
+    perr(cur(), "expected '>'");
+}
+
+fn skip_braced_body(t: *Tok) {
+    while (!is_op('{')) { if (cur()->kind == TK_EOF) { perr(t, "declaration without a body"); } advance(); }
+    var bd = 0;
+    while (true) {
+        let bt = advance();
+        if (bt->kind == TK_OP && bt->op == '{') { bd++; }
+        if (bt->kind == TK_OP && bt->op == '}') { bd--; if (bd == 0) { break; } }
+        if (bt->kind == TK_EOF) { perr(t, "unterminated body"); }
+    }
+}
+
+fn gen_args_name(gs: *GenStruct, args: *int) -> *u8 {
+    let b = buf_new();
+    put_str(b, gs->name); put8(b, '<');
+    for (i in 0..gs->nt) { if (i > 0) { put8(b, ','); } type_name_buf(b, args[i] as *Type); }
+    put8(b, '>'); put8(b, 0);
+    return intern(b->p);
+}
+
+fn instantiate_impl(gi: *GenImpl, inst: *Type) {
+    let sd = inst->sd;
+    let sv = ps_save();
+    let olds = alloc(16 * 8) as *int;
+    for (i in 0..gi->nt) { olds[i] = map_get(type_map, gi->tnames[i] as *u8) as int; map_put(type_map, gi->tnames[i] as *u8, sd->args[i] as *u8); }
+    p_toks = gi->toks; p_n = gi->ntoks; p_pos = gi->start; p_file = gi->file;
+    p_ns = null; p_ns_names = null; p_nlocals = 0; p_nstat = 0;
+    gen_inst_mode = 0; gen_inst_name = null; gen_sinst_name = null; p_lam_base = p_lam_depth; p_weak = 1;      // methods of an instance are generated only when used
+    p_impl_ty = inst; p_impl_name = sd->name;
+    let before = prog_tail;
+    expect_op('{');
+    while (!is_op('}')) {
+        if (!is_kw(KW_FN)) { perr(cur(), "expected 'fn' inside an impl block"); }
+        parse_fn_decl(0, 0);
+    }
+    for (i in 0..gi->nt) { map_put(type_map, gi->tnames[i] as *u8, olds[i] as *u8); }
+    ps_restore(sv);
+    if (decls_registered != 0) {                                    // instantiated while generating code: register the methods now
+        var m = before != null ? before->next : prog_head;
+        while (m != null) { if (m->kind == N_FN) { register_fn(m); } m = m->next; }
+    }
+}
+
+/// The instance `Name<args>` of a generic struct (created on first use, with the methods of every `impl Name<T>` seen so far).
+fn gstruct_inst(gs: *GenStruct, args: *int, t: *Tok) -> *Type {
+    let mangled = gen_args_name(gs, args);
+    var shell = false;                                              // placeholders of a generic function's signature: a bodyless stand-in for unification
+    for (i in 0..gs->nt) { let a = args[i] as *Type; if (a->kind == T_STRUCT && a->sd->defined == 0) { shell = true; } }
+    if (!shell) {
+        let have = map_get(type_map, mangled) as *Type;
+        if (have != null) { return have; }
+    }
+    var ty: *Type = null;
+    if (shell) {
+        ty = new_type(T_STRUCT, 0, 1);
+        ty->sd = alloc(sizeof(SDef)) as *SDef;
+        ty->sd->name = mangled;
+    } else { ty = struct_type(mangled); }
+    ty->sd->gen = gs->name; ty->sd->nargs = gs->nt;
+    ty->sd->args = alloc(16 * 8) as *int;
+    for (i in 0..gs->nt) { ty->sd->args[i] = args[i]; }
+    if (shell) { return ty; }
+    let sv = ps_save();
+    let olds = alloc(16 * 8) as *int;
+    for (i in 0..gs->nt) { olds[i] = map_get(type_map, gs->tnames[i] as *u8) as int; map_put(type_map, gs->tnames[i] as *u8, args[i] as *u8); }
+    p_toks = gs->toks; p_n = gs->ntoks; p_pos = gs->start; p_file = gs->file;
+    p_ns = null; p_ns_names = null;
+    gen_sinst_name = mangled;
+    p_impl_ty = null;
+    parse_struct_decl(gs->is_union, gs->packed);
+    for (i in 0..gs->nt) { map_put(type_map, gs->tnames[i] as *u8, olds[i] as *u8); }
+    ps_restore(sv);
+    if (gs->ninst < 64) { gs->insts[gs->ninst] = ty as int; gs->ninst++; }
+    for (i in 0..n_gimpls) {
+        let gi = gimpls[i] as *GenImpl;
+        if (gi->gs == gs) { instantiate_impl(gi, ty); }
+    }
+    return ty;
+}
+
+/// `Name<A, B>` after the name has been read: the instance type
+fn parse_gstruct_args(gs: *GenStruct, t: *Tok) -> *Type {
+    expect_op('<');
+    let args = alloc(16 * 8) as *int;
+    var na = 0;
+    while (true) {
+        if (na >= 16) { perr(cur(), "too many type arguments"); }
+        args[na] = parse_type() as int; na++;
+        if (!accept_op(',')) { break; }
+    }
+    expect_gt();
+    if (na != gs->nt) { perr(t, "wrong number of type arguments"); }
+    return gstruct_inst(gs, args, t);
+}
+
+fn parse_type() -> *Type {
+    var stars = 0;
+    while (accept_op('*')) { stars++; }
+    let t = cur();
+    if (t->kind == TK_KW && t->op == KW_FN) {                 // fn(int, *u8) -> int
+        advance();
+        expect_op('(');
+        let ps = alloc(64 * 8) as *int;
+        var np = 0;
+        if (!is_op(')')) {
+            while (true) {
+                if (np >= 64) { perr(cur(), "too many parameters in a function type"); }
+                ps[np] = parse_type() as int;
+                np++;
+                if (!accept_op(',')) { break; }
+            }
+        }
+        expect_op(')');
+        var ret = ty_void;
+        if (accept_op(OP_ARROW)) { ret = parse_type(); }
+        var ft = fn_type(ret, np, ps);
+        while (stars > 0) { ft = ptr_to(ft); stars--; }
+        return ft;
+    }
+    if (t->kind != TK_ID) { perr(t, "expected a type"); }
+    advance();
+    var tname = t->s;
+    if (is_op('.') && map_get(ns_alias, tname) != null) { advance(); tname = qualified(tname, expect_id()); }
+    else { tname = ns_resolve(tname); }
+    var base = map_get(type_map, tname) as *Type;
+    if (is_op('<') && gs_map != null && map_get(gs_map, tname) != null) { base = parse_gstruct_args(map_get(gs_map, tname) as *GenStruct, t); }
+    if (base == null) { base = struct_type(tname); }
+    var dims: int[8];
+    var nd = 0;
+    while (is_op('[')) {
+        advance();
+        if (nd >= 8) { perr(cur(), "too many array dimensions"); }
+        let e = parse_expr();
+        dims[nd] = const_expr(e, "array length must be a constant expression");
+        if (dims[nd] < 0) { nerr(e, "negative array length"); }
+        nd++;
+        expect_op(']');
+    }
+    var k = nd - 1;
+    while (k >= 0) {
+        if (base->kind == T_STRUCT && base->sd->defined == 0) { perr(t, "array of an incomplete struct"); }
+        if (base->kind == T_VOID) { perr(t, "array of void"); }
+        base = arr_of(base, dims[k]);
+        k--;
+    }
+    while (stars > 0) { base = ptr_to(base); stars--; }
+    return base;
+}
+
+// ------------------------------------------------------------------ expressions
+fn parse_expr() -> *Node { return parse_assign(); }
+
+fn is_assign_op(op: int) -> bool {
+    return op == '=' || op == OP_PLUSEQ || op == OP_MINUSEQ || op == OP_MULEQ || op == OP_DIVEQ || op == OP_MODEQ ||
+           op == OP_ANDEQ || op == OP_OREQ || op == OP_XOREQ || op == OP_SHLEQ || op == OP_SHREQ || op == OP_SHRUEQ;
+}
+
+fn parse_assign() -> *Node {
+    let e = parse_ternary();
+    let t = cur();
+    if (t->kind == TK_OP && is_assign_op(t->op)) {
+        advance();
+        let v = parse_assign();
+        let n = new_node(N_ASSIGN, t);
+        n->op = t->op; n->a = e; n->b = v;
+        return n;
+    }
+    return e;
+}
+
+fn parse_coalesce() -> *Node {
+    var l = parse_bin(1);
+    while (is_op(OP_QQ)) {
+        let t = advance();
+        let r = parse_bin(1);
+        let n = new_node(N_COALESCE, t);
+        n->a = l; n->b = r;
+        l = n;
+    }
+    return l;
+}
+
+fn parse_ternary() -> *Node {
+    let c = parse_coalesce();
+    if (is_op('?')) {
+        let t = advance();
+        let a = parse_ternary();
+        expect_op(':');
+        let b = parse_ternary();
+        let n = new_node(N_TERN, t);
+        n->a = c; n->b = a; n->c = b;
+        return n;
+    }
+    return c;
+}
+
+fn prec_of(t: *Tok) -> int {
+    if (t->kind != TK_OP) { return 0; }
+    let op = t->op;
+    if (op == OP_OROR) { return 1; }
+    if (op == OP_ANDAND) { return 2; }
+    if (op == OP_EQEQ || op == OP_NE) { return 3; }
+    if (op == '<' || op == '>' || op == OP_LE || op == OP_GE) { return 4; }
+    if (op == '|') { return 5; }
+    if (op == '^') { return 6; }
+    if (op == '&') { return 7; }
+    if (op == OP_SHL || op == OP_SHR || op == OP_SHRU) { return 8; }
+    if (op == '+' || op == '-') { return 9; }
+    if (op == '*' || op == '/' || op == '%') { return 10; }
+    return 0;
+}
+
+fn parse_bin(minp: int) -> *Node {
+    var l = parse_cast();
+    while (true) {
+        let t = cur();
+        let p = prec_of(t);
+        if (p == 0 || p < minp) { break; }
+        advance();
+        let r = parse_bin(p + 1);
+        var n: *Node;
+        if (t->op == OP_ANDAND || t->op == OP_OROR) { n = new_node(N_LOGIC, t); } else { n = new_node(N_BIN, t); }
+        n->op = t->op; n->a = l; n->b = r;
+        l = n;
+    }
+    return l;
+}
+
+fn parse_cast() -> *Node {
+    var e = parse_unary();
+    while (is_kw(KW_AS)) {
+        let t = advance();
+        let n = new_node(N_CAST, t);
+        n->a = e;
+        n->ty = parse_type();
+        e = n;
+    }
+    return e;
+}
+
+fn parse_unary() -> *Node {
+    let t = cur();
+    if (t->kind == TK_OP && (t->op == OP_INC || t->op == OP_DEC)) {
+        advance();
+        let e = parse_unary();
+        let n = new_node(N_INCDEC, t);
+        n->op = t->op; n->flag = 1; n->a = e;
+        return n;
+    }
+    if (t->kind == TK_OP && (t->op == '-' || t->op == '!' || t->op == '~' || t->op == '&' || t->op == '*')) {
+        advance();
+        let e = parse_unary();
+        if (t->op == '-' && e->kind == N_INT) { e->ival = 0 - e->ival; return e; }
+        if (t->op == '-' && e->kind == N_FLT) { e->ival = e->ival ^ (1 << 63); return e; }
+        let n = new_node(N_UNARY, t);
+        n->op = t->op; n->a = e;
+        return n;
+    }
+    return parse_postfix();
+}
+
+fn parse_postfix() -> *Node {
+    var e = parse_primary();
+    while (true) {
+        let t = cur();
+        if (t->kind != TK_OP) { break; }
+        if (t->op == '(') {
+            advance();
+            let n = new_node(N_CALL, t);
+            n->line = e->line; n->col = e->col;
+            n->a = e;
+            var last: *Node = null;
+            if (!is_op(')')) {
+                while (true) {
+                    let arg = parse_expr();
+                    if (last == null) { n->b = arg; } else { last->next = arg; }
+                    last = arg;
+                    n->ival++;
+                    if (!accept_op(',')) { break; }
+                }
+            }
+            expect_op(')');
+            e = n;
+        } else if (t->op == '[') {
+            advance();
+            if (is_op(OP_DOTDOT) || (!is_op(']') && false)) {                 // a[..hi]
+                advance();
+                let sl = new_node(N_SLICE, t);
+                sl->a = e;
+                if (!is_op(']')) { sl->c = parse_expr(); }
+                expect_op(']');
+                e = sl;
+                continue;
+            }
+            let i = parse_expr();
+            if (is_op(OP_DOTDOT)) {                                           // a[lo..hi]  a[lo..]: a copy on the heap (see README)
+                advance();
+                let sl = new_node(N_SLICE, t);
+                sl->a = e; sl->b = i;
+                if (!is_op(']')) { sl->c = parse_expr(); }
+                expect_op(']');
+                e = sl;
+                continue;
+            }
+            expect_op(']');
+            let n = new_node(N_INDEX, t);
+            n->a = e; n->b = i;
+            e = n;
+        } else if (t->op == '.' && e->kind == N_ID && map_get(ns_alias, e->name) != null && !is_local_name(e->name)) {
+            advance();
+            e->name = qualified(e->name, expect_id());          // ns.member -> the prefixed global name
+        } else if (t->op == '.' || t->op == OP_ARROW) {
+            advance();
+            let n = new_node(N_FIELD, t);
+            n->a = e;
+            n->name = expect_id();
+            if (t->op == OP_ARROW) { n->op = 1; }
+            e = n;
+        } else if (t->op == OP_INC || t->op == OP_DEC) {
+            advance();
+            let n = new_node(N_INCDEC, t);
+            n->op = t->op; n->flag = 0; n->a = e;
+            e = n;
+        } else { break; }
+    }
+    return e;
+}
+
+/// inside a lambda: `name` is not one of its own locals; if an enclosing function or lambda owns it, every lambda in between captures it
+fn note_capture(name: *u8) {
+    var m = p_lam_depth;
+    while (m > p_lam_base) {
+        for (i in enc_lo[m]..enc_hi[m]) {
+            if (p_enc[i] == (name as int)) {
+                var k = m;
+                while (k <= p_lam_depth) {
+                    var dup = false;
+                    for (j in 0..lam_ncap[k]) { if (lam_caps[k * 32 + j] == (name as int)) { dup = true; } }
+                    if (!dup && lam_ncap[k] < 32) { lam_caps[k * 32 + lam_ncap[k]] = name as int; lam_ncap[k]++; }
+                    k++;
+                }
+                return;
+            }
+        }
+        m--;
+    }
+}
+
+fn parse_struct_lit(t: *Tok, st: *Type) -> *Node {
+    advance();                                              // '{'
+    let n = new_node(N_STRLIT, t);
+    n->ty = st;
+    var last: *Node = null;
+    while (!is_op('}')) {
+        let ft = cur();
+        let fi = new_node(N_FIELDINIT, ft);
+        fi->name = expect_id();
+        expect_op(':');
+        fi->a = parse_expr();
+        if (last == null) { n->a = fi; } else { last->next = fi; }
+        last = fi;
+        if (!accept_op(',')) { break; }
+    }
+    expect_op('}');
+    return n;
+}
+
+fn parse_primary() -> *Node {
+    let t = cur();
+    if (t->kind == TK_INT) { advance(); let n = new_node(N_INT, t); n->ival = t->ival; return n; }
+    if (t->kind == TK_FLT) { advance(); let n = new_node(N_FLT, t); n->ival = t->ival; return n; }
+    if (t->kind == TK_ID && (streq(t->s, "M_PI") || streq(t->s, "M_E")) && map_get(bi_defined, t->s) == null && !is_local_name(t->s)) {
+        advance();                                          // the math constants are literals: no runtime needed
+        let n = new_node(N_FLT, t);
+        n->ival = streq(t->s, "M_PI") ? 0x400921FB54442D18 : 0x4005BF0A8B145769;
+        return n;
+    }
+    if (t->kind == TK_STR) {
+        advance();
+        let n = new_node(N_STR, t);
+        if (cur()->kind == TK_STR) {                      // adjacent literals join
+            let b = buf_new();
+            put_bytes(b, t->s, t->slen);
+            while (cur()->kind == TK_STR) { let u = advance(); put_bytes(b, u->s, u->slen); }
+            put8(b, 0);
+            n->name = b->p; n->slen = b->len - 1;
+        } else { n->name = t->s; n->slen = t->slen; }
+        return n;
+    }
+    if (t->kind == TK_ID && looks_like_match()) { return parse_match(); }
+    if (t->kind == TK_ID) {
+        advance();
+        // struct literal:  Name { field: value, ... }     Pair<int> { ... }
+        if (is_op('<') && gs_map != null && map_get(gs_map, ns_resolve(t->s)) != null) {
+            let gty = parse_gstruct_args(map_get(gs_map, ns_resolve(t->s)) as *GenStruct, t);
+            if (is_op('.')) { let sn = new_node(N_ID, t); sn->name = gty->sd->name; return sn; }          // Pair<int>.make(1, 2)
+            if (!is_op('{')) { perr(cur(), "expected '{' or '.' after a generic struct type in an expression"); }
+            return parse_struct_lit(t, gty);
+        }
+        if (is_op('{')) {
+            let st = map_get(type_map, ns_resolve(t->s)) as *Type;
+            if (st != null && st->kind == T_STRUCT && (op_at(1, '}') || (peek_at(1)->kind == TK_ID && op_at(2, ':')))) { return parse_struct_lit(t, st); }
+        }
+        let n = new_node(N_ID, t); n->name = ns_resolve(t->s);
+        var si = p_nstat - 1;
+        while (si >= 0) { if (p_statics[si * 2] == (t->s as int)) { n->name = p_statics[si * 2 + 1] as *u8; break; } si--; }
+        if (p_lam_depth > p_lam_base && !is_local_name(t->s)) { note_capture(t->s); }
+        return n;
+    }
+    if (t->kind == TK_KW && t->op == KW_FN) {                 // fn(x: int) -> int { ... }  : a lambda; variables of the enclosing function used inside are captured (by value)
+        lambda_count++;
+        let sv_nl = p_nlocals;
+        let d = p_lam_depth + 1;
+        if (d >= 15 || p_enc_top + sv_nl > 4000) { perr(t, "lambdas nested too deeply"); }
+        enc_lo[d] = p_enc_top;                                  // the locals of the enclosing context
+        for (i in 0..sv_nl) { p_enc[p_enc_top + i] = p_locals[i]; }
+        p_enc_top = p_enc_top + sv_nl;
+        enc_hi[d] = p_enc_top;
+        lam_ncap[d] = 0;
+        p_lam_depth = d;
+        p_nlocals = 0;
+        let f = new_node(N_FN, t);
+        advance();
+        let nm = buf_new();
+        put_str(nm, "__lambda"); put_str(nm, "_"); put_int_dec(nm, lambda_count); put8(nm, 0);
+        f->name = intern(nm->p);
+        parse_params(f);
+        f->ty = ty_void;
+        if (accept_op(OP_ARROW)) { f->ty = parse_type(); }
+        f->c = parse_block();
+        f->flag = 1;
+        p_nlocals = sv_nl;
+        for (i in 0..sv_nl) { p_locals[i] = p_enc[enc_lo[d] + i]; }       // the lambda's own parameters overwrote the front of the table
+        p_enc_top = enc_lo[d];
+        p_lam_depth = d - 1;
+        prog_add(f);
+        let ncap = lam_ncap[d];
+        if (ncap == 0) {
+            let n = new_node(N_ID, t);
+            n->name = f->name;
+            return n;
+        }
+        f->weak = 1;                                            // generated when the closure expression is (it needs the capture layout)
+        p_used_closure = 1;
+        let cl = new_node(N_CLOSURE, t);
+        let fid = new_node(N_ID, t);
+        fid->name = f->name;
+        cl->a = fid;
+        var lastc: *Node = null;
+        for (i in 0..ncap) {
+            let cn = new_node(N_ID, t);
+            cn->name = lam_caps[d * 32 + i] as *u8;
+            if (lastc == null) { cl->b = cn; } else { lastc->next = cn; }
+            lastc = cn;
+            cl->ival++;
+        }
+        return cl;
+    }
+    if (t->kind == TK_KW) {
+        if (t->op == KW_TRUE || t->op == KW_FALSE) {
+            advance();
+            let n = new_node(N_BOOL, t);
+            if (t->op == KW_TRUE) { n->ival = 1; }
+            return n;
+        }
+        if (t->op == KW_NULL) { advance(); return new_node(N_NULL, t); }
+        if (t->op == KW_SIZEOF || t->op == KW_ALIGNOF) {
+            advance();
+            expect_op('(');
+            let n = new_node(N_SIZEOF, t);
+            if (t->op == KW_ALIGNOF) { n->kind = N_ALIGNOF; }
+            n->ty = parse_type();
+            expect_op(')');
+            return n;
+        }
+        if (t->op == KW_OFFSETOF) {
+            advance();
+            expect_op('(');
+            let n = new_node(N_OFFSETOF, t);
+            n->ty = parse_type();
+            expect_op(',');
+            n->name = expect_id();
+            expect_op(')');
+            return n;
+        }
+    }
+    if (t->kind == TK_OP && t->op == '(') {
+        advance();
+        let e = parse_expr();
+        expect_op(')');
+        return e;
+    }
+    if (t->kind == TK_OP && t->op == '[') {                // array literal: [a, b, c]  or  [v; n]
+        advance();
+        let n = new_node(N_ARRLIT, t);
+        var last: *Node = null;
+        if (!is_op(']')) {
+            let first = parse_expr();
+            n->a = first;
+            n->ival = 1;
+            if (accept_op(';')) {
+                n->op = 1;
+                let cnt = parse_expr();
+                n->ival = const_expr(cnt, "repeat count must be a constant");
+            } else {
+                last = first;
+                while (accept_op(',')) {
+                    if (is_op(']')) { break; }
+                    let x = parse_expr();
+                    last->next = x; last = x; n->ival++;
+                }
+            }
+        }
+        expect_op(']');
+        return n;
+    }
+    perr(t, "expected an expression");
+    return null;
+}
+
+// ------------------------------------------------------------------ statements
+fn parse_block() -> *Node {
+    let t = cur();
+    expect_op('{');
+    let n = new_node(N_BLOCK, t);
+    let sv_locals = p_nlocals;
+    var last: *Node = null;
+    while (!is_op('}')) {
+        if (cur()->kind == TK_EOF) { perr(cur(), "unexpected end of file inside a block"); }
+        let s = parse_stmt();
+        if (s == null) { continue; }
+        if (last == null) { n->a = s; } else { last->next = s; }
+        last = s;
+        while (last->next != null) { last = last->next; }       // a `let a, b;` list is several nodes
+    }
+    expect_op('}');
+    p_nlocals = sv_locals;
+    return n;
+}
+
+/// `let/var a: T = e, b = e2;` -> chain of N_LET nodes. The keyword has been consumed.
+fn parse_decl_list(is_var: int) -> *Node {
+    var head: *Node = null;
+    var last: *Node = null;
+    while (true) {
+        let t = cur();
+        let n = new_node(N_LET, t);
+        n->name = expect_id();
+        n->flag = is_var;
+        if (accept_op(':')) { n->ty = parse_type(); }
+        if (accept_op('=')) { n->a = parse_expr(); }
+        if (n->ty == null && n->a == null) { perr(t, "a declaration needs a type or an initializer"); }
+        local_declare(n->name);
+        if (head == null) { head = n; } else { last->next = n; }
+        last = n;
+        if (!accept_op(',')) { break; }
+    }
+    return head;
+}
+
+/// at `match`: is this `match ( ... ) {` ?
+fn looks_like_match() -> bool {
+    if (!(is_id(id_match) && op_at(1, '('))) { return false; }
+    var k = 2;
+    var depthp = 1;
+    while (depthp > 0) {
+        let t = peek_at(k);
+        if (t->kind == TK_EOF) { return false; }
+        if (t->kind == TK_OP && t->op == '(') { depthp++; }
+        if (t->kind == TK_OP && t->op == ')') { depthp--; }
+        k++;
+    }
+    return op_at(k, '{');
+}
+
+fn parse_match() -> *Node {
+    let t = advance();
+    let n = new_node(N_MATCH, t);
+    expect_op('('); n->a = parse_expr(); expect_op(')');
+    expect_op('{');
+    var last: *Node = null;
+    while (!is_op('}')) {
+        let at = cur();
+        let arm = new_node(N_ARM, at);
+        if (is_id(intern("_"))) { advance(); }
+        else {
+            var lp: *Node = null;
+            while (true) {
+                let pt = parse_bin(6);
+                if (lp == null) { arm->a = pt; } else { lp->next = pt; }
+                lp = pt;
+                if (!accept_op('|')) { break; }
+            }
+        }
+        expect_op('=');
+        expect_op('>');
+        if (is_op('{')) { arm->b = parse_block(); arm->flag = 1; }
+        else { arm->b = parse_expr(); }
+        if (last == null) { n->b = arm; } else { last->next = arm; }
+        last = arm;
+        if (!accept_op(',')) { accept_op(';'); }
+    }
+    expect_op('}');
+    return n;
+}
+
+fn parse_stmt() -> *Node {
+    let t = cur();
+    if (t->kind == TK_OP && t->op == '{') { return parse_block(); }
+    if (t->kind == TK_OP && t->op == ';') { advance(); return null; }
+    if (t->kind == TK_ID && t->s == id_defer && (peek_at(1)->kind == TK_ID || peek_at(1)->kind == TK_KW || op_at(1, '{') || op_at(1, '*') || op_at(1, '('))) {
+        if (!(op_at(1, '(') && false)) {
+            advance();
+            let n = new_node(N_DEFER, t);
+            n->a = is_op('{') ? parse_block() : parse_stmt();
+            return n;
+        }
+    }
+    if (t->kind == TK_ID && t->s == id_unsafe && op_at(1, '{')) { advance(); return parse_block(); }      // unsafe { ... }: kcs has no safe mode, so it is a plain block
+    if (t->kind == TK_ID && t->s == id_try && op_at(1, '{')) {
+        advance();
+        let n = new_node(N_TRY, t);
+        n->a = parse_block();
+        if (!is_id(id_catch)) { perr(cur(), "expected 'catch' after the try block"); }
+        advance();
+        let sv = p_nlocals;
+        if (accept_op('(')) { n->name = expect_id(); local_declare(n->name); expect_op(')'); }
+        n->b = parse_block();
+        p_nlocals = sv;
+        return n;
+    }
+    if (t->kind == TK_ID && t->s == id_throw && !op_at(1, '=') && !op_at(1, '.') && !op_at(1, '[') && !op_at(1, ',') && !op_at(1, ')')) {
+        advance();
+        let n = new_node(N_THROW, t);
+        n->a = parse_expr();
+        expect_op(';');
+        return n;
+    }
+    if (t->kind == TK_ID && op_at(1, ':') && !op_at(2, ':')) {          // label:  statement
+        advance(); advance();
+        let n = new_node(N_LABEL, t);
+        n->name = t->s;
+        if (!is_op('}')) { n->a = parse_stmt(); }
+        return n;
+    }
+    if (looks_like_match()) { let m = parse_match(); accept_op(';'); let e = new_node(N_EXPR, t); e->a = m; return e; }
+    if (t->kind == TK_KW) {
+        let k = t->op;
+        if (k == KW_STATIC) {                                   // static n = 0;  : one variable shared by all calls
+            advance();
+            var d = parse_decl_list(1);
+            expect_op(';');
+            while (d != null) {
+                let nx = d->next;
+                d->next = null;
+                static_count++;
+                let mb = buf_new();
+                put_str(mb, p_fn_name); put_str(mb, ".static."); put_str(mb, d->name); put8(mb, '.'); put_int_dec(mb, static_count); put8(mb, 0);
+                if (p_nstat < 32) { p_statics[p_nstat * 2] = d->name as int; p_statics[p_nstat * 2 + 1] = intern(mb->p) as int; p_nstat++; }
+                d->kind = N_GLOBAL;
+                d->name = intern(mb->p);
+                d->flag = 1;
+                prog_add(d);
+                d = nx;
+            }
+            return null;
+        }
+        if ((k == KW_LET || k == KW_VAR) && (op_at(1, '[') || op_at(1, '{'))) {            // let [a, b, ...rest] = array;   let {x, y: renamed} = struct;
+            advance();
+            let dn = new_node(N_DESTR, t);
+            dn->flag = k == KW_VAR ? 1 : 0;
+            let closer = is_op('[') ? ']' : '}';
+            dn->op = closer == ']' ? 0 : 1;
+            advance();
+            var lastd: *Node = null;
+            while (!is_op(closer)) {
+                let it = new_node(N_ID, cur());
+                if (is_op(OP_ELLIPSIS)) {
+                    if (dn->op != 0) { perr(cur(), "...rest only works in an array pattern"); }
+                    advance(); it->ival = 2;
+                    it->name = expect_id();
+                } else {
+                    it->name = expect_id();
+                    if (dn->op == 1 && accept_op(':')) {
+                        let fld = it->name;
+                        it->name = expect_id();
+                        it->b = node_at(N_ID, it);
+                        it->b->name = fld;
+                    } else if (dn->op == 1) { it->b = node_at(N_ID, it); it->b->name = it->name; }
+                }
+                if (it->name != intern("_")) { local_declare(it->name); if (it->ival == 2) { let hb = buf_new(); put_str(hb, "__n_"); put_str(hb, it->name); put8(hb, 0); local_declare(intern(hb->p)); } }
+                else { it->name = null; }
+                if (lastd == null) { dn->b = it; } else { lastd->next = it; }
+                lastd = it;
+                dn->ival++;
+                if (!accept_op(',')) { break; }
+            }
+            expect_op(closer);
+            expect_op('=');
+            dn->a = parse_expr();
+            expect_op(';');
+            return dn;
+        }
+        if (k == KW_LET || k == KW_VAR) {
+            advance();
+            let d = parse_decl_list(k == KW_VAR);
+            expect_op(';');
+            return d;
+        }
+        if (k == KW_IF) {
+            advance();
+            let n = new_node(N_IF, t);
+            expect_op('('); n->a = parse_expr(); expect_op(')');
+            n->b = parse_stmt_block();
+            if (accept_kw(KW_ELSE)) { n->c = parse_stmt_block(); }
+            return n;
+        }
+        if (k == KW_WHILE) {
+            advance();
+            let n = new_node(N_WHILE, t);
+            expect_op('('); n->a = parse_expr(); expect_op(')');
+            n->b = parse_stmt_block();
+            return n;
+        }
+        if (k == KW_DO) {
+            advance();
+            let n = new_node(N_DOWHILE, t);
+            n->b = parse_stmt_block();
+            expect_kw(KW_WHILE, "expected 'while' after the do body");
+            expect_op('('); n->a = parse_expr(); expect_op(')');
+            accept_op(';');
+            return n;
+        }
+        if (k == KW_FOR) { return parse_for(); }
+        if (k == KW_RETURN) {
+            advance();
+            let n = new_node(N_RETURN, t);
+            if (!is_op(';')) { n->a = parse_expr(); }
+            expect_op(';');
+            return n;
+        }
+        if (k == KW_BREAK || k == KW_CONTINUE) {
+            advance();
+            let n = new_node(k == KW_BREAK ? N_BREAK : N_CONTINUE, t);
+            if (cur()->kind == TK_ID) { n->name = expect_id(); }           // break outer;  continue outer;
+            expect_op(';');
+            return n;
+        }
+        if (k == KW_SWITCH) { return parse_switch(); }
+        if (k == KW_GOTO) {
+            advance();
+            let n = new_node(N_GOTO, t);
+            n->name = expect_id();
+            expect_op(';');
+            return n;
+        }
+    }
+    let n = new_node(N_EXPR, t);
+    n->a = parse_expr();
+    expect_op(';');
+    return n;
+}
+
+/// A statement used as the body of if/while/for: always a block node (possibly empty).
+fn parse_stmt_block() -> *Node {
+    if (is_op('{')) { return parse_block(); }
+    let t = cur();
+    let n = new_node(N_BLOCK, t);
+    let s = parse_stmt();
+    n->a = s;
+    return n;
+}
+
+fn parse_for() -> *Node {
+    let t = advance();
+    expect_op('(');
+    // for (i in lo..hi) body    for (x in array_or_string) body    for (i, x in array_or_string) body
+    if (cur()->kind == TK_ID && peek_at(1)->kind == TK_KW && peek_at(1)->op == KW_IN) {
+        let n = new_node(N_FORIN, t);
+        n->name = expect_id();
+        local_declare(n->name);
+        advance();
+        n->a = parse_bin(1);
+        if (is_op(OP_DOTDOT)) {
+            advance();
+            n->b = parse_bin(1);
+        } else { n->flag = 1; }                    // iterate over the elements of an array / the bytes of a string
+        expect_op(')');
+        n->c = parse_stmt_block();
+        return n;
+    }
+    if (cur()->kind == TK_ID && op_at(1, ',') && peek_at(2)->kind == TK_ID && peek_at(3)->kind == TK_KW && peek_at(3)->op == KW_IN) {
+        let n = new_node(N_FORIN, t);
+        let ix = new_node(N_ID, cur());
+        ix->name = expect_id();
+        advance();
+        n->name = expect_id();
+        local_declare(ix->name); local_declare(n->name);
+        advance();
+        n->a = parse_bin(1);
+        n->b = ix;
+        n->flag = 2;
+        expect_op(')');
+        n->c = parse_stmt_block();
+        return n;
+    }
+    let n = new_node(N_FOR, t);
+    if (is_kw(KW_LET) || is_kw(KW_VAR)) {
+        let k = advance();
+        n->a = parse_decl_list(k->op == KW_VAR);
+        expect_op(';');
+    } else if (!is_op(';')) {
+        let e = new_node(N_EXPR, cur());
+        e->a = parse_expr();
+        n->a = e;
+        while (accept_op(',')) { let e2 = new_node(N_EXPR, cur()); e2->a = parse_expr(); e->next = e2; e = e2; }
+        expect_op(';');
+    } else { advance(); }
+    if (!is_op(';')) { n->b = parse_expr(); }
+    expect_op(';');
+    if (!is_op(')')) {
+        let e = new_node(N_EXPR, cur());
+        e->a = parse_expr();
+        n->c = e;
+        while (accept_op(',')) { let e2 = new_node(N_EXPR, cur()); e2->a = parse_expr(); e->next = e2; e = e2; }
+    }
+    expect_op(')');
+    n->d = parse_stmt_block();
+    return n;
+}
+
+fn parse_switch() -> *Node {
+    let t = advance();
+    let n = new_node(N_SWITCH, t);
+    expect_op('('); n->a = parse_expr(); expect_op(')');
+    expect_op('{');
+    var last: *Node = null;
+    while (!is_op('}')) {
+        let c = cur();
+        let cs = new_node(N_CASE, c);
+        if (accept_kw(KW_CASE)) { cs->a = parse_expr(); }
+        else if (accept_kw(KW_DEFAULT)) { cs->flag = 1; }
+        else { perr(c, "expected 'case' or 'default'"); }
+        expect_op(':');
+        var sl: *Node = null;
+        while (!is_op('}') && !is_kw(KW_CASE) && !is_kw(KW_DEFAULT)) {
+            let s = parse_stmt();
+            if (s == null) { continue; }
+            if (sl == null) { cs->b = s; } else { sl->next = s; }
+            sl = s;
+            while (sl->next != null) { sl = sl->next; }
+        }
+        if (last == null) { n->b = cs; } else { last->next = cs; }
+        last = cs;
+    }
+    expect_op('}');
+    return n;
+}
+
+// ------------------------------------------------------------------ declarations
+fn prog_add(n: *Node) {
+    n->weak = p_weak;
+    if (prog_tail == null) { prog_head = n; } else { prog_tail->next = n; }
+    prog_tail = n;
+}
+
+fn parse_params(fnode: *Node) {
+    expect_op('(');
+    var last: *Node = null;
+    if (!is_op(')')) {
+        while (true) {
+            let t = cur();
+            if (t->kind == TK_OP && t->op == OP_ELLIPSIS) {                  // ...rest: T  ->  rest: *T plus a hidden count __n_rest
+                advance();
+                let vp = new_node(N_PARAM, t);
+                vp->name = expect_id();
+                expect_op(':');
+                vp->ty = ptr_to(parse_type());
+                vp->flag = 2;
+                local_declare(vp->name);
+                let cb = buf_new();
+                put_str(cb, "__n_"); put_str(cb, vp->name); put8(cb, 0);
+                let cp = new_node(N_PARAM, t);
+                cp->name = intern(cb->p);
+                cp->ty = ty_int;
+                local_declare(cp->name);
+                if (last == null) { fnode->a = vp; } else { last->next = vp; }
+                vp->next = cp;
+                fnode->ival = fnode->ival + 2;
+                if (!is_op(')')) { perr(cur(), "the ...rest parameter must be the last one"); }
+                break;
+            }
+            let p = new_node(N_PARAM, t);
+            p->name = expect_id();
+            local_declare(p->name);
+            if (p->name == id_self && p_impl_ty != null && !is_op(':')) {
+                p->ty = p_impl_ty;
+                if (p_impl_ty->kind == T_STRUCT) { p->ty = ptr_to(p_impl_ty); }     // methods of structs receive a pointer
+            } else {
+                expect_op(':');
+                p->ty = parse_type();
+            }
+            if (accept_op('=')) {                                  // default argument: evaluated by the caller when the argument is left out
+                p->a = parse_expr();
+            } else if (last != null && last->a != null) { nerr(p, "a parameter without a default cannot follow one with a default"); }
+            if (last == null) { fnode->a = p; } else { last->next = p; }
+            last = p;
+            fnode->ival++;
+            if (!accept_op(',')) { break; }
+        }
+    }
+    expect_op(')');
+}
+
+fn parse_fn_decl(is_static: int, is_extern: int) {
+    let t = advance();                                    // 'fn'
+    let n = new_node(N_FN, t);
+    p_nlocals = 0;
+    n->name = ns_declare(expect_id());
+    if (p_impl_ty != null) { n->name = qualified(p_impl_name, n->name); }
+    p_nstat = 0; p_fn_name = n->name;
+    if (is_op('<')) {                                       // fn name<T, U>(...): a generic, instantiated on demand
+        let fn_start = p_pos - 2;
+        advance();
+        let tn = alloc(16 * 8) as *int;
+        var nt = 0;
+        while (!is_op('>')) {
+            if (nt >= 16) { perr(cur(), "too many type parameters"); }
+            tn[nt] = expect_id() as int;
+            nt++;
+            if (!accept_op(',')) { break; }
+        }
+        expect_op('>');
+        if (gen_inst_mode == 0) {
+            let gf = alloc(sizeof(GenFn)) as *GenFn;
+            gf->name = n->name; gf->nt = nt; gf->tnames = tn; gf->toks = p_toks; gf->ntoks = p_n; gf->start = fn_start; gf->file = p_file; gf->ns = p_ns; gf->ns_names = p_ns_names;
+            if (p_weak == 0 || map_get(gen_map, n->name) == null) { map_put(gen_map, n->name, gf as *u8); }
+            while (!is_op('{')) { if (cur()->kind == TK_EOF) { perr(t, "generic function without a body"); } advance(); }
+            var bd = 0;
+            while (true) {
+                let bt = advance();
+                if (bt->kind == TK_OP && bt->op == '{') { bd++; }
+                if (bt->kind == TK_OP && bt->op == '}') { bd--; if (bd == 0) { break; } }
+                if (bt->kind == TK_EOF) { perr(t, "unterminated generic function"); }
+            }
+            return;
+        }
+    }
+    if (gen_inst_name != null) { n->name = gen_inst_name; }
+    n->flag = is_static;
+    parse_params(n);
+    n->ty = ty_void;
+    if (accept_op(OP_ARROW)) { n->ty = parse_type(); }
+    if (is_extern != 0) {
+        n->op = 1;
+        if (is_id(id_from)) {
+            advance();
+            let l = cur();
+            if (l->kind != TK_STR) { perr(l, "expected a library name string"); }
+            advance();
+            n->b = new_node(N_STR, l);
+            n->b->name = l->s; n->b->slen = l->slen;
+        }
+        expect_op(';');
+    } else {
+        n->c = parse_block();
+    }
+    prog_add(n);
+}
+
+fn parse_struct_decl(is_union: int, packed: int) {
+    let t = advance();                                    // 'struct' / 'union'
+    var name = expect_id();
+    if (gen_sinst_name != null) {                         // instantiating a generic struct: the mangled name, no parameter list
+        name = gen_sinst_name; gen_sinst_name = null;
+        if (is_op('<')) { var tcnt = 0; parse_tparams(&tcnt); }
+    } else if (is_op('<')) {                              // struct Pair<T> { ... }: remembered, instantiated by Pair<int>
+        let gs = alloc(sizeof(GenStruct)) as *GenStruct;
+        gs->name = name; gs->toks = p_toks; gs->ntoks = p_n; gs->file = p_file;
+        gs->start = p_pos - 2; gs->is_union = is_union; gs->packed = packed;
+        if (packed != 0) { gs->start = p_pos - 3; }
+        gs->tnames = parse_tparams(&gs->nt);
+        if (gs_map == null) { gs_map = map_new(256); }
+        map_put(gs_map, name, gs as *u8);
+        skip_braced_body(t);
+        return;
+    } else { name = ns_declare(name); }
+    if (p_weak != 0) {                                    // a built-in struct yields to a program struct of the same name
+        let ex = struct_type(name);
+        if (ex->kind == T_STRUCT && ex->sd->defined != 0) { name = intern("__bi_shadowed_struct"); }
+    }
+    let ty = struct_type(name);
+    if (ty->kind != T_STRUCT) { perr(t, "name already used by another type"); }
+    if (ty->sd->defined != 0) { perr(t, "struct defined twice"); }
+    ty->sd->is_union = is_union;
+    ty->sd->packed = packed;
+    expect_op('{');
+    var last: *Field = null;
+    while (!is_op('}')) {
+        let f = alloc(sizeof(Field)) as *Field;
+        let ft = cur();
+        f->name = expect_id();
+        expect_op(':');
+        f->ty = parse_type();
+        if (f->ty->kind == T_STRUCT && f->ty->sd->defined == 0) { perr(ft, "field has an incomplete struct type; use a pointer"); }
+        if (find_field(ty->sd, f->name) != null) { perr(ft, "duplicate field"); }
+        if (last == null) { ty->sd->fields = f; } else { last->next = f; }
+        last = f;
+        if (!accept_op(',')) { accept_op(';'); }
+    }
+    expect_op('}');
+    layout_struct(ty->sd);
+    ty->size = ty->sd->size;
+    ty->align = ty->sd->align;
+}
+
+fn parse_enum_decl() {
+    let t = advance();
+    let name = ns_declare(expect_id());
+    // an enum is an int: an earlier forward mention of the name (as a struct placeholder) becomes int
+    var et = map_get(type_map, name) as *Type;
+    if (et == null) { et = new_type(T_INT, wsz, wsz); et->sgn = 1; et->name = name; map_put(type_map, name, et as *u8); }
+    else if (et->kind == T_STRUCT && et->sd->defined == 0) { et->kind = T_INT; et->size = 8; et->align = 8; et->sgn = 1; et->sd = null; }
+    else { perr(t, "name already used by another type"); }
+    expect_op('{');
+    var next = 0;
+    while (!is_op('}')) {
+        let mt = cur();
+        let m = expect_id();
+        if (accept_op('=')) { next = const_expr(parse_expr(), "enum value must be a constant"); }
+        const_define(qualified(name, m), next, mt);
+        next++;
+        if (!accept_op(',')) { break; }
+    }
+    expect_op('}');
+}
+
+fn parse_alias_decl(is_typedef: int) {
+    let t = advance();
+    var name: *u8;
+    var ty: *Type;
+    if (is_typedef != 0) { ty = parse_type(); name = ns_declare(expect_id()); }
+    else { name = ns_declare(expect_id()); expect_op('='); ty = parse_type(); }
+    expect_op(';');
+    let have = map_get(type_map, name) as *Type;
+    if (have != null && !(have->kind == T_STRUCT && have->sd->defined == 0)) { perr(t, "name already used by another type"); }
+    if (have != null) { memcpy8(have as *u8, ty as *u8, sizeof(Type)); } else { map_put(type_map, name, ty as *u8); }
+}
+
+fn parse_const_decl() {
+    advance();
+    let t = cur();
+    let name = ns_declare(expect_id());
+    if (accept_op(':')) { parse_type(); }
+    expect_op('=');
+    let e = parse_expr();
+    expect_op(';');
+    const_define(name, const_expr(e, "const initializer must be a constant expression"), t);
+}
+
+fn parse_global_decl(is_var: int, is_static: int) {
+    let k = advance();
+    var d = parse_decl_list(is_var);
+    expect_op(';');
+    while (d != null) {
+        let nx = d->next;
+        d->next = null;
+        d->kind = N_GLOBAL;
+        d->name = ns_declare(d->name);
+        d->flag = is_static;
+        prog_add(d);
+        d = nx;
+    }
+}
+
+/// impl Type { fn method(self, ...) { ... } fn make() -> Type { ... } }  ->  functions named "Type.method"
+fn parse_impl_decl(is_static: int) {
+    let it = advance();
+    if (cur()->kind == TK_ID && op_at(1, '<') && gs_map != null && map_get(gs_map, ns_resolve(cur()->s)) != null) {      // impl Pair<T> { ... }
+        let gs = map_get(gs_map, ns_resolve(cur()->s)) as *GenStruct;
+        advance();
+        let gi = alloc(sizeof(GenImpl)) as *GenImpl;
+        gi->gs = gs; gi->toks = p_toks; gi->ntoks = p_n; gi->file = p_file;
+        gi->tnames = parse_tparams(&gi->nt);
+        if (gi->nt != gs->nt) { perr(it, "the impl must list the same number of type parameters as the struct"); }
+        gi->start = p_pos;
+        skip_braced_body(it);
+        if (n_gimpls >= 64) { perr(it, "too many generic impl blocks"); }
+        gimpls[n_gimpls] = gi as int; n_gimpls++;
+        for (k in 0..gs->ninst) { instantiate_impl(gi, gs->insts[k] as *Type); }
+        return;
+    }
+    let nt = cur();
+    let ty = parse_type();
+    p_impl_ty = ty;
+    p_impl_name = nt->s;
+    if (ty->kind == T_PTR && ty->base == ty_u8) { p_impl_name = intern("string"); }
+    expect_op('{');
+    while (!is_op('}')) {
+        if (!is_kw(KW_FN)) { perr(cur(), "expected 'fn' inside an impl block"); }
+        parse_fn_decl(is_static, 0);
+    }
+    expect_op('}');
+    p_impl_ty = null;
+}
+
+fn parse_file(path: *u8) { parse_file_ns(path, null); }
+
+/// import "name": next to the importing file first, then each -I directory
+fn resolve_import(from_file: *u8, name_tok: *Tok) -> *u8 {
+    let name = name_tok->s;
+    let first = path_join(path_dir(from_file), name);
+    if (file_exists(first)) { return first; }
+    for (i in 0..n_inc) {
+        let q = path_join(inc_dirs[i] as *u8, name);
+        if (file_exists(q)) { return q; }
+    }
+    let pk = pkg_find(name);                                           // KCS_PATH, the installed packages, the standard library (pkg.kc)
+    if (pk != null) { return pk; }
+    if (streq(name, "builtins.kc")) { return "<builtins>"; }          // the runtime compiled into kcs
+    let b = buf_new();
+    put_str(b, name); put_str(b, ": no such file (looked next to the importing file");
+    if (n_inc > 0) { put_str(b, ", in the -I directories"); }
+    put_str(b, ", in KCS_PATH, the installed packages and the standard library)"); put8(b, 0);
+    perr(name_tok, b->p);
+    return null;
+}
+
+/// names a file declares at its top level (so that uses inside it can be prefixed when it is imported `as ns`)
+fn prescan_names(toks: *Tok, n: int) -> *Map {
+    let m = map_new(4096);
+    var depthb = 0;
+    var i = 0;
+    while (i < n - 1) {
+        let t = &toks[i];
+        if (t->kind == TK_OP && t->op == '{') { depthb++; }
+        else if (t->kind == TK_OP && t->op == '}') { depthb--; }
+        else if (depthb == 0 && t->kind == TK_KW && (t->op == KW_FN || t->op == KW_STRUCT || t->op == KW_ENUM || t->op == KW_CONST || t->op == KW_LET || t->op == KW_VAR)) {
+            if (toks[i + 1].kind == TK_ID) { map_put(m, toks[i + 1].s, toks[i + 1].s); }
+        }
+        else if (depthb == 0 && t->kind == TK_ID && (t->s == id_union || t->s == id_type) && toks[i + 1].kind == TK_ID) { map_put(m, toks[i + 1].s, toks[i + 1].s); }
+        i++;
+    }
+    return m;
+}
+
+fn parse_file_ns(path: *u8, ns: *u8) {
+    if (map_get(imported, path) != null) { return; }
+    map_put(imported, path, path);
+    let is_bi = streq(path, "<builtins>");
+    var text: *u8 = null;
+    if (is_bi) {
+        text = builtins_text;                                  // the runtime compiled into kcs
+        builtins_loaded = 1;
+    } else {
+        if (n_deps < 2048) { dep_files[n_deps] = path as int; n_deps++; }
+        let src = read_file(path);
+        if (src == null) { die_at(path, 1, 1, "cannot read file"); }
+        text = src->p;
+    }
+    let sv_weak = p_weak;
+    if (is_bi) { p_weak = 1; }
+    parse_text(path, text, ns);
+    p_weak = sv_weak;
+}
+
+/// scan one file's tokens for the names builtins.kc provides: called (not as a member) or defined by the program
+fn scan_uses(toks: *Tok, n: int) {
+    if (bi_names == null) { return; }
+    var i = 0;
+    while (i < n - 1) {
+        let t = &toks[i];
+        if (t->kind == TK_ID && map_get(bi_names, t->s) != null) {
+            let pv = i > 0 ? &toks[i - 1] : null;
+            if (pv != null && pv->kind == TK_KW && (pv->op == KW_FN || pv->op == KW_CONST || pv->op == KW_VAR || pv->op == KW_LET)) { map_put(bi_defined, t->s, t->s); }
+            else if (map_get(bi_cmap, t->s) != null) { if (!(pv != null && pv->kind == TK_OP && (pv->op == '.' || pv->op == OP_ARROW))) { map_put(bi_used, t->s, t->s); } }
+            else if (toks[i + 1].kind == TK_OP && toks[i + 1].op == '(' && !(pv != null && pv->kind == TK_OP && (pv->op == '.' || pv->op == OP_ARROW))) { map_put(bi_used, t->s, t->s); }
+        }
+        i++;
+    }
+}
+
+fn bi_add(name: *u8) { let s = intern(name); map_put(bi_names, s, s); if (n_bi < 512) { bi_list[n_bi] = s as int; n_bi++; } }
+fn bi_add_const(name: *u8) { bi_add(name); map_put(bi_cmap, intern(name), intern(name)); }
+
+fn builtins_needed() -> bool {
+    if (no_builtins != 0 || builtins_loaded != 0) { return false; }
+    if (p_used_closure != 0) { return true; }
+    for (i in 0..n_bi) {
+        let nm = bi_list[i] as *u8;
+        if (map_get(bi_used, nm) != null && map_get(bi_defined, nm) == null) { return true; }
+    }
+    return false;
+}
+
+/// add the built-in runtime to the program (its functions are marked weak: the program's own definitions win)
+fn load_builtins() { parse_file_ns("<builtins>", null); }
+
+fn parse_text(path: *u8, text: *u8, ns: *u8) {
+    src_register(path, text);
+    let sv_toks = p_toks;
+    let sv_n = p_n;
+    let sv_pos = p_pos;
+    let sv_file = p_file;
+    let sv_ns = p_ns; let sv_nsn = p_ns_names;
+    var cnt = 0;
+    p_toks = lex(text, path, &cnt);
+    scan_uses(p_toks, cnt);
+    p_n = cnt;
+    p_pos = 0;
+    p_file = path;
+    p_ns = ns;
+    p_ns_names = null;
+    if (ns != null) { p_ns_names = prescan_names(p_toks, cnt); }
+    while (cur()->kind != TK_EOF) {
+        p_nlocals = 0;
+        let t = cur();
+        var is_static = 0;
+        if (t->kind == TK_KW && t->op == KW_STATIC) { advance(); is_static = 1; }
+        let u = cur();
+        if (u->kind == TK_ID && u->s == id_union && peek_at(1)->kind == TK_ID) { parse_struct_decl(1, 0); continue; }
+        if (u->kind == TK_ID && u->s == id_packed) { advance(); parse_struct_decl(0, 1); continue; }
+        if (u->kind == TK_ID && u->s == id_impl && peek_at(1)->kind == TK_ID) { parse_impl_decl(is_static); continue; }
+        if (u->kind == TK_ID && u->s == id_typedef) { parse_alias_decl(1); continue; }
+        if (u->kind == TK_ID && u->s == id_type && peek_at(1)->kind == TK_ID && op_at(2, '=')) { parse_alias_decl(0); continue; }
+        if (u->kind != TK_KW) { perr(u, "expected a declaration (fn, struct, enum, const, let, var, extern, import)"); }
+        let k = u->op;
+        if (k == KW_FN) { parse_fn_decl(is_static, 0); }
+        else if (k == KW_EXTERN) {
+            advance();
+            if (!is_kw(KW_FN)) { perr(cur(), "expected 'fn' after 'extern'"); }
+            parse_fn_decl(0, 1);
+        }
+        else if (k == KW_STRUCT) { parse_struct_decl(0, 0); }
+        else if (k == KW_ENUM) { parse_enum_decl(); }
+        else if (k == KW_CONST) { parse_const_decl(); }
+        else if (k == KW_LET || k == KW_VAR) { parse_global_decl(k == KW_VAR, is_static); }
+        else if (k == KW_IMPORT) {
+            advance();
+            let l = cur();
+            if (l->kind != TK_STR) { perr(l, "import expects a file name string (std.* modules are not part of the native subset)"); }
+            advance();
+            var alias: *u8 = null;
+            if (accept_kw(KW_AS)) { alias = expect_id(); }
+            expect_op(';');
+            if (alias != null) { map_put(ns_alias, alias, alias); }
+            parse_file_ns(resolve_import(path, l), alias);
+        }
+        else { perr(u, "unexpected keyword at top level"); }
+    }
+    p_toks = sv_toks; p_n = sv_n; p_pos = sv_pos; p_file = sv_file;
+    p_ns = sv_ns; p_ns_names = sv_nsn;
+}
+
+fn parser_init() {
+    kw_init();
+    types_init();
+    id_from = intern("from"); id_type = intern("type"); id_union = intern("union");
+    id_typedef = intern("typedef"); id_packed = intern("packed");
+    id_impl = intern("impl"); id_self = intern("self"); id_defer = intern("defer"); id_match = intern("match");
+    id_try = intern("try"); id_unsafe = intern("unsafe"); id_catch = intern("catch"); id_throw = intern("throw");
+    const_map = map_new(8192);
+    imported = map_new(256);
+    gen_map = map_new(1024);
+    ns_alias = map_new(256);
+    bi_names = map_new(1024); bi_used = map_new(1024); bi_defined = map_new(1024); bi_cmap = map_new(64);
+    bi_add("print"); bi_add("println"); bi_add("len"); bi_add("str"); bi_add("typeof"); bi_add("int"); bi_add("float");
+    bi_add("assert"); bi_add("assert_eq"); bi_add("error"); bi_add("abs"); bi_add("min"); bi_add("max"); bi_add("clamp");
+    bi_add("idiv"); bi_add("ord"); bi_add("chr"); bi_add("sqrt"); bi_add("input"); bi_add("clock"); bi_add("exit");
+    bi_add("alloc"); bi_add("free"); bi_add("realloc"); bi_add("memcpy"); bi_add("memmove"); bi_add("memset"); bi_add("memcmp");
+    bi_add("align_up"); bi_add("align_down"); bi_add("is_aligned");
+    bi_add("__fs_new"); bi_add("__fs_add"); bi_add("__fs_end");
+    bi_add("puts");
+    bi_add("putchar");
+    bi_add("getchar");
+    bi_add("fflush");
+    bi_add("printn");
+    bi_add("putnumb");
+    bi_add("itoa");
+    bi_add("strlen");
+    bi_add("strcmp");
+    bi_add("strncmp");
+    bi_add("strcasecmp");
+    bi_add("strchr");
+    bi_add("strrchr");
+    bi_add("strstr");
+    bi_add("strcat");
+    bi_add("strdup");
+    bi_add("atoi");
+    bi_add("atol");
+    bi_add("atof");
+    bi_add("strtol");
+    bi_add("strtod");
+    bi_add("isupper");
+    bi_add("islower");
+    bi_add("isdigit");
+    bi_add("isspace");
+    bi_add("ispunct");
+    bi_add("isxdigit");
+    bi_add("iscntrl");
+    bi_add("isprint");
+    bi_add("isgraph");
+    bi_add("isalpha");
+    bi_add("isalnum");
+    bi_add("toupper");
+    bi_add("tolower");
+    bi_add("abort");
+    bi_add("rand");
+    bi_add("srand");
+    bi_add("time");
+    bi_add("char");
+    bi_add("lchar");
+    bi_add("getvec");
+    bi_add("rlsevec");
+    bi_add("buffer");
+    bi_add("buffer_from");
+    bi_add("free_deep");
+    bi_add("is_freed");
+    bi_add("mem_stats");
+    bi_add("mem_quarantine");
+    bi_add("mem_report");
+    bi_add("floor");
+    bi_add("ceil");
+    bi_add("round");
+    bi_add("trunc");
+    bi_add("fmod");
+    bi_add("pow");
+    bi_add("exp");
+    bi_add("log");
+    bi_add("log2");
+    bi_add("log10");
+    bi_add("sin");
+    bi_add("cos");
+    bi_add("tan");
+    bi_add("asin");
+    bi_add("acos");
+    bi_add("atan");
+    bi_add("atan2");
+    bi_add("cbrt");
+    bi_add("hypot");
+    bi_add("printf");
+    bi_add("sprintf");
+    bi_add("format");
+    bi_add("eprintf");
+    bi_add("qsort");
+    bi_add("bsearch");
+    bi_add("sum");
+    bi_add("any");
+    bi_add("all");
+    bi_add("find");
+    bi_add("find_index");
+    bi_add("each");
+    bi_add("reduce");
+    bi_add_const("EOF");
+    bi_add_const("EXIT_SUCCESS");
+    bi_add_const("EXIT_FAILURE");
+    bi_add_const("RAND_MAX");
+    bi_add_const("INT_MAX");
+    bi_add_const("INT_MIN");
+    bi_add_const("INT64_MAX");
+    bi_add_const("INT64_MIN");
+    bi_add_const("LLONG_MAX");
+    bi_add_const("LLONG_MIN");
+    bi_add_const("UINT32_MAX");
+    bi_add_const("CHAR_BIT");
+}
+
+/// Parse the generic function `gf` again with its type parameters bound to `binds` (an array of Type addresses).
+/// The instance is appended to the program as an ordinary function named `mangled`.
+fn instantiate_generic(gf: *GenFn, binds: *int, mangled: *u8) -> *Node {
+    let sv_toks = p_toks; let sv_n = p_n; let sv_pos = p_pos; let sv_file = p_file; let sv_impl = p_impl_ty;
+    let olds = alloc(16 * 8) as *int;
+    for (i in 0..gf->nt) {
+        olds[i] = map_get(type_map, gf->tnames[i] as *u8) as int;
+        map_put(type_map, gf->tnames[i] as *u8, binds[i] as *u8);
+    }
+    let sv_ns = p_ns; let sv_nsn = p_ns_names;
+    p_ns = gf->ns; p_ns_names = gf->ns_names; p_nlocals = 0;
+    gen_inst_mode = 1;
+    gen_inst_name = mangled;
+    p_toks = gf->toks; p_n = gf->ntoks; p_pos = gf->start; p_file = gf->file; p_impl_ty = null;
+    parse_fn_decl(0, 0);
+    p_ns = sv_ns; p_ns_names = sv_nsn;
+    p_toks = sv_toks; p_n = sv_n; p_pos = sv_pos; p_file = sv_file; p_impl_ty = sv_impl;
+    gen_inst_mode = 0;
+    gen_inst_name = null;
+    for (i in 0..gf->nt) { map_put(type_map, gf->tnames[i] as *u8, olds[i] as *u8); }
+    return prog_tail;
+}
+
+/// The parameter list and return type of a generic, parsed with placeholder types (used to infer the type arguments).
+fn parse_generic_sig(gf: *GenFn, phs: *int) -> *Node {
+    let sv_toks = p_toks; let sv_n = p_n; let sv_pos = p_pos; let sv_file = p_file; let sv_impl = p_impl_ty;
+    let olds = alloc(16 * 8) as *int;
+    for (i in 0..gf->nt) {
+        olds[i] = map_get(type_map, gf->tnames[i] as *u8) as int;
+        map_put(type_map, gf->tnames[i] as *u8, phs[i] as *u8);
+    }
+    let sv_ns = p_ns; let sv_nsn = p_ns_names;
+    p_ns = gf->ns; p_ns_names = gf->ns_names;
+    p_toks = gf->toks; p_n = gf->ntoks; p_pos = gf->start; p_file = gf->file; p_impl_ty = null;
+    let t = advance();                       // fn
+    let f = new_node(N_FN, t);
+    expect_id();
+    expect_op('<');
+    while (!is_op('>')) { advance(); }
+    advance();
+    parse_params(f);
+    f->ty = ty_void;
+    if (accept_op(OP_ARROW)) { f->ty = parse_type(); }
+    p_ns = sv_ns; p_ns_names = sv_nsn;
+    p_toks = sv_toks; p_n = sv_n; p_pos = sv_pos; p_file = sv_file; p_impl_ty = sv_impl;
+    for (i in 0..gf->nt) { map_put(type_map, gf->tnames[i] as *u8, olds[i] as *u8); }
+    return f;
+}

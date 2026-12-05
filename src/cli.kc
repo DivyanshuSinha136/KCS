@@ -1,0 +1,1918 @@
+// cli.kc -- the command layer of kcs: subcommands (build run check test watch init new clean doctor targets explain
+// help completions), the kcs.toml project file, a content-addressed build cache and process control.
+// Author: Divyanshu Sinha (MIT License)
+//
+// Everything here sits on raw Linux system calls like the rest of kcs. The Windows build compiles the same file; the parts
+// that need processes or directories are guarded with __WINDOWS__ and use kernel32 / msvcrt there (CreateProcess, FindFirstFile, ...).
+
+var g_envp: **u8;
+var cli_cmd: int;                  // 0 plain GCC-style use, then CMD_*
+var cli_run: int;                  // run the program after building
+var cli_quiet: int;                // -q: no progress lines
+var cli_release: int;
+var cli_cache: int;                // use the build cache (default for run and for project builds)
+var cli_no_cache: int;
+var cli_timing: int;               // -ftime-report
+var cli_project: int;              // 1 when kcs.toml drives this build
+var cli_root: *u8 = "";            // path prefix from the current directory up to the project root ("", "../", ...)
+var cli_name: *u8;                 // package name
+var cli_version: *u8;
+var cli_profile: *u8 = "debug";
+var cli_out_path: *u8;             // where the finished program is (after a successful build)
+var cli_cached_hit: int;
+var cli_emit_deps: *u8;            // --emit-deps=<file> (used by `watch`)
+var cli_exit_err: int = 1;         // exit status of a failed compilation (125 inside `kcs test`)
+var cli_run_args: int[64];
+var cli_n_run_args: int;
+var cli_test_filter: *u8;
+var cli_temp: int;                 // the program being run is a temporary file
+var cli_adhoc_out: int;            // the output name was derived from the input, not given by -o
+var t_start: int;
+var t_parsed: int;
+var t_generated: int;
+var t_written: int;
+
+const CMD_BUILD = 1;
+const CMD_RUN = 2;
+const CMD_CHECK = 3;
+const CMD_TEST = 4;
+const CMD_WATCH = 5;
+
+// ------------------------------------------------------------------ strings
+fn cat2(a: *u8, b: *u8) -> *u8 {
+    let m = buf_new();
+    put_str(m, a); put_str(m, b); put8(m, 0);
+    return m->p;
+}
+
+fn cat3(a: *u8, b: *u8, c: *u8) -> *u8 {
+    let m = buf_new();
+    put_str(m, a); put_str(m, b); put_str(m, c); put8(m, 0);
+    return m->p;
+}
+
+fn cat4(a: *u8, b: *u8, c: *u8, d: *u8) -> *u8 {
+    let m = buf_new();
+    put_str(m, a); put_str(m, b); put_str(m, c); put_str(m, d); put8(m, 0);
+    return m->p;
+}
+
+fn str_cmp(a: *u8, b: *u8) -> int {
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    return (a[i] as int) - (b[i] as int);
+}
+
+fn int_str(v: int) -> *u8 {
+    let b = buf_new();
+    put_int_dec(b, v);
+    put8(b, 0);
+    return b->p;
+}
+
+/// 12.3 KB / 640 B / 1.2 MB
+fn fmt_size(n: int) -> *u8 {
+    let b = buf_new();
+    if (n < 1024) { put_int_dec(b, n); put_str(b, " B"); }
+    else if (n < 1048576) { put_int_dec(b, n / 1024); put8(b, '.'); put_int_dec(b, (n % 1024) * 10 / 1024); put_str(b, " KB"); }
+    else { put_int_dec(b, n / 1048576); put8(b, '.'); put_int_dec(b, (n % 1048576) * 10 / 1048576); put_str(b, " MB"); }
+    put8(b, 0);
+    return b->p;
+}
+
+/// 4 ms / 0.8 ms / 1.25 s
+fn fmt_us(us: int) -> *u8 {
+    let b = buf_new();
+    if (us < 1000) { put_int_dec(b, us / 10 / 100); put8(b, '.'); put_int_dec(b, us / 100 % 10); put_str(b, " ms"); }
+    else if (us < 10000000) {
+        if (us < 100000) { put_int_dec(b, us / 1000); put8(b, '.'); put_int_dec(b, us / 100 % 10); put_str(b, " ms"); }
+        else { put_int_dec(b, us / 1000); put_str(b, " ms"); }
+    } else { put_int_dec(b, us / 1000000); put8(b, '.'); put_int_dec(b, us / 10000 % 100); put_str(b, " s"); }
+    put8(b, 0);
+    return b->p;
+}
+
+fn str_has_slash(s: *u8) -> bool {
+    var i = 0;
+    while (s[i] != 0) { if (s[i] == '/' || s[i] == '\\') { return true; } i++; }
+    return false;
+}
+
+fn lower_copy(s: *u8) -> *u8 {
+    let b = buf_new();
+    var i = 0;
+    while (s[i] != 0) { put8(b, to_lower_c(s[i])); i++; }
+    put8(b, 0);
+    return b->p;
+}
+
+fn is_blank_c(c: int) -> bool { return c == ' ' || c == '\t' || c == '\r'; }
+
+// ------------------------------------------------------------------ system layer
+#ifndef __WINDOWS__
+fn now_us() -> int { return os_clock_us(); }
+
+fn sys_getpid() -> int { return os_getpid(); }
+
+fn env_get(name: *u8) -> *u8 {
+    if (g_envp == null) { return null; }
+    let n = slen(name);
+    var e = 0;
+    while (g_envp[e] != null) {
+        let s = g_envp[e];
+        if (mem_eq(s, name, n) && s[n] == '=') { return s + n + 1; }
+        e++;
+    }
+    return null;
+}
+
+fn is_dir(path: *u8) -> bool {
+    let fd = syscall(SYS_OPEN, path, OS_O_DIR, 0);         // O_RDONLY | O_DIRECTORY
+    if (fd < 0) { return false; }
+    sys_close(fd);
+    return true;
+}
+
+/// size and modification time (seconds) of a file; -1 when it does not exist
+var fs_size: int;
+var fs_mtime: int;
+var fs_mode: int;
+fn file_stat(path: *u8) -> int {
+    var st: u8[160];
+#ifdef __MACOS__
+    let r = syscall(338, path, &st[0]);                      // stat64: st_mode u16 @4, st_mtimespec @48, st_size @96
+    if (r < 0) { return -1; }
+    fs_size = *((&st[0] + 96) as *int);
+    fs_mtime = *((&st[0] + 48) as *int);
+    fs_mode = (*((&st[0] + 4) as *u16) as int) & 4095;
+    return 0;
+#else
+    let r = syscall(4, path, &st[0]);
+    if (r < 0) { return -1; }
+    fs_size = *((&st[0] + 48) as *int);
+    fs_mtime = *((&st[0] + 88) as *int);
+    fs_mode = (*((&st[0] + 24) as *int)) & 4095;
+    return 0;
+#endif
+}
+
+fn mkdir_one(path: *u8) { os_mkdir(path, 493); }              // 0755; an existing directory is fine
+
+fn mkdir_p(path: *u8) {
+    let b = buf_new();
+    var i = 0;
+    while (path[i] != 0) {
+        if (path[i] == '/' && i > 0) { put8(b, 0); mkdir_one(b->p); b->len = b->len - 1; }
+        put8(b, path[i]);
+        i++;
+    }
+    put8(b, 0);
+    mkdir_one(b->p);
+}
+
+var ls_names: int[2048];
+var ls_n: int;
+
+/// the entries of a directory (without . and ..), sorted, in ls_names; -1 when it cannot be read
+fn list_dir(path: *u8) -> int {
+    ls_n = 0;
+    let fd = syscall(SYS_OPEN, path, OS_O_DIR, 0);
+    if (fd < 0) { return -1; }
+    let buf = alloc(16384);
+    var basep: int[2];
+    while (true) {
+#ifdef __MACOS__
+        let n = syscall(344, fd, buf, 16384, &basep[0]);     // getdirentries64: d_ino 8, d_seekoff 8, d_reclen u16 @16, d_namlen u16, d_type u8, d_name @21
+        let noff = 21;
+#else
+        let n = syscall(217, fd, buf, 16384);                // getdents64: d_ino 8, d_off 8, d_reclen u16 @16, d_type u8, d_name @19
+        let noff = 19;
+#endif
+        if (n <= 0) { break; }
+        var off = 0;
+        while (off < n) {
+            let reclen = (buf[off + 16] as int) | ((buf[off + 17] as int) << 8);
+            if (reclen < 24) { break; }
+            let name = buf + off + noff;
+            var live = true;
+#ifdef __MACOS__
+            if (*((buf + off) as *int) == 0) { live = false; }          // a deleted entry (inode 0)
+#endif
+            if (live && !(name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) && ls_n < 2048) {
+                ls_names[ls_n] = str_dup(name) as int;
+                ls_n++;
+            }
+            off = off + reclen;
+        }
+    }
+    sys_close(fd);
+    for (i in 1..ls_n) {                                     // insertion sort: deterministic order
+        let v = ls_names[i];
+        var j = i - 1;
+        while (j >= 0 && str_cmp(ls_names[j] as *u8, v as *u8) > 0) { ls_names[j + 1] = ls_names[j]; j--; }
+        ls_names[j + 1] = v;
+    }
+    return ls_n;
+}
+
+fn unlink_file(path: *u8) -> int { return os_unlink(path); }
+fn remove_dir(path: *u8) -> int { return os_rmdir(path); }
+
+var rm_files: int;
+var rm_bytes: int;
+fn rm_rf(path: *u8, depth: int) {
+    if (depth > 12) { return; }
+    let n = list_dir(path);
+    if (n < 0) { return; }
+    let names = alloc(n * 8 + 8) as *int;
+    for (i in 0..n) { names[i] = ls_names[i]; }
+    for (i in 0..n) {
+        let child = cat3(path, "/", names[i] as *u8);
+        if (is_dir(child)) { rm_rf(child, depth + 1); }
+        else {
+            if (file_stat(child) == 0) { rm_bytes = rm_bytes + fs_size; }
+            unlink_file(child);
+            rm_files++;
+        }
+    }
+    remove_dir(path);
+}
+
+/// the full path of this executable, null when it cannot be told
+fn read_link_self() -> *u8 {
+    let buf = alloc(1024);
+#ifdef __MACOS__
+    let n = syscall(336, 2, os_getpid(), 11, 0, buf, 1000);          // proc_info(PROC_INFO_CALL_PIDINFO, pid, PROC_PIDPATHINFO, 0, buf, size)
+    if (n > 0 && buf[0] == '/') { return buf; }
+    // fall back to argv[0]: an absolute path, one relative to the directory we were started in, or a name found in PATH
+    if (g_argv == null || g_argv[0] == null) { return null; }
+    let a0 = g_argv[0];
+    if (a0[0] == '/') { return a0; }
+    if (find_char(a0, '/') >= 0) {
+        let cwd = alloc(4096);
+        if (os_getcwd(cwd, 4090) <= 0) { return null; }
+        return cat3(cwd, "/", a0[0] == '.' && a0[1] == '/' ? a0 + 2 : a0);
+    }
+    return which(a0);
+#else
+    let n = syscall(89, "/proc/self/exe", buf, 1000);
+    if (n <= 0) { return null; }
+    buf[n] = 0;
+    return buf;
+#endif
+}
+
+/// the current directory into buf; its length, or -1
+fn os_getcwd(buf: *u8, n: int) -> int {
+#ifdef __MACOS__
+    let fd = syscall(SYS_OPEN, ".", OS_O_DIR, 0);
+    if (fd < 0) { return -1; }
+    let r = syscall(92, fd, 50, buf);                        // fcntl(fd, F_GETPATH, buf)
+    sys_close(fd);
+    if (r < 0) { return -1; }
+    return slen(buf);
+#else
+    return syscall(79, buf, n);
+#endif
+}
+
+fn cwd_name() -> *u8 {
+    let buf = alloc(4096);
+    let n = os_getcwd(buf, 4090);
+    if (n <= 0) { return "app"; }
+    var i = slen(buf);
+    while (i > 0 && buf[i - 1] != '/') { i--; }
+    if (buf[i] == 0) { return "app"; }
+    return buf + i;
+}
+
+fn dir_writable(path: *u8) -> bool {
+    let probe = cat3(path, "/.kcs-probe-", int_str(sys_getpid()));
+    let fd = syscall(SYS_OPEN, probe, OS_O_WCT, 384);
+    if (fd < 0) { return false; }
+    sys_close(fd);
+    unlink_file(probe);
+    return true;
+}
+
+/// run `path` with the arguments in cli_run_args (argv[0] is the path itself); returns its exit status, 128+n when killed by signal n
+fn run_program(path: *u8, redirect: *u8) -> int {
+    let argvp = alloc(8 * (cli_n_run_args + 3)) as *int;
+    argvp[0] = path as int;
+    for (i in 0..cli_n_run_args) { argvp[i + 1] = cli_run_args[i]; }
+    argvp[cli_n_run_args + 1] = 0;
+    let pid = os_fork();
+    if (pid < 0) { die("cannot start a process (fork failed)"); }
+    if (pid == 0) {
+        if (redirect != null) {
+            let fd = syscall(SYS_OPEN, redirect, OS_O_WCT, 420);
+            if (fd >= 0) { os_dup2(fd, 1); os_dup2(fd, 2); }
+        }
+        os_execve(path, argvp, g_envp);
+        put_err("kcs: error: cannot execute "); put_err(path); put_err("\n");
+        syscall(SYS_EXIT, 127);
+    }
+    var st: int[2];
+    os_wait4(pid, &st[0], 0);
+    let s = st[0];
+    if ((s & 127) == 0) { return (s >> 8) & 255; }
+    return 128 + (s & 127);
+}
+
+/// is there an executable called `name` in PATH?
+fn which(name: *u8) -> *u8 {
+    let path = env_get("PATH");
+    if (path == null) { return null; }
+    var i = 0;
+    while (true) {
+        var j = i;
+        while (path[j] != 0 && path[j] != ':') { j++; }
+        if (j > i) {
+            let b = buf_new();
+            put_bytes(b, path + i, j - i); put8(b, '/'); put_str(b, name); put8(b, 0);
+            if (file_exists(b->p)) { return b->p; }
+        }
+        if (path[j] == 0) { break; }
+        i = j + 1;
+    }
+    return null;
+}
+#else
+extern fn GetTickCount64() -> int from "kernel32.dll";
+extern fn GetCurrentProcessId() -> int from "kernel32.dll";
+extern fn GetModuleFileNameA(h: int, buf: *u8, n: int) -> int from "kernel32.dll";
+extern fn FindFirstFileA(path: *u8, data: *u8) -> int from "kernel32.dll";
+extern fn FindNextFileA(h: int, data: *u8) -> int from "kernel32.dll";
+extern fn FindClose(h: int) -> int from "kernel32.dll";
+extern fn DeleteFileA(path: *u8) -> int from "kernel32.dll";
+extern fn RemoveDirectoryA(path: *u8) -> int from "kernel32.dll";
+extern fn GetFileAttributesExA(path: *u8, level: int, data: *u8) -> int from "kernel32.dll";
+extern fn CreateProcessA(app: *u8, cmd: *u8, pa: *u8, ta: *u8, inherit: int, flags: int, env: *u8, cwd: *u8, si: *u8, pi: *u8) -> int from "kernel32.dll";
+extern fn WaitForSingleObject(h: int, ms: int) -> int from "kernel32.dll";
+extern fn GetExitCodeProcess(h: int, code: *u8) -> int from "kernel32.dll";
+extern fn TerminateProcess(h: int, code: int) -> int from "kernel32.dll";
+extern fn CloseHandle(h: int) -> int from "kernel32.dll";
+extern fn GetStdHandle(n: int) -> int from "kernel32.dll";
+extern fn Sleep(ms: int) from "kernel32.dll";
+extern fn getenv(name: *u8) -> *u8 from "msvcrt.dll";
+extern fn _get_osfhandle(fd: int) -> int from "msvcrt.dll";
+
+fn now_us() -> int { return GetTickCount64() * 1000; }
+fn sys_getpid() -> int { return GetCurrentProcessId() & 0xFFFFFFFF; }
+fn env_get(name: *u8) -> *u8 { return getenv(name); }
+fn is_dir(path: *u8) -> bool {
+    let a = GetFileAttributesA(path) & 0xFFFFFFFF;
+    return a != 0xFFFFFFFF && (a & 0x10) != 0;                           // FILE_ATTRIBUTE_DIRECTORY
+}
+var fs_size: int;
+var fs_mtime: int;
+var fs_mode: int;
+/// size and modification time (seconds since 1970) of a file; -1 when it does not exist
+fn file_stat(path: *u8) -> int {
+    var d: u8[40];
+    if ((GetFileAttributesExA(path, 0, &d[0]) & 0xFFFFFFFF) == 0) { return -1; }
+    let lo = *((&d[0] + 20) as *u32) as int;
+    let hi = *((&d[0] + 24) as *u32) as int;
+    fs_mtime = (((hi << 32) | lo) - 116444736000000000) / 10000000;
+    fs_size = ((*((&d[0] + 32) as *u32) as int) << 32) | (*((&d[0] + 36) as *u32) as int);
+    fs_mode = 420;
+    return 0;
+}
+fn mkdir_one(path: *u8) { CreateDirectoryA(path, null); }               // an existing directory is fine
+fn mkdir_p(path: *u8) {
+    let b = buf_new();
+    var i = 0;
+    while (path[i] != 0) {
+        if ((path[i] == '/' || path[i] == 92) && i > 0 && path[i - 1] != ':') { put8(b, 0); mkdir_one(b->p); b->len = b->len - 1; }
+        put8(b, path[i]);
+        i++;
+    }
+    put8(b, 0);
+    mkdir_one(b->p);
+}
+var ls_names: int[2048];
+var ls_n: int;
+
+/// the entries of a directory (without . and ..), sorted, in ls_names; -1 when it cannot be read
+fn list_dir(path: *u8) -> int {
+    ls_n = 0;
+    let data = alloc(320);                                   // WIN32_FIND_DATAA: cFileName at offset 44
+    let h = FindFirstFileA(cat2(path, "/*"), data);
+    if (h == -1 || h == 0) { return -1; }
+    while (true) {
+        let name = data + 44;
+        if (!(name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) && ls_n < 2048) {
+            ls_names[ls_n] = str_dup(name) as int;
+            ls_n++;
+        }
+        if ((FindNextFileA(h, data) & 0xFFFFFFFF) == 0) { break; }
+    }
+    FindClose(h);
+    for (i in 1..ls_n) {
+        let v = ls_names[i];
+        var j = i - 1;
+        while (j >= 0 && str_cmp(ls_names[j] as *u8, v as *u8) > 0) { ls_names[j + 1] = ls_names[j]; j--; }
+        ls_names[j + 1] = v;
+    }
+    return ls_n;
+}
+fn unlink_file(path: *u8) -> int { if ((DeleteFileA(path) & 0xFFFFFFFF) != 0) { return 0; } return -1; }
+fn remove_dir(path: *u8) -> int { if ((RemoveDirectoryA(path) & 0xFFFFFFFF) != 0) { return 0; } return -1; }
+var rm_files: int;
+var rm_bytes: int;
+fn rm_rf(path: *u8, depth: int) {
+    if (depth > 12) { return; }
+    let n = list_dir(path);
+    if (n < 0) { return; }
+    let names = alloc(n * 8 + 8) as *int;
+    for (i in 0..n) { names[i] = ls_names[i]; }
+    for (i in 0..n) {
+        let child = cat3(path, "/", names[i] as *u8);
+        if (is_dir(child)) { rm_rf(child, depth + 1); }
+        else {
+            if (file_stat(child) == 0) { rm_bytes = rm_bytes + fs_size; }
+            unlink_file(child);
+            rm_files++;
+        }
+    }
+    remove_dir(path);
+}
+fn read_link_self() -> *u8 {
+    let buf = alloc(1024);
+    let n = GetModuleFileNameA(0, buf, 1000) & 0xFFFFFFFF;
+    if (n == 0) { return null; }
+    return buf;
+}
+fn cwd_name() -> *u8 {
+    let buf = alloc(4096);
+    if (_getcwd(buf, 4090) == null) { return "app"; }
+    var i = slen(buf);
+    while (i > 0 && buf[i - 1] != 92 && buf[i - 1] != '/') { i--; }
+    if (buf[i] == 0) { return "app"; }
+    return buf + i;
+}
+fn dir_writable(path: *u8) -> bool {
+    let probe = cat3(path, "/.kcs-probe-", int_str(sys_getpid()));
+    if (!write_file(probe, buf_new(), 420)) { return false; }
+    unlink_file(probe);
+    return true;
+}
+
+/// one command-line argument, quoted for CreateProcess when it needs it
+fn win_quote(s: *u8) -> *u8 {
+    var need = s[0] == 0;
+    var i = 0;
+    while (s[i] != 0) { if (s[i] == ' ' || s[i] == 9 || s[i] == 34) { need = true; } i++; }
+    if (!need) { return s; }
+    let b = buf_new();
+    put8(b, 34);
+    i = 0;
+    while (s[i] != 0) { if (s[i] == 34) { put8(b, 92); } put8(b, s[i]); i++; }
+    put8(b, 34); put8(b, 0);
+    return b->p;
+}
+
+/// the program path with backslashes (CreateProcess wants them in the first word)
+fn win_path(s: *u8) -> *u8 {
+    let r = str_dup(s);
+    var i = 0;
+    while (r[i] != 0) { if (r[i] == '/') { r[i] = 92; } i++; }
+    return r;
+}
+
+/// start a process from a full command line; stdout and stderr go to the file `redirect` when it is given. Returns its handle, 0 on failure.
+fn win_spawn(cmd: *u8, redirect: *u8) -> int {
+    var si: u8[104];                                         // STARTUPINFOA
+    var pi: u8[24];                                          // PROCESS_INFORMATION
+    memzero(&si[0], 104);
+    memzero(&pi[0], 24);
+    *((&si[0]) as *u32) = 104;
+    var fd = -1;
+    if (redirect != null) {
+        fd = sx32(_open(redirect, 0x8301, 0x180));
+        if (fd >= 0) {
+            let h = _get_osfhandle(fd);
+            *((&si[0] + 60) as *u32) = 0x100;                // STARTF_USESTDHANDLES
+            *((&si[0] + 80) as *int) = GetStdHandle(-10);
+            *((&si[0] + 88) as *int) = h;
+            *((&si[0] + 96) as *int) = h;
+        }
+    }
+    let ok = CreateProcessA(null, cmd, null, null, 1, 0, null, null, &si[0], &pi[0]) & 0xFFFFFFFF;
+    if (fd >= 0) { sys_close(fd); }
+    if (ok == 0) { return 0; }
+    CloseHandle(*((&pi[0] + 8) as *int));                    // the thread handle
+    return *((&pi[0]) as *int);
+}
+
+/// the exit status of a finished process (anything above 255, a crash, becomes 134)
+fn win_code(h: int) -> int {
+    var c: u8[8];
+    memzero(&c[0], 8);
+    GetExitCodeProcess(h, &c[0]);
+    let r = *((&c[0]) as *u32) as int;
+    if (r > 255) { return 134; }
+    return r;
+}
+
+fn win_finish(h: int) -> int {
+    WaitForSingleObject(h, 0xFFFFFFFF);
+    let r = win_code(h);
+    CloseHandle(h);
+    return r;
+}
+
+fn run_program(path: *u8, redirect: *u8) -> int {
+    let b = buf_new();
+    put_str(b, win_quote(win_path(path)));
+    for (i in 0..cli_n_run_args) { put8(b, ' '); put_str(b, win_quote(cli_run_args[i] as *u8)); }
+    put8(b, 0);
+    let h = win_spawn(b->p, redirect);
+    if (h == 0) { put_err("kcs: error: cannot execute "); put_err(path); put_err("\n"); return 127; }
+    return win_finish(h);
+}
+
+/// is there an executable called `name` in PATH?
+fn which(name: *u8) -> *u8 {
+    let path = env_get("PATH");
+    if (path == null) { return null; }
+    var i = 0;
+    while (true) {
+        var j = i;
+        while (path[j] != 0 && path[j] != ';') { j++; }
+        if (j > i) {
+            let b = buf_new();
+            put_bytes(b, path + i, j - i); put8(b, '/'); put_str(b, name); put_str(b, ".exe"); put8(b, 0);
+            if (file_exists(b->p)) { return b->p; }
+        }
+        if (path[j] == 0) { break; }
+        i = j + 1;
+    }
+    return null;
+}
+#endif
+
+fn tmp_ext() -> *u8 {
+#ifdef __WINDOWS__
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+/// the directory for temporary files
+fn tmp_dir() -> *u8 {
+#ifdef __WINDOWS__
+    var t = env_get("TEMP");
+    if (t == null || t[0] == 0) { t = env_get("TMP"); }
+    if (t == null || t[0] == 0) { return "."; }
+    return t;
+#else
+    let t = env_get("TMPDIR");
+    if (t == null || t[0] == 0) { return "/tmp"; }
+    return t;
+#endif
+}
+
+// ------------------------------------------------------------------ progress lines
+/// "   Compiling x" -- the status word is right-aligned to 12 columns, bold green on a terminal
+fn status_line(word: *u8, text: *u8) {
+    if (cli_quiet != 0) { return; }
+    let n = slen(word);
+    if (n < 12) { put_spaces(12 - n); }
+    put_col("\x1b[1;32m"); put_err(word); put_col("\x1b[0m");
+    put_err(" "); put_err(text); put_err("\n");
+}
+
+// ------------------------------------------------------------------ kcs.toml
+var cfg_file: *u8;
+var cfg_k: int[512];
+var cfg_v: int[512];
+var cfg_line: int[512];
+var cfg_n: int;
+var cfg_src: *u8;
+
+fn cfg_add(key: *u8, val: *u8, line: int) {
+    if (cfg_n >= 512) { return; }
+    cfg_k[cfg_n] = key as int; cfg_v[cfg_n] = val as int; cfg_line[cfg_n] = line; cfg_n++;
+}
+
+fn cfg_get(key: *u8) -> *u8 {
+    var i = cfg_n - 1;
+    while (i >= 0) { if (streq(cfg_k[i] as *u8, key)) { return cfg_v[i] as *u8; } i--; }
+    return null;
+}
+
+fn cfg_get_or(key: *u8, dflt: *u8) -> *u8 {
+    let v = cfg_get(key);
+    if (v == null) { return dflt; }
+    return v;
+}
+
+/// an array value is its items joined by byte 1; these walk the items
+fn cfg_count(v: *u8) -> int {
+    if (v == null) { return 0; }
+    var n = 1;
+    var i = 0;
+    while (v[i] != 0) { if (v[i] == 1) { n++; } i++; }
+    if (v[0] == 0) { return 0; }
+    return n;
+}
+
+fn cfg_item(v: *u8, idx: int) -> *u8 {
+    var i = 0;
+    var k = 0;
+    while (k < idx) {
+        while (v[i] != 0 && v[i] != 1) { i++; }
+        if (v[i] == 0) { return ""; }
+        i++; k++;
+    }
+    var j = i;
+    while (v[j] != 0 && v[j] != 1) { j++; }
+    let b = buf_new();
+    put_bytes(b, v + i, j - i); put8(b, 0);
+    return b->p;
+}
+
+fn cfg_is_true(v: *u8) -> bool { return v != null && (streq(v, "true") || streq(v, "yes") || streq(v, "1")); }
+
+var known_cfg: *u8 = "package.name package.version package.entry package.sources package.kind package.target package.description package.authors package.license package.repository build.include build.define build.libs build.warnings build.werror build.opt build.out-dir build.flags profile.debug.opt profile.debug.symbols profile.debug.define profile.debug.flags profile.release.opt profile.release.symbols profile.release.define profile.release.flags test.dir test.filter";
+
+fn cfg_key_known(key: *u8) -> bool {
+    if (starts_with(key, "dependencies.") || starts_with(key, "dev-dependencies.") || starts_with(key, "patch.") || starts_with(key, "registry.")) { return true; }
+    let k = known_cfg;
+    var i = 0;
+    let n = slen(key);
+    while (k[i] != 0) {
+        var j = i;
+        while (k[j] != 0 && k[j] != ' ') { j++; }
+        if (j - i == n && mem_eq(k + i, key, n)) { return true; }
+        while (k[j] == ' ') { j++; }
+        i = j;
+    }
+    return false;
+}
+
+fn cfg_suggest_key(key: *u8) -> *u8 {
+    sg_best = null; sg_bestd = 99;
+    let k = known_cfg;
+    var i = 0;
+    while (k[i] != 0) {
+        var j = i;
+        while (k[j] != 0 && k[j] != ' ') { j++; }
+        let b = buf_new();
+        put_bytes(b, k + i, j - i); put8(b, 0);
+        // compare the last segment too: `opt` for `build.opt`
+        sg_consider(key, b->p);
+        while (k[j] == ' ') { j++; }
+        i = j;
+    }
+    return sg_best;
+}
+
+fn cfg_error(line: int, col: int, msg: *u8) { die_at(cfg_file, line, col, msg); }
+
+/// read one quoted or bare scalar starting at s[i]; the end is left in cfg_end
+var cfg_end: int;
+fn cfg_scalar(s: *u8, i0: int, line: int) -> *u8 {
+    var i = i0;
+    let b = buf_new();
+    if (s[i] == '"' || s[i] == '\'') {
+        let q = s[i];
+        i++;
+        while (s[i] != 0 && s[i] != q && s[i] != '\n') {
+            if (s[i] == '\\' && s[i + 1] != 0) {
+                i++;
+                if (s[i] == 'n') { put8(b, '\n'); } else if (s[i] == 't') { put8(b, '\t'); } else { put8(b, s[i]); }
+            } else { put8(b, s[i]); }
+            i++;
+        }
+        if (s[i] != q) { cfg_error(line, i + 1, "unterminated string in the project file"); }
+        i++;
+    } else {
+        while (s[i] != 0 && s[i] != '\n' && s[i] != '#' && s[i] != ',' && s[i] != ']' && !is_blank_c(s[i])) { put8(b, s[i]); i++; }
+    }
+    put8(b, 0);
+    cfg_end = i;
+    return b->p;
+}
+
+fn cfg_parse(text: *u8) {
+    var i = 0;
+    var line = 1;
+    var section = "";
+    while (text[i] != 0) {
+        while (is_blank_c(text[i])) { i++; }
+        if (text[i] == '\n') { i++; line++; continue; }
+        if (text[i] == '#') { while (text[i] != 0 && text[i] != '\n') { i++; } continue; }
+        if (text[i] == 0) { break; }
+        if (text[i] == '[') {
+            i++;
+            let b = buf_new();
+            while (text[i] != 0 && text[i] != ']' && text[i] != '\n') { if (!is_blank_c(text[i])) { put8(b, text[i]); } i++; }
+            if (text[i] != ']') { cfg_error(line, i + 1, "expected ']' after the section name in the project file"); }
+            i++;
+            put8(b, 0);
+            section = b->p;
+            while (text[i] != 0 && text[i] != '\n') { i++; }
+            continue;
+        }
+        // key = value
+        let kb = buf_new();
+        var key_col = 1;
+        { var q = i; while (q > 0 && text[q - 1] != '\n') { q--; } key_col = i - q + 1; }
+        if (text[i] == '"' || text[i] == '\'') {                       // a quoted key: "github.com/you/repo" = ...
+            let qk = text[i];
+            i++;
+            while (text[i] != 0 && text[i] != qk && text[i] != '\n') { put8(kb, text[i]); i++; }
+            if (text[i] == qk) { i++; }
+        } else {
+            while (text[i] != 0 && text[i] != '=' && text[i] != '\n' && !is_blank_c(text[i])) { put8(kb, text[i]); i++; }
+        }
+        put8(kb, 0);
+        while (is_blank_c(text[i])) { i++; }
+        if (text[i] != '=') { cfg_error(line, i + 1, "expected 'key = value' in the project file"); }
+        i++;
+        while (is_blank_c(text[i])) { i++; }
+        let key_line = line;
+        var val: *u8 = "";
+        var inline_tbl = false;
+        if (text[i] == '{') {                                          // an inline table: name = { path = "../x", version = "1" }  ->  name.path, name.version
+            inline_tbl = true;
+            i++;
+            let base = section[0] != 0 ? cat3(section, ".", kb->p) : kb->p;
+            while (true) {
+                while (is_blank_c(text[i]) || text[i] == ',') { i++; }
+                if (text[i] == '}') { i++; break; }
+                if (text[i] == 0 || text[i] == '\n') { cfg_error(key_line, 1, "unterminated '{' in the project file"); }
+                let sb = buf_new();
+                if (text[i] == '"' || text[i] == '\'') {
+                    let qs = text[i]; i++;
+                    while (text[i] != 0 && text[i] != qs && text[i] != '\n') { put8(sb, text[i]); i++; }
+                    if (text[i] == qs) { i++; }
+                } else {
+                    while (text[i] != 0 && text[i] != '=' && text[i] != '\n' && text[i] != '}' && !is_blank_c(text[i])) { put8(sb, text[i]); i++; }
+                }
+                put8(sb, 0);
+                while (is_blank_c(text[i])) { i++; }
+                if (text[i] != '=') { cfg_error(line, i + 1, "expected 'key = value' inside { } in the project file"); }
+                i++;
+                while (is_blank_c(text[i])) { i++; }
+                let sv = cfg_scalar(text, i, line);
+                i = cfg_end;
+                cfg_add(cat3(base, ".", sb->p), sv, key_line);
+            }
+        } else if (text[i] == '[') {
+            i++;
+            let vb = buf_new();
+            var first = true;
+            while (true) {
+                while (is_blank_c(text[i]) || text[i] == '\n' || text[i] == ',') { if (text[i] == '\n') { line++; } i++; }
+                if (text[i] == '#') { while (text[i] != 0 && text[i] != '\n') { i++; } continue; }
+                if (text[i] == ']') { i++; break; }
+                if (text[i] == 0) { cfg_error(key_line, 1, "unterminated '[' in the project file"); }
+                let item = cfg_scalar(text, i, line);
+                i = cfg_end;
+                if (!first) { put8(vb, 1); }
+                first = false;
+                put_str(vb, item);
+            }
+            put8(vb, 0);
+            val = vb->p;
+        } else {
+            val = cfg_scalar(text, i, line);
+            i = cfg_end;
+        }
+        while (text[i] != 0 && text[i] != '\n') { i++; }
+        if (inline_tbl) { continue; }
+        let full = section[0] != 0 ? cat3(section, ".", kb->p) : kb->p;
+        if (!cfg_key_known(full)) {
+            let sg = cfg_suggest_key(full);
+            diag_suggest = sg; diag_suggest_kind = "key";
+            warn_at(cfg_file, key_line, key_col, cat3("unknown key '", full, "' in the project file"), "-Wproject");
+        }
+        cfg_add(full, val, key_line);
+    }
+}
+
+/// look for kcs.toml in the current directory and up to 8 parents; sets cli_root
+fn find_project() -> bool {
+    var prefix = "";
+    for (up in 0..9) {
+        let f = cat2(prefix, "kcs.toml");
+        if (file_exists(f)) {
+            let src = read_file(f);
+            if (src == null) { return false; }
+            cfg_file = f;
+            src_register(f, src->p);
+            cfg_src = src->p;
+            cli_root = prefix;
+            cfg_parse(src->p);
+            return true;
+        }
+        prefix = cat2(prefix, "../");
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------ the project -> command line
+fn cfg_entry_dir() -> *u8 {
+    var e = cfg_get("package.entry");
+    if (e == null) { e = "src/main.kc"; }
+    var i = slen(e);
+    while (i > 0 && e[i - 1] != '/') { i--; }
+    let b = buf_new();
+    put_str(b, cli_root);
+    put_bytes(b, e, i > 0 ? i - 1 : 0);
+    if (i == 0) { put8(b, '.'); }
+    put8(b, 0);
+    return b->p;
+}
+
+fn cfg_kind() -> *u8 { return cfg_get_or("package.kind", "exe"); }
+
+fn cfg_target_name() -> *u8 {
+    let t = cfg_get("package.target");
+    if (t != null) { return t; }
+    if (streq(cfg_kind(), "flat")) { return "flat"; }
+    return "";
+}
+
+fn out_ext(kind: *u8, target: *u8) -> *u8 {
+    let t = lower_copy(target);
+    var win = starts_with(t, "windows") || starts_with(t, "win") || starts_with(t, "x86_64-w64") || starts_with(t, "mingw");
+#ifdef __WINDOWS__
+    if (t[0] == 0) { win = true; }                           // no target named: the host's, which is Windows here
+#endif
+    let mac = starts_with(t, "macos") || starts_with(t, "darwin") || starts_with(t, "x86_64-apple");
+    if (streq(kind, "shared")) { return win ? ".dll" : (mac ? ".dylib" : ".so"); }
+    if (streq(kind, "object")) { return ".o"; }
+    if (streq(kind, "flat")) { return ".bin"; }
+    if (win) { return ".exe"; }
+    return "";
+}
+
+/// the compiler flags the project asks for (not the inputs and not -o)
+fn cfg_push_flags(release: int) {
+    let prof = release != 0 ? "release" : "debug";
+    let pk = cat3("profile.", prof, ".");
+    var opt = cfg_get(cat2(pk, "opt"));
+    if (opt == null) { opt = cfg_get("build.opt"); }
+    if (opt == null) { opt = release != 0 ? "1" : "0"; }
+    push_arg(cat2("-O", opt));
+    var sym = cfg_get(cat2(pk, "symbols"));
+    if (sym == null) { sym = release != 0 ? "false" : "true"; }
+    if (cfg_is_true(sym)) { push_arg("-g"); }
+    let tg = cfg_target_name();
+    if (tg[0] != 0) { push_arg(cat2("--target=", tg)); }
+    let kind = cfg_kind();
+    if (streq(kind, "shared")) { push_arg("-shared"); }
+    else if (streq(kind, "object")) { push_arg("-c"); }
+    else if (!streq(kind, "exe") && !streq(kind, "flat")) { die_at(cfg_file, cfg_line[0] > 0 ? 1 : 1, 1, cat3("package.kind must be exe, shared, object or flat, not '", kind, "' (project file)")); }
+    let inc = cfg_get("build.include");
+    for (i in 0..cfg_count(inc)) { push_arg("-I"); push_arg(cat2(cli_root, cfg_item(inc, i))); }
+    let defs = cfg_get("build.define");
+    for (i in 0..cfg_count(defs)) { push_arg(cat2("-D", cfg_item(defs, i))); }
+    let pdefs = cfg_get(cat2(pk, "define"));
+    for (i in 0..cfg_count(pdefs)) { push_arg(cat2("-D", cfg_item(pdefs, i))); }
+    let libs = cfg_get("build.libs");
+    for (i in 0..cfg_count(libs)) { push_arg(cat2("-l", cfg_item(libs, i))); }
+    let warns = cfg_get("build.warnings");
+    for (i in 0..cfg_count(warns)) { push_arg(cat2("-W", cfg_item(warns, i))); }
+    if (cfg_is_true(cfg_get("build.werror"))) { push_arg("-Werror"); }
+    let fl = cfg_get("build.flags");
+    for (i in 0..cfg_count(fl)) { push_arg(cfg_item(fl, i)); }
+    let pfl = cfg_get(cat2(pk, "flags"));
+    for (i in 0..cfg_count(pfl)) { push_arg(cfg_item(pfl, i)); }
+}
+
+/// the source files of the project; pushes them and returns how many
+fn cfg_push_inputs() -> int {
+    let srcs = cfg_get("package.sources");
+    var n = cfg_count(srcs);
+    if (n > 0) {
+        for (i in 0..n) { push_arg(cat2(cli_root, cfg_item(srcs, i))); }
+        return n;
+    }
+    var e = cfg_get("package.entry");
+    if (e == null) {
+        if (file_exists(cat2(cli_root, "src/main.kc"))) { e = "src/main.kc"; }
+        else if (file_exists(cat2(cli_root, "main.kc"))) { e = "main.kc"; }
+        else { die_at(cfg_file, 1, 1, "the project file names no entry point and src/main.kc does not exist (set package.entry or package.sources)"); }
+    }
+    push_arg(cat2(cli_root, e));
+    return 1;
+}
+
+fn cfg_out_path() -> *u8 {
+    var outdir = cfg_get_or("build.out-dir", "build");
+    if (outdir[0] == '/' || str_contains(outdir, "..")) { die_at(cfg_file, 1, 1, "build.out-dir must be a relative path inside the project"); }
+    let dir = cat4(cli_root, outdir, "/", cli_profile);
+    var name = cli_name;
+    return cat4(dir, "/", name, out_ext(cfg_kind(), cfg_target_name()));
+}
+
+fn cfg_load_names() {
+    cli_name = cfg_get("package.name");
+    if (cli_name == null) {
+        var e = cfg_get_or("package.entry", "main");
+        let base = basename_of(e);
+        cli_name = with_ext(base, "");
+        if (cli_name[0] == 0) { cli_name = "app"; }
+    }
+    cli_version = cfg_get_or("package.version", "0.0.0");
+    dep_setup(cli_cmd == CMD_TEST);                          // [dependencies]: fetch what is missing, check kcs.lock, set up the import search (dep.kc)
+}
+
+// ------------------------------------------------------------------ commands and help
+var cmd_names: *u8 = "build run check test watch init new clean install uninstall use list paths hash get fetch add remove update vendor verify tree patch publish search yank doctor targets explain help completions version";
+
+fn is_command(a: *u8) -> bool {
+    let k = cmd_names;
+    var i = 0;
+    let n = slen(a);
+    while (k[i] != 0) {
+        var j = i;
+        while (k[j] != 0 && k[j] != ' ') { j++; }
+        if (j - i == n && mem_eq(k + i, a, n)) { return true; }
+        while (k[j] == ' ') { j++; }
+        i = j;
+    }
+    return false;
+}
+
+fn closest_command(a: *u8) -> *u8 {
+    sg_best = null; sg_bestd = 99;
+    let k = cmd_names;
+    var i = 0;
+    while (k[i] != 0) {
+        var j = i;
+        while (k[j] != 0 && k[j] != ' ') { j++; }
+        let b = buf_new();
+        put_bytes(b, k + i, j - i); put8(b, 0);
+        sg_consider(a, b->p);
+        while (k[j] == ' ') { j++; }
+        i = j;
+    }
+    return sg_best;
+}
+
+fn help_overview() {
+    put_out("kcs - the KingCobra compiler suite\n\n");
+    put_out("Usage:\n");
+    put_out("  kcs <command> [options]            project and workflow commands\n");
+    put_out("  kcs [options] file.kc ...          classic GCC-style compilation (see `kcs --help`)\n\n");
+    put_out("Commands:\n");
+    put_out("  build        Compile the project (kcs.toml) or the given files, with a progress summary\n");
+    put_out("  run          Build and run: kcs run prog.kc -- arg1 arg2   (results are cached, so repeat runs are instant)\n");
+    put_out("  check        Parse and type-check only, with warnings on (-Wall)\n");
+    put_out("  test         Build and run every test program (tests/*.kc); a test passes when its main returns 0\n");
+    put_out("  watch        Repeat build / run / check / test whenever a source file changes\n");
+    put_out("  init         Turn the current directory into a project (kcs.toml, src/main.kc, tests/)\n");
+    put_out("  new <name>   Create a new project directory\n");
+    put_out("  clean        Delete the build directory\n");
+    put_out("  install [dir|repo@ver|name]   Install a package (a directory with a kcs.toml, a git repository or a registry package) so that `import` finds it everywhere\n");
+    put_out("  uninstall name[@version] | use name@version | list | paths     manage the installed packages (kcs help packages)\n");
+    put_out("  add <repo@ver|name> | remove <name> | update [name] | fetch | vendor | verify | tree | patch     the dependencies of a project (kcs help dependencies)\n");
+    put_out("  publish | search | yank | hash | get     share packages through git tags and a registry; get downloads a URL (built-in HTTPS)\n");
+    put_out("  doctor       Check the installation, the terminal, the CPU and the tools around kcs\n");
+    put_out("  targets      List the targets kcs can generate code for\n");
+    put_out("  explain      Explain an error code:  kcs explain KC0201      (no code: list them all)\n");
+    put_out("  completions  Print a shell completion script:  kcs completions bash|zsh|fish\n");
+    put_out("  help <topic> Longer help: build run check test watch project targets errors optimize warnings\n");
+    put_out("  version      Print the version\n\n");
+    put_out("Common options of build / run / check / test / watch:\n");
+    put_out("  --release        optimized profile (-O1, no symbols);  the default profile is `debug` (-O0 -g)\n");
+    put_out("  -q, --quiet      no progress lines\n");
+    put_out("  --no-cache       always compile (the build cache keys on sources, imports, options and the compiler)\n");
+    put_out("  -ftime-report    show how long each phase took\n");
+    put_out("  Any classic option works too (-O1, -Wall, --target=windows, -I dir, -D NAME, ...).\n\n");
+    put_out("Environment: KCS_FLAGS (extra default options), NO_COLOR, TMPDIR, XDG_CACHE_HOME, KCS_PATH, KCS_HOME, KCS_LIB, KCS_REGISTRY, KCS_CA_FILE, KCS_USE_CURL, KCS_OFFLINE, KCS_LOCKED.\n");
+    put_out("Exit status: 0 success, 1 compile errors / failed tests, 2 usage errors.\n");
+}
+
+fn help_topic(t: *u8) -> int {
+    if (t == null) { help_overview(); return 0; }
+    if (streq(t, "project") || streq(t, "kcs.toml")) {
+        put_out("The project file kcs.toml (found in the current directory or a parent; `kcs init` writes one)\n\n");
+        put_out("  [package]\n    name = \"hello\"            output name (default: the entry file's name)\n");
+        put_out("    version = \"0.1.0\"\n    entry = \"src/main.kc\"       the main source file (default: src/main.kc, then main.kc)\n");
+        put_out("    sources = [\"a.kc\", \"b.kc\"] several files that form one program (instead of entry)\n");
+        put_out("    kind = \"exe\"              exe | shared | object | flat\n");
+        put_out("    target = \"linux\"          any --target value, see `kcs targets`\n\n");
+        put_out("  [build]\n    include = [\"lib\"]         -I directories (relative to the project root)\n");
+        put_out("    define = [\"DEBUG=1\"]       -D macros\n    libs = [\"m\"]              -l libraries (shared libraries only)\n");
+        put_out("    warnings = [\"all\", \"shadow\"]   -W flags\n    werror = false            -Werror\n");
+        put_out("    opt = 2                   0, 1 (register-allocating optimizer) or 2\n    flags = [\"-mfma\"]         any other kcs option\n");
+        put_out("    out-dir = \"build\"         where outputs and the cache go\n\n");
+        put_out("  [profile.debug]   opt = 0, symbols = true      (the default profile)\n");
+        put_out("  [profile.release] opt = 1, symbols = false     (kcs build --release)\n");
+        put_out("    each profile also takes define = [...] and flags = [...]\n\n");
+        put_out("  [test]\n    dir = \"tests\"            where `kcs test` looks for test programs\n\n");
+        put_out("Unknown keys are reported with a suggestion (-Wproject).\n");
+        return 0;
+    }
+    if (streq(t, "dependencies") || streq(t, "deps") || streq(t, "lock") || streq(t, "registry")) {
+        put_out("Dependencies of a project: kcs.toml, kcs.lock, vendor/, [patch], a registry\n\n");
+        put_out("  [dependencies]                         (and [dev-dependencies], used by `kcs test`)\n");
+        put_out("    hal  = \"github.com/you/kc-hal@1.2.0\"     git: the tag v1.2.0 or 1.2.0 (a branch name or a 40-digit commit also work); host/path or any git URL\n");
+        put_out("    i2c  = \"1.0.0\"  or  \"i2c@1.0.0\"         the registry package (KCS_REGISTRY or [registry] url = \"...\")\n");
+        put_out("    dev  = { path = \"../dev\" }               a local directory (never published)\n");
+        put_out("    [dependencies.x] git = \"...\" / path = \"...\" / package = \"...\" / version = \"...\"   the same as a table\n");
+        put_out("  [patch]   name-or-repository = \"../local\"   replace a dependency by a local directory, for this project only\n\n");
+        put_out("  Every git/registry package is pinned in kcs.lock by its commit and by the SHA-256 of its files; a different content is refused.\n");
+        put_out("  Two requirements for one repository: the highest version wins. Sources, first match: [patch], vendor/, ~/.kcs/src, the network.\n");
+        put_out("  The build uses kcs.lock; `kcs fetch` (and add / remove / update / patch) re-resolve it. KCS_OFFLINE=1 never uses the network, KCS_LOCKED=1 / --locked fails if the lock would change.\n\n");
+        put_out("  kcs add <repo@version | name[@version]> [--name n] [--dev]     kcs add --path <dir>     kcs remove <name>     kcs update [name]\n");
+        put_out("  kcs fetch [--locked]    kcs vendor    kcs verify    kcs tree    kcs patch <name|repo> <dir> | --remove <name|repo>\n");
+        put_out("  kcs publish [--push] [--registry dir]   tag v<version>, check the package, add it to a directory registry (index/<name>, names.txt)\n");
+        put_out("  kcs search [term]    kcs yank name@version [--undo]    kcs hash <file|dir>    kcs get <url> [-o file]\n");
+        put_out("  Registry and `kcs get` downloads use the built-in HTTPS client (TLS 1.3); KCS_CA_FILE=<ca.pem> trusts a private CA instead of the system roots; KCS_USE_CURL=1 uses curl (proxies).\n");
+        put_out("  registry index line: <version> <git repository> <commit> <package hash>;  `yanked <version>` hides a version from new projects\n");
+        return 0;
+    }
+    if (streq(t, "packages") || streq(t, "install") || streq(t, "import")) {
+        put_out("Packages: one fixed store, every version side by side\n\n");
+        put_out("  kcs install [dir|repo@ver|name]  copy the package in dir (kcs.toml with [package] name + version), or fetch it from git / the registry, into the store; it becomes the default version\n");
+        put_out("  kcs install dir --no-default install it but keep the current default version\n");
+        put_out("  kcs use name@version         make an installed version the default\n");
+        put_out("  kcs uninstall name[@version] remove one version (or all of them)\n");
+        put_out("  kcs list                     the installed packages, * marks the default version\n");
+        put_out("  kcs paths                    where `import` looks, in order\n\n");
+        put_out("  store:  ~/.kcs/packages   (Windows: %LOCALAPPDATA%\\kcs\\packages;  KCS_HOME moves it)\n");
+        put_out("  layout: <store>/<name>/<version>/...   and   <store>/<name>/.current\n\n");
+        put_out("import \"x.kc\" is searched: next to the importing file, -I directories, KCS_PATH, the installed packages, then the standard library.\n");
+        put_out("  import \"i2c/i2c.kc\";        a file of the package i2c (default version)\n");
+        put_out("  import \"i2c.kc\" as bus;     the package's file named like the package; `as` keeps names from colliding\n");
+        return 0;
+    }
+    if (streq(t, "test")) {
+        put_out("kcs test [dir|file.kc|filter ...] [--release] [-q]\n\n");
+        put_out("Every .kc file that defines `fn main` in the test directory (default tests/, or [test] dir) is compiled and run\n");
+        put_out("in its own process. A test passes when main returns 0. Output is shown only for failures. Compile errors\n");
+        put_out("count as failures. Exit status 1 when anything failed.\n\n");
+        put_out("  fn main() -> int {\n      assert(2 + 2 == 4, \"math\");\n      return 0;\n  }\n\n");
+        put_out("Tests can import the project's sources: the directory of the entry file is on the import path.\n");
+        return 0;
+    }
+    if (streq(t, "run")) {
+        put_out("kcs run [file.kc ...] [options] [-- program arguments]\n\n");
+        put_out("Builds and runs. Without files the project is used. The exit status is the program's. The compiled program is cached under\n");
+        put_out("build/.kcs-cache (project) or ~/.cache/kcs, keyed by the sources, imports, options and the compiler, so an unchanged\n");
+        put_out("program starts without compiling. --no-cache compiles into a temporary file instead.\n");
+        return 0;
+    }
+    if (streq(t, "build")) {
+        put_out("kcs build [file.kc ...] [options]\n\n");
+        put_out("Without files: builds the project in the current directory or a parent (kcs.toml) into build/<profile>/<name>.\n");
+        put_out("With files: compiles them into one program named after the first file (prog.kc -> ./prog, prog.exe for Windows targets).\n");
+        put_out("-o picks another output. --release uses the release profile. Prints what it built, its size and the time it took.\n");
+        return 0;
+    }
+    if (streq(t, "check")) {
+        put_out("kcs check [file.kc ...]\n\nParses and type-checks without writing anything, with -Wall on (add -Wno-<name> to turn warnings off).\n");
+        put_out("Fast enough to run on every save: `kcs watch check`. -fdiagnostics-format=json gives machine-readable output for editors.\n");
+        return 0;
+    }
+    if (streq(t, "watch")) {
+        put_out("kcs watch [build|run|check|test] [options]\n\nRuns the command, then waits. When any source file it used (imports included) or kcs.toml changes, a running\n");
+        put_out("program is stopped and the command runs again. Default command: build. Stop with Ctrl-C. (Linux)\n");
+        return 0;
+    }
+    if (streq(t, "targets")) { return targets_cmd(); }
+    if (streq(t, "errors") || streq(t, "diagnostics")) {
+        put_out("Every compiler error carries a stable code like [KC0201]; `kcs explain KC0201` shows what it means, an example and how to fix it.\n");
+        put_out("Misspelled names, fields, options, commands and project keys get a `did you mean` line.\n\n");
+        put_out("  -fno-diagnostics-hints              hide the `= help:` lines\n");
+        put_out("  -fdiagnostics-format=json           one JSON object per line on stderr: kind, code, file, line, column, message, suggestion, hint\n");
+        put_out("  -fdiagnostics-color=auto|always|never\n  -w  -Wall  -Wextra  -Wshadow  -Werror  -W<name>  -Wno-<name>\n\n");
+        return explain_cmd(null);
+    }
+    if (streq(t, "optimize") || streq(t, "optimization")) {
+        put_out("-O0   no optimization: simplest code, best for debugging (-g adds a symbol table for gdb / objdump / nm)\n");
+        put_out("-O2   the default single-pass generator: folding, immediates, jump elision\n");
+        put_out("-O1   the register-allocating optimizer (x86-64 only): linear-scan registers, LEA / SIB / memory operands, cmov,\n");
+        put_out("      fused compare+branch, loop-invariant promotion, SSE2 loops.  -mavx2 -mfma  or  -march=native  enable AVX2 / FMA3\n");
+        put_out("      (kcs doctor shows what this CPU offers).  -fo1-report tells what happened to each function.\n");
+        put_out("kcs build --release picks -O1; the debug profile picks -O0 -g.\n");
+        return 0;
+    }
+    if (streq(t, "warnings")) {
+        put_out("-Wall      unused variables and functions       -Wextra    -Wall plus unused parameters\n");
+        put_out("-Wshadow   a declaration hides another          -Werror    warnings become errors (nothing is written)\n");
+        put_out("-W<name> / -Wno-<name> switch one warning: unused-variable unused-function unused-parameter shadow\n");
+        put_out("-w         silence all warnings                 `kcs check` runs with -Wall\n");
+        return 0;
+    }
+    let m = cat3("no help topic '", t, "'");
+    let sg = closest_command(t);
+    put_err("kcs: error: "); put_err(m); put_err("\n");
+    if (sg != null) { put_err("     = help: did you mean '"); put_err(sg); put_err("'?\n"); }
+    put_err("     = help: topics: build run check test watch project targets errors optimize warnings packages dependencies\n");
+    return 2;
+}
+
+fn targets_cmd() -> int {
+    put_out("Targets (kcs --target=<name>, or a triple). Code generation is native: no assembler, no linker.\n\n");
+    put_out("  name           triple                  produces                                      notes\n");
+    put_out("  linux          x86_64-linux-gnu        executable, .o, .so                           default on Linux; static, no libc\n");
+    put_out("  windows        x86_64-w64-mingw32      .exe, .dll                                    msvcrt.dll / kernel32.dll imports\n");
+    put_out("  macos          x86_64-apple-darwin     Mach-O executable, .dylib                     written, never run on a real Mac\n");
+    put_out("  flat           x86_64-unknown-elf      flat binary (--base --stack --entry kmain)    kernels, boot loaders\n");
+    put_out("  riscv32        riscv32-unknown-elf     .bin .hex .elf  (-march=rv32im[a][f])         microcontrollers: ESP32-C3, GD32V, CH32V\n");
+    put_out("  riscv64        riscv64-linux-gnu       static ELF executable                         Linux boards\n");
+    put_out("  riscv64-elf    riscv64-unknown-elf     .bin .hex .elf                                64-bit bare metal\n");
+    put_out("  aarch64        aarch64-linux-gnu       static ELF executable                         Raspberry Pi OS\n");
+    put_out("  aarch64-elf    aarch64-unknown-elf     .bin (kernel8.img) .hex .elf                  Raspberry Pi bare metal (EL1)\n\n");
+    put_out("Host: "); put_out(triple(host_target())); put_out("\n");
+    put_out("Output kind follows the target, -c (object) and -shared; the extension of -o decides when nothing else does.\n");
+    return 0;
+}
+
+// ------------------------------------------------------------------ doctor
+fn doc_line(tag: *u8, text: *u8) {
+    put_out("  ["); put_out(tag); put_out("] "); put_out(text); put_out("\n");
+}
+
+fn doctor_cmd() -> int {
+    var warns = 0;
+    put_out("kcs doctor\n\n");
+    doc_line("ok", cat4("kcs ", kcs_version, ", host ", triple(host_target())));
+    let me = read_link_self();
+    if (me != null) { doc_line("ok", cat2("compiler binary: ", me)); }
+    if (file_stat("/proc/self/exe") == 0) { doc_line("ok", cat3("compiler size: ", fmt_size(fs_size), " (self-hosted: kcs compiles itself)")); }
+    if (is_tty(1)) { doc_line("ok", "standard output is a terminal"); } else { doc_line("info", "standard output is not a terminal (colour off)"); }
+    if (env_get("NO_COLOR") != null) { doc_line("info", "NO_COLOR is set: diagnostics are not coloured"); }
+    if (env_get("KCS_FLAGS") != null) { doc_line("info", cat2("KCS_FLAGS = ", env_get("KCS_FLAGS"))); }
+    if (find_project()) {
+        cfg_load_names();
+        doc_line("ok", cat4("project '", cli_name, "' found: ", cfg_file));
+    } else { doc_line("info", "no kcs.toml here or in a parent directory (kcs init creates one)"); }
+    let tmp = tmp_dir();
+    if (dir_writable(tmp)) { doc_line("ok", cat2("temporary directory is writable: ", tmp)); }
+    else { doc_line("warn", cat2("temporary directory is not writable: ", tmp)); warns++; }
+    let cd = cache_dir();
+    if (cd != null) {
+        mkdir_p(cd);
+        if (dir_writable(cd)) { doc_line("ok", cat2("build cache: ", cd)); }
+        else { doc_line("warn", cat2("build cache is not writable: ", cd)); warns++; }
+    }
+    let fma = host_has_fma();
+    let avx = host_has_avx2();
+    doc_line("info", cat4("CPU: FMA3 ", fma != 0 ? "yes" : "no", ", AVX2 ", avx != 0 ? "yes" : "no"));
+    if (fma != 0 || avx != 0) { doc_line("info", "kcs -O1 -march=native uses them (binaries then need this CPU or newer)"); }
+    var names = "gcc ld objdump nm gdb qemu-system-riscv32 qemu-system-riscv64 qemu-system-aarch64 wine";
+    var why = "link .o files; link programs; disassemble output; list symbols; debug programs; run riscv32 images; run riscv64 images; run aarch64 images; run Windows output";
+    var i = 0;
+    var wi = 0;
+    while (names[i] != 0) {
+        var j = i;
+        while (names[j] != 0 && names[j] != ' ') { j++; }
+        let nb = buf_new();
+        put_bytes(nb, names + i, j - i); put8(nb, 0);
+        var wj = wi;
+        while (why[wj] != 0 && why[wj] != ';') { wj++; }
+        let wb = buf_new();
+        put_bytes(wb, why + wi, wj - wi); put8(wb, 0);
+        let w = which(nb->p);
+        if (w != null) { doc_line("ok", cat3(nb->p, " found: ", wb->p)); }
+        else { doc_line("info", cat4(nb->p, " not found (optional: ", wb->p, ")")); }
+        while (names[j] == ' ') { j++; }
+        i = j;
+        wi = wj;
+        while (why[wi] == ';' || why[wi] == ' ') { wi++; }
+    }
+    put_out("\n");
+    if (warns == 0) { put_out("Nothing to fix.\n"); return 0; }
+    put_out(int_str(warns)); put_out(" problem(s) found.\n");
+    return 1;
+}
+
+// ------------------------------------------------------------------ init / new / clean
+fn valid_name(s: *u8) -> bool {
+    if (s[0] == 0) { return false; }
+    var i = 0;
+    while (s[i] != 0) {
+        let c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) { return false; }
+        i++;
+    }
+    return true;
+}
+
+fn write_text(path: *u8, text: *u8) -> bool {
+    if (file_exists(path)) { put_out("  skipped "); put_out(path); put_out(" (exists)\n"); return true; }
+    let b = buf_new();
+    put_str(b, text);
+    if (!write_file(path, b, 420)) { put_err("kcs: error: cannot write "); put_err(path); put_err("\n"); return false; }
+    put_out("  created "); put_out(path); put_out("\n");
+    return true;
+}
+
+fn init_here(name: *u8) -> int {
+    if (file_exists("kcs.toml")) { put_err("kcs: error: this directory is already a kcs project (kcs.toml exists)\n"); return 1; }
+    if (!valid_name(name)) { put_err("kcs: error: '"); put_err(name); put_err("' is not a valid project name (use letters, digits, - and _)\n"); return 1; }
+    mkdir_p("src");
+    mkdir_p("tests");
+    let toml = buf_new();
+    put_str(toml, "# kcs project file -- `kcs help project` lists every key\n[package]\nname = \"");
+    put_str(toml, name);
+    put_str(toml, "\"\nversion = \"0.1.0\"\nentry = \"src/main.kc\"\nkind = \"exe\"          # exe | shared | object | flat\n# target = \"linux\"    # see `kcs targets`\n\n");
+    put_str(toml, "[build]\nwarnings = [\"all\"]\n# include = [\"lib\"]\n# define = [\"DEBUG=1\"]\n\n[profile.debug]\nopt = 0\nsymbols = true\n\n[profile.release]\nopt = 1\nsymbols = false\n");
+    put8(toml, 0);
+    if (!write_text("kcs.toml", toml->p)) { return 1; }
+    let main_src = cat3("// ", name, " -- created by `kcs init`.  kcs run | kcs build --release | kcs test\n\nfn main() -> int {\n    println(\"Hello from KingCobra!\");\n    return 0;\n}\n");
+    if (!write_text("src/main.kc", main_src)) { return 1; }
+    if (!write_text("tests/smoke.kc", "// a test is a program whose main returns 0 when everything is fine:  kcs test\n\nfn main() -> int {\n    assert(1 + 1 == 2, \"arithmetic works\");\n    return 0;\n}\n")) { return 1; }
+    if (!write_text(".gitignore", "build/\n")) { return 1; }
+    put_out("\nProject '"); put_out(name); put_out("' is ready: try `kcs run`, `kcs test` or `kcs watch run`.\n");
+    return 0;
+}
+
+fn init_cmd(argc: int, argv: **u8) -> int {
+    var name: *u8 = null;
+    for (i in 2..argc) { if (argv[i][0] != '-') { name = argv[i]; } }
+    if (name == null) { name = cwd_name(); }
+    return init_here(name);
+}
+
+fn new_cmd(argc: int, argv: **u8) -> int {
+    var name: *u8 = null;
+    for (i in 2..argc) { if (argv[i][0] != '-') { name = argv[i]; } }
+    if (name == null) { put_err("kcs: error: `kcs new` needs a project name:  kcs new hello\n"); return 2; }
+    if (!valid_name(name)) { put_err("kcs: error: '"); put_err(name); put_err("' is not a valid project name (use letters, digits, - and _)\n"); return 1; }
+    if (file_exists(name)) { put_err("kcs: error: '"); put_err(name); put_err("' already exists\n"); return 1; }
+    mkdir_p(name);
+#ifndef __WINDOWS__
+    if (os_chdir(name) < 0) { put_err("kcs: error: cannot enter the new directory\n"); return 1; }
+#else
+    if (sx32(_chdir(name)) != 0) { put_err("kcs: error: cannot enter the new directory\n"); return 1; }
+#endif
+    put_out("Creating project '"); put_out(name); put_out("'\n");
+    return init_here(name);
+}
+
+fn clean_cmd() -> int {
+    if (!find_project()) { put_err("kcs: error: no kcs.toml here or in a parent directory, nothing to clean\n"); return 1; }
+    let outdir = cfg_get_or("build.out-dir", "build");
+    if (outdir[0] == '/' || str_contains(outdir, "..")) { die_at(cfg_file, 1, 1, "build.out-dir must be a relative path inside the project"); }
+    let dir = cat2(cli_root, outdir);
+    if (!is_dir(dir)) { put_out("Nothing to clean ("); put_out(dir); put_out(" does not exist)\n"); return 0; }
+    rm_files = 0; rm_bytes = 0;
+    rm_rf(dir, 0);
+    put_out("Removed "); put_out(int_str(rm_files)); put_out(" files ("); put_out(fmt_size(rm_bytes)); put_out(") from "); put_out(dir); put_out("\n");
+    return 0;
+}
+
+// ------------------------------------------------------------------ shell completions
+fn comp_words(s: *u8, prefix: *u8, suffix: *u8) {
+    var i = 0;
+    while (s[i] != 0) {
+        var j = i;
+        while (s[j] != 0 && s[j] != ' ') { j++; }
+        put_out(prefix);
+        let b = buf_new();
+        put_bytes(b, s + i, j - i); put8(b, 0);
+        put_out(b->p);
+        put_out(suffix);
+        while (s[j] == ' ') { j++; }
+        i = j;
+    }
+}
+
+var target_words: *u8 = "linux windows macos flat riscv32 riscv64 riscv64-elf aarch64 aarch64-elf x86_64-linux-gnu x86_64-w64-mingw32 x86_64-apple-darwin x86_64-unknown-elf";
+
+fn completions_cmd(shell: *u8) -> int {
+    if (shell == null) { put_err("kcs: error: which shell?  kcs completions bash | zsh | fish\n"); return 2; }
+    if (streq(shell, "bash")) {
+        put_out("# bash completion for kcs  (kcs completions bash > /etc/bash_completion.d/kcs, or: eval \"$(kcs completions bash)\")\n_kcs() {\n    local cur prev opts cmds\n    cur=\"${COMP_WORDS[COMP_CWORD]}\"; prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n    cmds=\"");
+        comp_words(cmd_names, "", " ");
+        put_out("\"\n    opts=\"--help --version --release --quiet --no-cache -q ");
+        comp_words(known_opts, "", " ");
+        put_out("\"\n    case \"$prev\" in\n        -o|-MF) COMPREPLY=( $(compgen -f -- \"$cur\") ); return;;\n        -I|-L) COMPREPLY=( $(compgen -d -- \"$cur\") ); return;;\n        --target) COMPREPLY=( $(compgen -W \"");
+        comp_words(target_words, "", " ");
+        put_out("\" -- \"$cur\") ); return;;\n        help) COMPREPLY=( $(compgen -W \"build run check test watch project targets errors optimize warnings\" -- \"$cur\") ); return;;\n        completions) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return;;\n        watch) COMPREPLY=( $(compgen -W \"build run check test\" -- \"$cur\") ); return;;\n    esac\n    case \"$cur\" in\n        --target=*) COMPREPLY=( $(compgen -W \"");
+        comp_words(target_words, "", " ");
+        put_out("\" -P \"--target=\" -- \"${cur#--target=}\") ); return;;\n        -*) COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") ); return;;\n    esac\n    if [ \"$COMP_CWORD\" -eq 1 ]; then COMPREPLY=( $(compgen -W \"$cmds\" -- \"$cur\") $(compgen -f -X '!*.kc' -- \"$cur\") ); return; fi\n    COMPREPLY=( $(compgen -f -X '!*.kc' -- \"$cur\") $(compgen -d -- \"$cur\") )\n}\ncomplete -o filenames -F _kcs kcs\n");
+        return 0;
+    }
+    if (streq(shell, "zsh")) {
+        put_out("#compdef kcs\n# zsh completion for kcs  (kcs completions zsh > ~/.zfunc/_kcs)\n_kcs() {\n    local -a cmds opts targets\n    cmds=(\n");
+        put_out("        'build:compile the project or files' 'run:build and run' 'check:type-check only' 'test:run the test programs' 'watch:repeat on file changes'\n");
+        put_out("        'init:create a project here' 'new:create a project directory' 'clean:delete build output' 'doctor:check the environment'\n");
+        put_out("        'targets:list targets' 'explain:explain an error code' 'help:help on a topic' 'completions:shell completion script' 'version:print the version'\n    )\n    opts=(--help --version --release --quiet --no-cache ");
+        comp_words(known_opts, "", " ");
+        put_out(")\n    targets=(");
+        comp_words(target_words, "", " ");
+        put_out(")\n    case \"$words[CURRENT-1]\" in\n        --target) _values 'target' $targets; return;;\n        completions) _values 'shell' bash zsh fish; return;;\n        help) _values 'topic' build run check test watch project targets errors optimize warnings; return;;\n        watch) _values 'command' build run check test; return;;\n    esac\n    if (( CURRENT == 2 )); then _describe -t commands 'kcs command' cmds; fi\n    case \"$words[CURRENT]\" in\n        -*) _describe -t options 'option' opts;;\n        *) _files -g '*.kc';;\n    esac\n}\n_kcs \"$@\"\n");
+        return 0;
+    }
+    if (streq(shell, "fish")) {
+        put_out("# fish completion for kcs  (kcs completions fish > ~/.config/fish/completions/kcs.fish)\ncomplete -c kcs -f\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'build' -d 'compile the project or files'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'run' -d 'build and run'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'check' -d 'type-check only'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'test' -d 'run the test programs'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'watch' -d 'repeat on file changes'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'init' -d 'create a project here'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'new' -d 'create a project directory'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'clean' -d 'delete build output'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'doctor' -d 'check the environment'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'targets' -d 'list targets'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'explain' -d 'explain an error code'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'help' -d 'help on a topic'\n");
+        put_out("complete -c kcs -n '__fish_use_subcommand' -a 'completions' -d 'shell completion script'\ncomplete -c kcs -n '__fish_use_subcommand' -a 'version' -d 'print the version'\n");
+        put_out("complete -c kcs -n '__fish_seen_subcommand_from help' -a 'build run check test watch project targets errors optimize warnings'\n");
+        put_out("complete -c kcs -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'\ncomplete -c kcs -n '__fish_seen_subcommand_from watch' -a 'build run check test'\n");
+        put_out("complete -c kcs -l release -d 'optimized profile'\ncomplete -c kcs -l quiet -s q -d 'no progress lines'\ncomplete -c kcs -l no-cache -d 'always compile'\ncomplete -c kcs -l target -x -a '");
+        comp_words(target_words, "", " ");
+        put_out("' -d 'target'\n");
+        var i = 0;
+        let k = known_opts;
+        while (k[i] != 0) {
+            var j = i;
+            while (k[j] != 0 && k[j] != ' ') { j++; }
+            let b = buf_new();
+            put_bytes(b, k + i, j - i); put8(b, 0);
+            let o = b->p;
+            let n = slen(o);
+            var needs_arg = false;
+            if (o[n - 1] == '=') { o[n - 1] = 0; needs_arg = true; }
+            if (o[0] == '-' && o[1] == '-' && o[2] != 0 && !streq(o + 2, "target")) { put_out("complete -c kcs -l "); put_out(o + 2); if (needs_arg) { put_out(" -r"); } put_out("\n"); }
+            else if (o[0] == '-' && o[1] != '-' && o[2] != 0) { put_out("complete -c kcs -o "); put_out(o + 1); if (needs_arg) { put_out(" -r"); } put_out("\n"); }
+            else if (o[0] == '-' && o[1] != '-' && o[1] != 0 && o[2] == 0) { put_out("complete -c kcs -s "); put_out(o + 1); put_out("\n"); }
+            while (k[j] == ' ') { j++; }
+            i = j;
+        }
+        return 0;
+    }
+    put_err("kcs: error: unknown shell '"); put_err(shell); put_err("' (bash, zsh or fish)\n");
+    return 2;
+}
+
+// ------------------------------------------------------------------ build cache
+fn cache_dir() -> *u8 {
+    let e = env_get("KCS_CACHE_DIR");
+    if (e != null && e[0] != 0) { return e; }
+    if (cfg_file != null) {
+        let outdir = cfg_get_or("build.out-dir", "build");
+        if (outdir[0] == '/' || str_contains(outdir, "..")) { die_at(cfg_file, 1, 1, "build.out-dir must be a relative path inside the project"); }
+        return cat4(cli_root, outdir, "/", ".kcs-cache");
+    }
+#ifdef __WINDOWS__
+    let la = env_get("LOCALAPPDATA");
+    if (la != null && la[0] != 0) { return cat2(la, "/kcs-cache"); }
+    return cat2(tmp_dir(), "/kcs-cache");
+#endif
+    let x = env_get("XDG_CACHE_HOME");
+    if (x != null && x[0] != 0) { return cat2(x, "/kcs"); }
+    let h = env_get("HOME");
+    if (h != null && h[0] != 0) { return cat2(h, "/.cache/kcs"); }
+    return "/tmp/kcs-cache";
+}
+
+fn fnv_bytes(h: int, p: *u8, n: int) -> int {
+    var x = h;
+    for (i in 0..n) { x = (x ^ (p[i] as int)) * 0x100000001b3; }
+    return x;
+}
+
+fn fnv_str(h: int, s: *u8) -> int { return fnv_bytes(h, s, slen(s) + 1); }
+
+fn fnv_int(h: int, v: int) -> int {
+    var x = h;
+    for (i in 0..8) { x = (x ^ ((v >>> (i * 8)) & 255)) * 0x100000001b3; }
+    return x;
+}
+
+fn hex16(h: int) -> *u8 {
+    let b = buf_new();
+    var i = 15;
+    while (i >= 0) { put8(b, "0123456789abcdef"[(h >>> (i * 4)) & 15]); i--; }
+    put8(b, 0);
+    return b->p;
+}
+
+/// the cache key of the program that was just parsed: compiler build, options (not -o), every source and import file
+fn cache_key() -> *u8 {
+    var h = 0x4bf29ce484222325;
+    h = fnv_str(h, kcs_version);
+    if (file_stat("/proc/self/exe") == 0) { h = fnv_int(h, fs_size); h = fnv_int(h, fs_mtime); }
+    var i = 0;
+    while (i < nav) {
+        let a = av[i] as *u8;
+        if (streq(a, "-o") || streq(a, "-MF") || streq(a, "-MT")) { i = i + 2; continue; }
+        if (starts_with(a, "-o") || streq(a, "-v") || streq(a, "-q") || streq(a, "--quiet") || streq(a, "--cache") || streq(a, "--no-cache") || streq(a, "-ftime-report") || starts_with(a, "--emit-deps=")) { i++; continue; }
+        h = fnv_str(h, a);
+        i++;
+    }
+    for (k in 0..n_deps) {
+        let d = dep_files[k] as *u8;
+        h = fnv_str(h, d);
+        let f = read_file(d);
+        if (f != null) { h = fnv_bytes(h, f->p, f->len); }
+    }
+    return hex16(h);
+}
+
+/// copy a file (cache <-> output); the mode is kept
+fn copy_file(src: *u8, dst: *u8) -> bool {
+    let f = read_file(src);
+    if (f == null) { return false; }
+    var mode = 493;
+    if (file_stat(src) == 0 && fs_mode != 0) { mode = fs_mode; }
+    return write_file(dst, f, mode);
+}
+
+/// keep the cache small: remove the oldest entries beyond 64
+fn cache_prune(dir: *u8) {
+    let n = list_dir(dir);
+    if (n <= 64) { return; }
+    let names = alloc(n * 8 + 8) as *int;
+    let times = alloc(n * 8 + 8) as *int;
+    for (i in 0..n) { names[i] = ls_names[i]; if (file_stat(cat3(dir, "/", ls_names[i] as *u8)) == 0) { times[i] = fs_mtime; } else { times[i] = 0; } }
+    var excess = n - 64;
+    while (excess > 0) {
+        var oldest = -1;
+        for (i in 0..n) { if (names[i] != 0 && (oldest < 0 || times[i] < times[oldest])) { oldest = i; } }
+        if (oldest < 0) { break; }
+        unlink_file(cat3(dir, "/", names[oldest] as *u8));
+        names[oldest] = 0;
+        excess--;
+    }
+}
+
+/// --emit-deps=<file>: append the files this build read (used by `kcs watch`)
+fn emit_deps() {
+    if (cli_emit_deps == null) { return; }
+    let b = buf_new();
+    for (i in 0..n_deps) { put_str(b, dep_files[i] as *u8); put8(b, '\n'); }
+    if (cfg_file != null) { put_str(b, cfg_file); put8(b, '\n'); }
+#ifndef __WINDOWS__
+    let fd = syscall(SYS_OPEN, cli_emit_deps, OS_O_WCA, 420);          // O_WRONLY | O_CREAT | O_APPEND
+    if (fd >= 0) { sys_write(fd, b->p, b->len); sys_close(fd); }
+#else
+    let fd = sx32(_open(cli_emit_deps, 0x8109, 0x180));              // O_WRONLY | O_CREAT | O_APPEND | O_BINARY
+    if (fd >= 0) { sys_write(fd, b->p, b->len); sys_close(fd); }
+#endif
+}
+
+// ------------------------------------------------------------------ kcs test
+var tf_path: int[256];
+var tf_n: int;
+var tf_filter: *u8;
+
+fn test_candidate(path: *u8) -> bool {
+    let f = read_file(path);
+    if (f == null) { return false; }
+    return str_contains(f->p, "fn main");
+}
+
+fn add_test_file(path: *u8) {
+    if (tf_n >= 256) { return; }
+    if (tf_filter != null && !str_contains(path, tf_filter)) { return; }
+    for (i in 0..tf_n) { if (streq(tf_path[i] as *u8, path)) { return; } }
+    tf_path[tf_n] = path as int; tf_n++;
+}
+
+fn add_test_dir(dir: *u8) {
+    let n = list_dir(dir);
+    if (n < 0) { return; }
+    let names = alloc(n * 8 + 8) as *int;
+    for (i in 0..n) { names[i] = ls_names[i]; }
+    for (i in 0..n) {
+        let nm = names[i] as *u8;
+        if (!ends_with(nm, ".kc")) { continue; }
+        let p = cat3(dir, "/", nm);
+        if (test_candidate(p)) { add_test_file(p); }
+    }
+}
+
+fn print_tail(path: *u8, limit: int) {
+    let f = read_file(path);
+    if (f == null || f->len == 0) { return; }
+    var start = 0;
+    if (f->len > limit) { start = f->len - limit; put_out("    ...\n"); }
+    var bol = true;
+    for (i in start..f->len) {
+        if (bol) { put_out("    | "); bol = false; }
+        var one: u8[2]; one[0] = f->p[i]; one[1] = 0;
+        put_out(&one[0]);
+        if (f->p[i] == '\n') { bol = true; }
+    }
+    if (!bol) { put_out("\n"); }
+}
+
+/// Runs in the parent: forks one child per test. A child returns -1 (and is set up to compile and run its test through the
+/// normal driver); the parent returns the exit status once all tests have run.
+fn cmd_test(argc: int, argv: **u8) -> int {
+    var opts: int[64];
+    var n_opts = 0;
+    var targets: int[64];
+    var n_targets = 0;
+    var i = 2;
+    while (i < argc) {
+        let a = argv[i];
+        if (streq(a, "--release")) { cli_release = 1; }
+        else if (streq(a, "-q") || streq(a, "--quiet")) { cli_quiet = 1; }
+        else if (a[0] == '-') { if (n_opts < 64) { opts[n_opts] = a as int; n_opts++; } }
+        else if (n_targets < 64) { targets[n_targets] = a as int; n_targets++; }
+        i++;
+    }
+    cli_profile = cli_release != 0 ? "release" : "debug";
+    let have_project = find_project();
+    if (have_project) { cfg_load_names(); cli_project = 1; }
+    var dir = "tests";
+    if (have_project) { dir = cat2(cli_root, cfg_get_or("test.dir", "tests")); }
+    if (!have_project && n_targets == 0 && !is_dir(dir)) {
+        put_err("kcs: error: no tests found: there is no kcs.toml and no tests/ directory here\n     = help: `kcs init` creates a project with tests/smoke.kc; or name test files:  kcs test t1.kc t2.kc\n");
+        return 1;
+    }
+    for (k in 0..n_targets) {
+        let t = targets[k] as *u8;
+        if (ends_with(t, ".kc")) { add_test_file(t); }
+        else if (is_dir(t)) { add_test_dir(t); }
+        else { tf_filter = t; }
+    }
+    if (n_targets == 0 || tf_filter != null) { if (is_dir(dir)) { add_test_dir(dir); } }
+    if (tf_n == 0) {
+        put_out("no tests found in "); put_out(dir); put_out("/ (a test is a .kc file with `fn main() -> int` that returns 0; see `kcs help test`)\n");
+        return 0;
+    }
+    let tmp = tmp_dir();
+    let pid0 = sys_getpid();
+    var passed = 0;
+    var failed = 0;
+    let t_all = now_us();
+    if (cli_quiet == 0) { put_out("running "); put_out(int_str(tf_n)); put_out(tf_n == 1 ? " test" : " tests"); put_out(" ("); put_out(cli_profile); put_out(" profile)\n"); }
+    let failed_names = alloc(8 * 256) as *int;
+    let self_exe = read_link_self();
+#ifdef __WINDOWS__
+    if (self_exe == null) { die("cannot find the kcs executable to restart it"); }
+#endif
+    for (t in 0..tf_n) {
+        let path = tf_path[t] as *u8;
+        let tag = cat3(tmp, "/kcs-test-", cat3(int_str(pid0), "-", int_str(t)));
+        let outf = cat2(tag, ".out");
+        let binf = cat3(tag, "-bin", tmp_ext());
+        let t0 = now_us();
+        var code = 0;
+#ifdef __WINDOWS__
+        // no fork here: start kcs again as `kcs --kcs-test-child <project> <release> <test> <binary> <options...>`
+        let cb = buf_new();
+        put_str(cb, win_quote(self_exe)); put_str(cb, " --kcs-test-child ");
+        put_str(cb, have_project ? "1" : "0"); put_str(cb, cli_release != 0 ? " 1 " : " 0 ");
+        put_str(cb, win_quote(path)); put8(cb, ' '); put_str(cb, win_quote(binf));
+        for (k in 0..n_opts) { put8(cb, ' '); put_str(cb, win_quote(opts[k] as *u8)); }
+        put8(cb, 0);
+        let ph = win_spawn(cb->p, outf);
+        if (ph == 0) { die("cannot start a process"); }
+        code = win_finish(ph);
+#else
+        let pid = os_fork();
+        if (pid < 0) { die("cannot start a process (fork failed)"); }
+        if (pid == 0) {
+            // the child: capture all output, then continue as `kcs run path -o binf` through the normal driver
+            let fd = syscall(SYS_OPEN, outf, OS_O_WCT, 420);
+            if (fd >= 0) { os_dup2(fd, 1); os_dup2(fd, 2); }
+            cli_cmd = CMD_RUN; cli_run = 1; cli_quiet = 1; cli_exit_err = 125; cli_cache = 0;
+            if (have_project) { cfg_push_flags(cli_release); push_arg("-I"); push_arg(cfg_entry_dir()); }
+            else if (cli_release != 0) { push_arg("-O1"); }
+            cli_n_rest = 0;
+            rest_add(path);
+            for (k in 0..n_opts) { rest_add(opts[k] as *u8); }
+            rest_add("-o"); rest_add(binf);
+            return -1;
+        }
+        var st: int[2];
+        os_wait4(pid, &st[0], 0);
+        let s = st[0];
+        if ((s & 127) == 0) { code = (s >> 8) & 255; } else { code = 128 + (s & 127); }
+#endif
+        let dt = now_us() - t0;
+        put_out("test "); put_out(path); put_out(" ... ");
+        if (code == 0) { put_out("ok ("); put_out(fmt_us(dt)); put_out(")\n"); passed++; }
+        else {
+            put_out("FAILED ("); put_out(code == 125 ? "compile error" : cat2("exit ", int_str(code))); put_out(")\n");
+            print_tail(outf, 3000);
+            failed_names[failed] = path as int;
+            failed++;
+        }
+        unlink_file(outf); unlink_file(binf);
+    }
+    put_out("\ntest result: "); put_out(failed == 0 ? "ok" : "FAILED"); put_out(". ");
+    put_out(int_str(passed)); put_out(" passed; "); put_out(int_str(failed)); put_out(" failed; finished in "); put_out(fmt_us(now_us() - t_all)); put_out("\n");
+    if (failed != 0) {
+        put_out("failures:\n");
+        for (k in 0..failed) { put_out("    "); put_out(failed_names[k] as *u8); put_out("\n"); }
+        return 1;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ kcs watch
+var w_path: int[512];
+var w_time: int[512];
+var w_n: int;
+
+fn watch_add(path: *u8) {
+    if (path[0] == 0) { return; }
+    for (i in 0..w_n) { if (streq(w_path[i] as *u8, path)) { return; } }
+    if (w_n >= 512) { return; }
+    w_path[w_n] = str_dup(path) as int;
+    w_time[w_n] = file_stat(path) == 0 ? fs_mtime : 0;
+    w_n++;
+}
+
+fn watch_add_dir_kc(dir: *u8) {
+    let n = list_dir(dir);
+    if (n < 0) { return; }
+    let names = alloc(n * 8 + 8) as *int;
+    for (i in 0..n) { names[i] = ls_names[i]; }
+    for (i in 0..n) { if (ends_with(names[i] as *u8, ".kc")) { watch_add(cat3(dir, "/", names[i] as *u8)); } }
+}
+
+fn watch_read_deps(depf: *u8) {
+    let f = read_file(depf);
+    if (f == null) { return; }
+    var i = 0;
+    while (i < f->len) {
+        var j = i;
+        while (j < f->len && f->p[j] != '\n') { j++; }
+        if (j > i) {
+            let b = buf_new();
+            put_bytes(b, f->p + i, j - i); put8(b, 0);
+            watch_add(b->p);
+        }
+        i = j + 1;
+    }
+}
+
+/// the first watched file whose modification time changed, or null
+fn watch_changed() -> *u8 {
+    for (i in 0..w_n) {
+        let p = w_path[i] as *u8;
+        let t = file_stat(p) == 0 ? fs_mtime : 0;
+        if (t != w_time[i]) { w_time[i] = t; return p; }
+    }
+    return null;
+}
+
+fn cmd_watch(argc: int, argv: **u8) -> int {
+    var sub = "build";
+    var first = 2;
+    if (argc > 2 && is_command(argv[2]) && !streq(argv[2], "watch")) {
+        sub = argv[2]; first = 3;
+        if (!(streq(sub, "build") || streq(sub, "run") || streq(sub, "check") || streq(sub, "test"))) {
+            put_err("kcs: error: `kcs watch` repeats build, run, check or test (not '"); put_err(sub); put_err("')\n");
+            return 2;
+        }
+    }
+    let tmp = tmp_dir();
+    let depf = cat3(tmp, "/kcs-watch-", cat2(int_str(sys_getpid()), ".deps"));
+    let self = read_link_self();
+    if (self == null) { die("cannot find the kcs executable to restart it"); }
+    // the command line of the child: kcs <sub> <args> --emit-deps=<file>
+    let cargv = alloc(8 * (argc + 4)) as *int;
+    var nc = 0;
+    cargv[nc] = "kcs" as int; nc++;
+    cargv[nc] = sub as int; nc++;
+    for (i in first..argc) {
+        cargv[nc] = argv[i] as int; nc++;
+        if (ends_with(argv[i], ".kc")) { watch_add(argv[i]); }
+    }
+    cargv[nc] = cat2("--emit-deps=", depf) as int; nc++;
+    cargv[nc] = 0;
+    var round = 0;
+    while (true) {
+        unlink_file(depf);
+        round++;
+        if (cfg_file != null || file_exists("kcs.toml")) { watch_add("kcs.toml"); }
+        let t0 = now_us();
+        status_line("Watching", cat3("kcs ", sub, round == 1 ? "" : cat3(" (run ", int_str(round), ")")));
+#ifdef __WINDOWS__
+        let wb = buf_new();
+        put_str(wb, win_quote(self));
+        for (i in 1..nc) { put8(wb, ' '); put_str(wb, win_quote(cargv[i] as *u8)); }
+        put8(wb, 0);
+        let pid = win_spawn(wb->p, null);
+        if (pid == 0) { die("cannot start a process"); }
+#else
+        let pid = os_fork();
+        if (pid < 0) { die("cannot start a process (fork failed)"); }
+        if (pid == 0) {
+            os_setpgid();                                              // own process group: killed as a whole
+#ifndef __MACOS__
+            syscall(157, 1, 15);                                       // prctl(PR_SET_PDEATHSIG, SIGTERM): no orphans when we die
+#endif
+            os_execve(self, cargv, g_envp);
+            syscall(SYS_EXIT, 127);
+        }
+#endif
+        var announced = false;
+        var seeded = false;
+        var running = true;
+        var changed: *u8 = null;
+        while (changed == null) {
+            if (running) {
+                var fin = false;
+                var code = 0;
+#ifdef __WINDOWS__
+                if ((WaitForSingleObject(pid, 0) & 0xFFFFFFFF) == 0) { fin = true; code = win_code(pid); CloseHandle(pid); }
+#else
+                var st: int[2];
+                let r = os_wait4(pid, &st[0], 1);                     // WNOHANG
+                if (r == pid) {
+                    fin = true;
+                    let s = st[0];
+                    code = (s & 127) == 0 ? ((s >> 8) & 255) : 128 + (s & 127);
+                }
+#endif
+                if (fin) {
+                    running = false;
+                    watch_read_deps(depf);
+                    if (w_n < 2 && !seeded) { seeded = true; watch_add_dir_kc("."); watch_add_dir_kc("src"); watch_add_dir_kc("tests"); }
+                    put_err(code == 0 ? "kcs watch: finished in " : "kcs watch: failed (status ");
+                    if (code == 0) { put_err(fmt_us(now_us() - t0)); } else { put_err_int(code); put_err(")"); }
+                    put_err(". Waiting for changes (Ctrl-C to stop)\n");
+                    announced = true;
+                } else { watch_read_deps(depf); }
+            }
+#ifdef __WINDOWS__
+            Sleep(200);
+#else
+            os_msleep(200);
+#endif
+            changed = watch_changed();
+        }
+        if (running) {
+#ifdef __WINDOWS__
+            TerminateProcess(pid, 1);
+            WaitForSingleObject(pid, 0xFFFFFFFF);
+            CloseHandle(pid);
+#else
+            os_kill(0 - pid, 15);                                     // kill(-pgid, SIGTERM)
+            var st2: int[2];
+            os_wait4(pid, &st2[0], 0);
+#endif
+        }
+        status_line("Changed", changed);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ the dispatcher
+var cli_rest: int[512];
+var cli_n_rest: int;
+
+fn rest_add(s: *u8) {
+    if (cli_n_rest >= 512) { die("too many command-line arguments"); }
+    cli_rest[cli_n_rest] = s as int;
+    cli_n_rest++;
+}
+
+fn usage_error(msg: *u8, hint: *u8) -> int {
+    put_err("kcs: error: "); put_err(msg); put_err("\n");
+    if (hint != null) { put_err("     = help: "); put_err(hint); put_err("\n"); }
+    return 2;
+}
+
+/// the process `kcs test` starts for one test where there is no fork (Windows):
+/// kcs --kcs-test-child <project 0|1> <release 0|1> <test.kc> <binary> [options...]  ==  the child of the Linux version
+fn test_child(argc: int, argv: **u8) -> int {
+    if (argc < 6) { return 2; }
+    let have_project = argv[2][0] == '1';
+    cli_release = argv[3][0] == '1' ? 1 : 0;
+    cli_profile = cli_release != 0 ? "release" : "debug";
+    if (have_project) { find_project(); cfg_load_names(); cli_project = 1; }
+    cli_cmd = CMD_RUN; cli_run = 1; cli_quiet = 1; cli_exit_err = 125; cli_cache = 0;
+    if (have_project) { cfg_push_flags(cli_release); push_arg("-I"); push_arg(cfg_entry_dir()); }
+    else if (cli_release != 0) { push_arg("-O1"); }
+    cli_n_rest = 0;
+    rest_add(argv[4]);
+    for (k in 6..argc) { rest_add(argv[k]); }
+    rest_add("-o"); rest_add(argv[5]);
+    return -1;
+}
+
+/// -1: go on and compile (cli_rest and the argument vector are prepared);  >= 0: the exit status of a finished command
+fn cli_dispatch(argc: int, argv: **u8) -> int {
+    if (argc >= 2) {
+        let a = argv[1];
+        if (streq(a, "--kcs-test-child")) { return test_child(argc, argv); }
+        if (streq(a, "--explain")) { return explain_cmd(argc > 2 ? argv[2] : null); }
+        if (starts_with(a, "--explain=")) { return explain_cmd(a + 10); }
+        let plain = a[0] == '-' || ends_with(a, ".kc");
+        if (!plain && !is_command(a)) {
+            if (!str_has_slash(a) && !str_contains(a, ".") && !file_exists(a)) {
+                let sg = closest_command(a);
+                if (sg != null) { return usage_error(cat3("unknown command '", a, "'"), cat3("did you mean '", sg, "'?  (kcs help lists the commands)")); }
+            }
+        }
+        if (!plain && is_command(a)) {
+            if (streq(a, "version")) { print_version(); return 0; }
+            if (streq(a, "help")) { return help_topic(argc > 2 ? argv[2] : null); }
+            if (streq(a, "explain")) { return explain_cmd(argc > 2 ? argv[2] : null); }
+            if (streq(a, "targets")) { return targets_cmd(); }
+            if (streq(a, "doctor")) { return doctor_cmd(); }
+            if (streq(a, "init")) { return init_cmd(argc, argv); }
+            if (streq(a, "new")) { return new_cmd(argc, argv); }
+            if (streq(a, "clean")) { return clean_cmd(); }
+            if (streq(a, "install")) { return install_cmd(argc, argv); }
+            if (streq(a, "uninstall")) { return uninstall_cmd(argc, argv); }
+            if (streq(a, "use")) { return use_cmd(argc, argv); }
+            if (streq(a, "list")) { return list_cmd(); }
+            if (streq(a, "paths")) { return paths_cmd(); }
+            if (streq(a, "hash")) { return hash_cmd(argc, argv); }
+            if (streq(a, "get")) { return get_cmd(argc, argv); }
+            if (streq(a, "fetch")) { return fetch_cmd(argc, argv); }
+            if (streq(a, "add")) { return add_cmd(argc, argv); }
+            if (streq(a, "remove")) { return remove_cmd(argc, argv); }
+            if (streq(a, "update")) { return update_cmd(argc, argv); }
+            if (streq(a, "vendor")) { return vendor_cmd(argc, argv); }
+            if (streq(a, "verify")) { return verify_cmd(argc, argv); }
+            if (streq(a, "tree")) { return tree_cmd(argc, argv); }
+            if (streq(a, "patch")) { return patch_cmd(argc, argv); }
+            if (streq(a, "publish")) { return publish_cmd(argc, argv); }
+            if (streq(a, "search")) { return search_cmd(argc, argv); }
+            if (streq(a, "yank")) { return yank_cmd(argc, argv); }
+            if (streq(a, "completions")) { return completions_cmd(argc > 2 ? argv[2] : null); }
+            if (streq(a, "test")) { cli_cmd = CMD_TEST; return cmd_test(argc, argv); }
+            if (streq(a, "watch")) { return cmd_watch(argc, argv); }
+            // build, run, check
+            cli_cmd = streq(a, "build") ? CMD_BUILD : (streq(a, "run") ? CMD_RUN : CMD_CHECK);
+            var has_files = false;
+            var dir_arg: *u8 = null;
+            var i = 2;
+            let keep = alloc(8 * (argc + 2)) as *int;
+            var nk = 0;
+            while (i < argc) {
+                let s = argv[i];
+                if (streq(s, "--") && cli_cmd == CMD_RUN) {
+                    i++;
+                    while (i < argc) { if (cli_n_run_args < 64) { cli_run_args[cli_n_run_args] = argv[i] as int; cli_n_run_args++; } i++; }
+                    break;
+                }
+                if (streq(s, "--release")) { cli_release = 1; i++; continue; }
+                var is_value = false;
+                if (i > 2) {
+                    let pv = argv[i - 1];
+                    if (streq(pv, "-o") || streq(pv, "-I") || streq(pv, "-L") || streq(pv, "-MF") || streq(pv, "-MT") || streq(pv, "-D") || streq(pv, "-U") || streq(pv, "--target") || streq(pv, "--base") || streq(pv, "--stack") || streq(pv, "--entry") || streq(pv, "--ram") || streq(pv, "--ram-size")) { is_value = true; }
+                }
+                if (!is_value && ends_with(s, ".kc")) { has_files = true; }
+                else if (!is_value && s[0] != '-' && is_dir(s) && dir_arg == null) { dir_arg = s; i++; continue; }
+                keep[nk] = s as int; nk++;
+                i++;
+            }
+            cli_profile = cli_release != 0 ? "release" : "debug";
+            if (dir_arg != null && !has_files) {
+#ifndef __WINDOWS__
+                if (os_chdir(dir_arg) < 0) { return usage_error(cat3("cannot enter '", dir_arg, "'"), null); }
+#else
+                if (sx32(_chdir(dir_arg)) != 0) { return usage_error(cat3("cannot enter '", dir_arg, "'"), null); }
+#endif
+            }
+            if (!has_files) {
+                if (!find_project()) {
+                    die("no input files: give a .kc file, or run inside a project (kcs.toml; `kcs init` creates one)");
+                }
+                cfg_load_names();
+                cli_project = 1;
+                if (cli_cmd == CMD_RUN && !streq(cfg_kind(), "exe") && !streq(cfg_kind(), "flat")) { die_at(cfg_file, 1, 1, "kcs run needs a project of kind \"exe\" (this one builds a library or object)"); }
+                if (cli_cmd == CMD_CHECK) { push_arg("-Wall"); }
+                cfg_push_flags(cli_release);
+                cfg_push_inputs();
+                if (cli_cmd != CMD_CHECK) {
+                    let outp = cfg_out_path();
+                    var d = slen(outp);
+                    while (d > 0 && outp[d - 1] != '/') { d--; }
+                    let dirp = buf_new();
+                    put_bytes(dirp, outp, d > 0 ? d - 1 : 0); put8(dirp, 0);
+                    mkdir_p(dirp->p);
+                    push_arg("-o"); push_arg(outp);
+                }
+                if (cli_cmd != CMD_CHECK) { cli_cache = 1; }
+            } else {
+                if (cli_cmd == CMD_CHECK) { push_arg("-Wall"); }
+                if (cli_release != 0) { push_arg("-O1"); }
+                if (cli_cmd == CMD_RUN) { cli_cache = 1; }
+            }
+            if (cli_cmd == CMD_CHECK) { push_arg("-fsyntax-only"); }
+            if (cli_cmd == CMD_RUN) { cli_run = 1; }
+            for (k in 0..nk) { rest_add(keep[k] as *u8); }
+            return -1;
+        }
+    }
+    for (i in 1..argc) { rest_add(argv[i]); }
+    return -1;
+}
+
+fn time_line(label: *u8, us: int) {
+    put_err("  "); put_err(label);
+    var n = slen(label);
+    while (n < 24) { put_err(" "); n++; }
+    put_err(fmt_us(us)); put_err("\n");
+}
+
+fn time_report() {
+    if (t_start == 0) { put_err("time report: not available in the Windows build\n"); return; }
+    put_err("time report:\n");
+    if (t_parsed > 0) { time_line("lex and parse", t_parsed - t_start); }
+    if (t_generated > 0) { time_line("type check + code", t_generated - t_parsed); }
+    if (t_written > 0) { time_line("write output", t_written - t_generated); }
+    time_line("total", now_us() - t_start);
+}

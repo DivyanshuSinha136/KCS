@@ -1,0 +1,2098 @@
+// o1opt.kc -- -O1: AST-level optimizations done while lowering, before any bytes are emitted.   Author: Divyanshu Sinha (MIT License)
+//   o1_simplify  constant folding, algebraic and bitwise identities (also when neither side is constant), peephole patterns
+//                (rotates, inverted comparisons, ?: to bool), reassociation with constant merging across subtrees
+//   div_by_const division and remainder by constants through multiply-high (magic numbers) and shifts
+//   lw_add_lea   a + b*s + disp folded into one LEA
+import "o1st.kc";
+
+const OP_ROL = 0x7F01;
+
+fn cls_of_type(t: *Type) -> int {
+    if (t->kind == T_FLT) { return 3; }
+    if (t->kind == T_PTR) { return 2; }
+    if (is_u64(t)) { return 1; }
+    if (is_intlike(t)) { return 0; }
+    return 4;
+}
+
+fn o1_mk_int(v: int, like: *Node, t: *Type) -> *Node {
+    let m = node_at(N_INT, like);
+    m->ival = v;
+    m->ot = t;
+    m->so = m;
+    return m;
+}
+fn mk_un(op: int, a: *Node, like: *Node, t: *Type) -> *Node {
+    let m = node_at(N_UNARY, like);
+    m->op = op; m->a = a; m->ot = t;
+    return m;
+}
+fn mk_bin(op: int, a: *Node, b: *Node, like: *Node, t: *Type) -> *Node {
+    let m = node_at(N_BIN, like);
+    m->op = op; m->a = a; m->b = b; m->ot = t;
+    return m;
+}
+
+fn is_cnode(n: *Node) -> bool { return n->kind == N_INT || n->kind == N_BOOL; }
+
+/// structural equality of two side-effect-free, memory-free expressions
+fn same_expr(a: *Node, b: *Node) -> bool {
+    if (a == b) { return true; }
+    if (a->kind != b->kind) { return false; }
+    let k = a->kind;
+    if (k == N_INT || k == N_BOOL) { return a->ival == b->ival; }
+    if (k == N_ID) { return a->name == b->name; }
+    if (k == N_UNARY) { return a->op == b->op && same_expr(a->a, b->a); }
+    if (k == N_BIN || k == N_LOGIC) { return a->op == b->op && same_expr(a->a, b->a) && same_expr(a->b, b->b); }
+    if (k == N_CAST) { return a->ty == b->ty && same_expr(a->a, b->a); }
+    if (k == N_TERN) { return same_expr(a->a, b->a) && same_expr(a->b, b->b) && same_expr(a->c, b->c); }
+    return false;
+}
+
+fn is_arith_op(op: int) -> bool { return op == '+' || op == '-' || op == '*' || op == '&' || op == '|' || op == '^'; }
+
+fn node_count(n: *Node) -> int {
+    if (n == null) { return 0; }
+    return 1 + node_count(n->a) + node_count(n->b) + node_count(n->c);
+}
+
+var ra_cnt: int;         // number of constant leaves seen by collect()
+var ra_acc: int;
+var ra_last_const: int;  // the last leaf in the chain was a constant
+var ra_nt: int;
+var ra_term: int[32];
+var ra_sign: int[32];
+var ra_fam: int;
+var ra_ok: int;
+
+/// flatten the +/- (or *, &, |, ^) chain below `n` into terms and one merged constant
+fn collect(n: *Node, sign: int) {
+    if (ra_ok == 0) { return; }
+    if (n->kind == N_BIN) {
+        let t = lw_type(n);
+        if (cls_of_type(t) <= 1) {
+            let lt = lw_type(n->a); let rt = lw_type(n->b);
+            if (cls_of_type(lt) <= 1 && cls_of_type(rt) <= 1) {
+                if (ra_fam == 0 && (n->op == '+' || n->op == '-')) { collect(n->a, sign); collect(n->b, n->op == '-' ? 0 - sign : sign); return; }
+                if (ra_fam != 0 && n->op == ra_fam) { collect(n->a, sign); collect(n->b, sign); return; }
+            }
+        }
+    }
+    if (is_cnode(n)) {
+        ra_cnt++;
+        if (ra_fam == 0) { ra_acc = ra_acc + sign * n->ival; }
+        else if (ra_fam == '*') { ra_acc = ra_acc * n->ival; }
+        else if (ra_fam == '&') { ra_acc = ra_acc & n->ival; }
+        else if (ra_fam == '|') { ra_acc = ra_acc | n->ival; }
+        else { ra_acc = ra_acc ^ n->ival; }
+        ra_last_const = 1;
+        return;
+    }
+    if (ra_nt >= 32) { ra_ok = 0; return; }
+    ra_term[ra_nt] = n as int; ra_sign[ra_nt] = sign; ra_nt++;
+    ra_last_const = 0;
+}
+
+/// merge the constants of a chain of one operator family into a single trailing constant (null when nothing improves)
+fn reassoc(n: *Node, ty: *Type) -> *Node {
+    var fam = n->op;
+    if (fam == '-') { fam = 0; } else if (fam == '+') { fam = 0; }
+    ra_fam = fam; ra_cnt = 0; ra_nt = 0; ra_ok = 1; ra_last_const = 0;
+    if (fam == 0) { ra_acc = 0; } else if (fam == '*') { ra_acc = 1; } else if (fam == '&') { ra_acc = -1; } else { ra_acc = 0; }
+    collect(n, 1);
+    if (ra_ok == 0 || ra_cnt == 0) { return null; }
+    // already canonical: one constant, last in the chain
+    if (ra_cnt == 1 && n->b != null && is_cnode(n->b) && !(n->op == '-' && false)) {
+        if (n->op != '-') { return null; }
+        // x - c  ->  x + (-c) keeps the chain canonical for later merging
+    }
+    var pure = true;
+    for (q in 0..ra_nt) { if (!is_pure_reg(ra_term[q] as *Node)) { pure = false; } }
+    // absorbing / neutral constants
+    if (fam == '*' && ra_acc == 0 && pure) { return o1_mk_int(0, n, ty); }
+    if (fam == '&' && ra_acc == 0 && pure) { return o1_mk_int(0, n, ty); }
+    if (fam == '|' && ra_acc == -1 && pure) { return o1_mk_int(-1, n, ty); }
+    if (ra_nt == 0) { return o1_mk_int(ra_acc, n, ty); }
+    let neutral = (fam == 0 && ra_acc == 0) || (fam == '*' && ra_acc == 1) || (fam == '&' && ra_acc == -1) || (fam == '|' && ra_acc == 0) || (fam == '^' && ra_acc == 0);
+    var r: *Node = null;
+    for (q in 0..ra_nt) {
+        var t = ra_term[q] as *Node;
+        if (r == null) {
+            if (ra_sign[q] < 0) { r = mk_un('-', t, n, ty); } else { r = t; }
+        } else {
+            let op = fam == 0 ? (ra_sign[q] < 0 ? '-' : '+') : fam;
+            r = mk_bin(op, r, t, n, ty);
+        }
+    }
+    if (!neutral) {
+        var c = ra_acc;
+        if (fam == 0 && c < 0 && c != -9223372036854775807 - 1) { r = mk_bin('-', r, o1_mk_int(0 - c, n, ty), n, ty); }
+        else { r = mk_bin(fam == 0 ? '+' : fam, r, o1_mk_int(c, n, ty), n, ty); }
+    }
+    r->ot = ty;
+    return r;
+}
+
+fn is_neg_of(a: *Node, b: *Node) -> bool { return a->kind == N_UNARY && a->op == '-' && same_expr(a->a, b); }
+
+/// the node, or an equal-typed replacement; never changes the value class (int / u64 / pointer / float)
+fn fin(n: *Node, r: *Node, ty: *Type) -> *Node {
+    if (r == null) { return n; }
+    if (cls_of_type(lw_type(r)) == cls_of_type(ty) || (is_cnode(r) && cls_of_type(ty) <= 1)) {
+        if (r->ot == null) { r->ot = ty; }
+        return r;
+    }
+    return n;
+}
+
+fn bitcount_zero_ok(v: int) -> bool { return v >= 1 && v <= 63; }
+
+/// (x << k) | (x >>> (64-k)) and the mirrored form: a rotate
+fn try_rotate(n: *Node, ty: *Type) -> *Node {
+    let l = n->a; let r = n->b;
+    if (l->kind != N_BIN || r->kind != N_BIN) { return null; }
+    var sh: *Node = l; var sr: *Node = r;
+    if (l->op == OP_SHRU && r->op == OP_SHL) { sh = r; sr = l; }
+    if (!(sh->op == OP_SHL && sr->op == OP_SHRU)) { return null; }
+    if (!is_cnode(sh->b) || !is_cnode(sr->b)) { return null; }
+    if (!same_expr(sh->a, sr->a) || !is_pure_reg(sh->a)) { return null; }
+    let k1 = sh->b->ival; let k2 = sr->b->ival;
+    if (!bitcount_zero_ok(k1) || k1 + k2 != 64) { return null; }
+    let xt = lw_type(sh->a);
+    if (cls_of_type(xt) > 1) { return null; }
+    let m = mk_bin(OP_ROL, sh->a, o1_mk_int(k1, n, ty_int), n, cls_of_type(xt) == 1 ? ty_u64 : ty_int);
+    return m;
+}
+
+fn invert_cmp_op(op: int) -> int {
+    if (op == OP_EQEQ) { return OP_NE; }
+    if (op == OP_NE) { return OP_EQEQ; }
+    if (op == '<') { return OP_GE; }
+    if (op == '>') { return OP_LE; }
+    if (op == OP_LE) { return '>'; }
+    return '<';
+}
+
+fn simp_bin(n: *Node, a: *Node, b: *Node, ty: *Type) -> *Node {
+    let op = n->op;
+    let lt = lw_type(a);
+    let rt = lw_type(b);
+    let lc = cls_of_type(lt);
+    let rc = cls_of_type(rt);
+    let ints = lc <= 1 && rc <= 1;
+    if (!(ints || (lc == 2 && rc <= 1 && (op == '+' || op == '-')))) { return n; }
+    // ---- constant on the left of a commutative operator: move it right
+    if (ints && is_cnode(a) && !is_cnode(b) && (op == '+' || op == '*' || op == '&' || op == '|' || op == '^' || op == OP_EQEQ || op == OP_NE)) {
+        return simp_bin(n, b, a, ty);
+    }
+    if (is_cnode(b)) {
+        let c = b->ival;
+        if (ints || (lc == 2 && (op == '+' || op == '-'))) {
+            if ((op == '+' || op == '-' || op == '|' || op == '^') && c == 0) { return fin(n, a, ty); }
+            if (op == OP_SHL || op == OP_SHR || op == OP_SHRU) { if (c == 0 && ints) { return fin(n, a, ty); } }
+        }
+        if (ints) {
+            if (op == '*' && c == 1) { return fin(n, a, ty); }
+            if (op == '*' && c == 0 && is_pure_reg(a)) { return o1_mk_int(0, n, ty); }
+            if (op == '*' && c == -1) { return fin(n, mk_un('-', a, n, ty), ty); }
+            if (op == '&' && c == -1) { return fin(n, a, ty); }
+            if (op == '&' && c == 0 && is_pure_reg(a)) { return o1_mk_int(0, n, ty); }
+            if (op == '|' && c == -1 && is_pure_reg(a) && cls_of_type(ty) == 0) { return o1_mk_int(-1, n, ty); }
+            if (op == '^' && c == -1) { return fin(n, mk_un('~', a, n, ty), ty); }
+            if (op == '/' && c == 1) { return fin(n, a, ty); }
+            if (op == '%' && c == 1 && is_pure_reg(a)) { return o1_mk_int(0, n, ty); }
+            // shift combinations
+            if ((op == OP_SHL || op == OP_SHRU) && a->kind == N_BIN && a->op == op && is_cnode(a->b)) {
+                let t = (a->b->ival & 63) + (c & 63);
+                if (t < 64) { return fin(n, mk_bin(op, a->a, o1_mk_int(t, n, ty_int), n, ty), ty); }
+            }
+            if (op == OP_SHR && a->kind == N_BIN && a->op == OP_SHR && is_cnode(a->b) && cls_of_type(ty) == 0) {
+                var t = (a->b->ival & 63) + (c & 63);
+                if (t > 63) { t = 63; }
+                return fin(n, mk_bin(OP_SHR, a->a, o1_mk_int(t, n, ty_int), n, ty), ty);
+            }
+            if (op == OP_SHRU && a->kind == N_BIN && a->op == OP_SHL && is_cnode(a->b) && (a->b->ival & 63) == (c & 63) && c != 0) {
+                return fin(n, mk_bin('&', a->a, o1_mk_int(-1 >>> (c & 63), n, ty_int), n, ty), ty);       // (x << c) >>> c = x & mask
+            }
+            if (op == OP_SHL && a->kind == N_BIN && a->op == OP_SHRU && is_cnode(a->b) && (a->b->ival & 63) == (c & 63) && c != 0) {
+                return fin(n, mk_bin('&', a->a, o1_mk_int(-1 << (c & 63), n, ty_int), n, ty), ty);        // (x >>> c) << c = x & ~(2^c-1)
+            }
+        }
+    }
+    if (!ints) { return n; }
+    // ---- identities between equal operands (pure, memory-free expressions only)
+    if (is_pure_reg(a) && is_pure_reg(b) && same_expr(a, b)) {
+        if (op == '-' || op == '^') { return o1_mk_int(0, n, ty); }
+        if (op == '&' || op == '|') { return fin(n, a, ty); }
+        if (op == OP_EQEQ || op == OP_LE || op == OP_GE) { if (lc == rc) { let r = o1_mk_int(1, n, ty_bool); return r; } }
+        if (op == OP_NE || op == '<' || op == '>') { if (lc == rc) { let r = o1_mk_int(0, n, ty_bool); return r; } }
+        if (op == '/' && a->kind != N_INT) { }
+    }
+    // ---- unary cancellation and negation folding
+    if (op == '+' && b->kind == N_UNARY && b->op == '-') { return fin(n, mk_bin('-', a, b->a, n, ty), ty); }
+    if (op == '+' && a->kind == N_UNARY && a->op == '-') { return fin(n, mk_bin('-', b, a->a, n, ty), ty); }
+    if (op == '-' && b->kind == N_UNARY && b->op == '-') { return fin(n, mk_bin('+', a, b->a, n, ty), ty); }
+    if (op == '+' && a->kind == N_UNARY && a->op == '~' && is_cnode(b) && b->ival == 1) { return fin(n, mk_un('-', a->a, n, ty), ty); }      // ~x + 1 = -x
+    // ---- (a + b) - b = a, (a + b) - a = b, a - (a - b) = b, (a - b) + b = a, a + (b - a) = b, (a ^ b) ^ b = a
+    if (op == '-' && a->kind == N_BIN && a->op == '+' && is_pure_reg(b)) {
+        if (same_expr(a->b, b) && is_pure_reg(a->b)) { return fin(n, a->a, ty); }
+        if (same_expr(a->a, b) && is_pure_reg(a->a)) { return fin(n, a->b, ty); }
+    }
+    if (op == '-' && b->kind == N_BIN && b->op == '-' && is_pure_reg(a) && same_expr(a, b->a) && is_pure_reg(b->a)) { return fin(n, b->b, ty); }
+    if (op == '+' && a->kind == N_BIN && a->op == '-' && is_pure_reg(b) && same_expr(a->b, b) && is_pure_reg(a->b)) { return fin(n, a->a, ty); }
+    if (op == '+' && b->kind == N_BIN && b->op == '-' && is_pure_reg(a) && same_expr(b->b, a) && is_pure_reg(a)) { return fin(n, b->a, ty); }
+    if (op == '^' && a->kind == N_BIN && a->op == '^' && is_pure_reg(b)) {
+        if (same_expr(a->b, b) && is_pure_reg(a->b)) { return fin(n, a->a, ty); }
+        if (same_expr(a->a, b) && is_pure_reg(a->a)) { return fin(n, a->b, ty); }
+    }
+    // absorption: (x | y) & y = y, (x & y) | y = y, x & (x | y) = x, x | (x & y) = x
+    if (op == '&' && a->kind == N_BIN && a->op == '|' && is_pure_reg(b) && ((same_expr(a->b, b)) || same_expr(a->a, b)) && is_pure_reg(a)) { return fin(n, b, ty); }
+    if (op == '|' && a->kind == N_BIN && a->op == '&' && is_pure_reg(b) && ((same_expr(a->b, b)) || same_expr(a->a, b)) && is_pure_reg(a)) { return fin(n, b, ty); }
+    if (op == '&' && b->kind == N_BIN && b->op == '|' && is_pure_reg(a) && (same_expr(b->a, a) || same_expr(b->b, a)) && is_pure_reg(b)) { return fin(n, a, ty); }
+    if (op == '|' && b->kind == N_BIN && b->op == '&' && is_pure_reg(a) && (same_expr(b->a, a) || same_expr(b->b, a)) && is_pure_reg(b)) { return fin(n, a, ty); }
+    // x & ~x = 0, x | ~x = -1, x ^ ~x = -1
+    if ((op == '&' || op == '|' || op == '^') && b->kind == N_UNARY && b->op == '~' && is_pure_reg(a) && same_expr(a, b->a)) {
+        if (op == '&') { return o1_mk_int(0, n, ty); }
+        return o1_mk_int(-1, n, ty);
+    }
+    // (x & c1) | (x & c2) = x & (c1|c2) ; (x | c1) | c2 handled by reassociation
+    if (op == '|' && a->kind == N_BIN && a->op == '&' && b->kind == N_BIN && b->op == '&' && is_cnode(a->b) && is_cnode(b->b) && same_expr(a->a, b->a) && is_pure_reg(a->a)) {
+        return fin(n, mk_bin('&', a->a, o1_mk_int(a->b->ival | b->b->ival, n, ty_int), n, ty), ty);
+    }
+    // ---- rotates
+    if ((op == '|' || op == '^' || op == '+') && cls_of_type(ty) <= 1) {
+        let r = try_rotate(n, ty);
+        if (r != null) { return r; }
+    }
+    // ---- reassociation / constant merging
+    if (is_arith_op(op) && cls_of_type(ty) <= 1) {
+        let r = reassoc(n, ty);
+        if (r != null) { return fin(n, r, ty); }
+    }
+    return n;
+}
+
+fn rebuild(n: *Node, a: *Node, b: *Node, c: *Node, ty: *Type) -> *Node {
+    if (a == n->a && b == n->b && c == n->c) { return n; }
+    let m = node_at(n->kind, n);
+    m->op = n->op; m->a = a; m->b = b; m->c = c; m->ty = n->ty; m->ival = n->ival; m->name = n->name; m->flag = n->flag;
+    m->ot = ty;
+    return m;
+}
+
+/// the constant folder works on plain ints: leave expressions whose result depends on unsigned (u64) comparison, division or shifts to the lowering
+fn fold_unsigned_op(n: *Node) -> bool {
+    if (n == null) { return false; }
+    if (n->kind == N_BIN && (is_cmp_op(n->op) || n->op == '/' || n->op == '%' || n->op == OP_SHR)) {
+        if (is_u64(lw_type(n->a)) || is_u64(lw_type(n->b))) { return true; }
+    }
+    return fold_unsigned_op(n->a) || fold_unsigned_op(n->b) || fold_unsigned_op(n->c);
+}
+
+fn o1_simplify(n0: *Node) -> *Node {
+    if (n0->so != null) { return n0->so; }
+    var r = n0;
+    let k = n0->kind;
+    if (k == N_UNARY || k == N_BIN || k == N_LOGIC || k == N_TERN || k == N_CAST) {
+        r = simp_node(n0);
+    }
+    n0->so = r;
+    if (r->so == null) { r->so = r; }
+    return r;
+}
+
+fn simp_node(n: *Node) -> *Node {
+    let k = n->kind;
+    // an inner `&x`, a call, a field... are lowered (and simplified) on their own
+    if (k == N_UNARY && (n->op == '&' || n->op == '*')) { return n; }
+    let ty = lw_type(n);
+    if (lw_const_tree(n) && cls_of_type(ty) <= 1 && !fold_unsigned_op(n)) {
+        fold_ok = 1;
+        let v = fold(n);
+        if (fold_ok != 0) { if (ty->kind == T_BOOL) { let m = o1_mk_int(v != 0 ? 1 : 0, n, ty); return m; } return o1_mk_int(v, n, ty); }
+    }
+    if (k == N_TERN) {
+        let c = o1_simplify(n->a);
+        let x = o1_simplify(n->b);
+        let y = o1_simplify(n->c);
+        if (is_cnode(c)) {
+            // the surviving arm keeps the type of the whole conditional (usual arithmetic conversions), e.g. u64 vs int
+            let pick = c->ival != 0 ? x : y;
+            let pt = lw_type(pick);
+            if (pt->kind == ty->kind && pt->size == ty->size && pt->sgn == ty->sgn) { return pick; }
+            if (is_cnode(pick) && cls_of_type(ty) <= 1) { return o1_mk_int(pick->ival, n, ty); }
+            let cm = node_at(N_CAST, n); cm->a = pick; cm->ty = ty; cm->ot = ty;
+            return cm;
+        }
+        // cond ? 1 : 0  and  cond ? 0 : 1 on an int-class condition: the comparison itself
+        if (is_cnode(x) && is_cnode(y) && cls_of_type(ty) == 0 && c->kind == N_BIN && is_cmp_op(c->op)) {
+            let lt = lw_type(c->a); let rt = lw_type(c->b);
+            if (lt->kind != T_FLT && rt->kind != T_FLT) {
+                if (x->ival == 1 && y->ival == 0) { let m = node_at(N_CAST, n); m->a = c; m->ty = ty_int; m->ot = ty_int; return m; }
+                if (x->ival == 0 && y->ival == 1) {
+                    let inv = mk_bin(invert_cmp_op(c->op), c->a, c->b, c, ty_bool);
+                    let m = node_at(N_CAST, n); m->a = inv; m->ty = ty_int; m->ot = ty_int; return m;
+                }
+            }
+        }
+        if (same_expr(x, y) && is_pure_reg(x) && is_pure_reg(c)) { return x; }
+        return rebuild(n, c, x, y, ty);
+    }
+    if (k == N_CAST) {
+        let a = o1_simplify(n->a);
+        // a cast to a type at least as wide as the operand's own range changes nothing
+        let at = lw_type(a);
+        if (n->ty->kind == T_INT && n->ty->size == 8 && at->kind == T_INT && at->size == 8 && at->sgn == n->ty->sgn) { return a; }
+        if (n->ty->kind == T_BOOL && at->kind == T_BOOL) { return a; }
+        if (a->kind == N_CAST && n->ty->kind == T_INT && a->ty->kind == T_INT && a->ty->size >= n->ty->size && n->ty->size < 8) {
+            // cast(cast(x, wider), narrower) = cast(x, narrower)
+            let m = node_at(N_CAST, n); m->a = a->a; m->ty = n->ty; m->ot = n->ty; return o1_simplify(m);
+        }
+        return rebuild(n, a, n->b, n->c, ty);
+    }
+    if (k == N_UNARY) {
+        let a = o1_simplify(n->a);
+        let at = lw_type(a);
+        if (cls_of_type(at) <= 1 || (n->op == '!')) {
+            if (n->op == '-' && a->kind == N_UNARY && a->op == '-' && cls_of_type(at) <= 1) { return fin(n, a->a, ty); }
+            if (n->op == '~' && a->kind == N_UNARY && a->op == '~') { return fin(n, a->a, ty); }
+            if (n->op == '!' && a->kind == N_UNARY && a->op == '!' && at->kind == T_BOOL) { return a->a; }
+            if (n->op == '!' && a->kind == N_BIN && is_cmp_op(a->op)) {
+                let lt = lw_type(a->a); let rt = lw_type(a->b);
+                if (cls_of_type(lt) != 3 && cls_of_type(rt) != 3) { return mk_bin(invert_cmp_op(a->op), a->a, a->b, a, ty_bool); }
+            }
+            if (n->op == '-' && a->kind == N_BIN && a->op == '-' && is_pure_reg(a) && cls_of_type(at) <= 1) { return fin(n, mk_bin('-', a->b, a->a, n, ty), ty); }
+        }
+        return rebuild(n, a, n->b, n->c, ty);
+    }
+    if (k == N_LOGIC) {
+        let a = o1_simplify(n->a);
+        let b = o1_simplify(n->b);
+        if (is_cnode(a)) {
+            if (n->op == OP_ANDAND) { if (a->ival == 0) { return o1_mk_int(0, n, ty_bool); } return b; }
+            if (a->ival != 0) { return o1_mk_int(1, n, ty_bool); }
+            return b;
+        }
+        return rebuild(n, a, b, n->c, ty);
+    }
+    // N_BIN
+    let a = o1_simplify(n->a);
+    let b = o1_simplify(n->b);
+    var m = rebuild(n, a, b, n->c, ty);
+    if (is_cmp_op(n->op) || n->op == '/' || n->op == '%' || cls_of_type(lw_type(a)) > 1 || cls_of_type(lw_type(b)) > 1) {
+        if (is_cmp_op(n->op)) { return simp_cmp(m, a, b, ty); }
+        if (cls_of_type(lw_type(a)) > 1 || cls_of_type(lw_type(b)) > 1) { return simp_bin(m, a, b, ty); }
+        return simp_bin(m, a, b, ty);
+    }
+    return simp_bin(m, a, b, ty);
+}
+
+fn simp_cmp(n: *Node, a: *Node, b: *Node, ty: *Type) -> *Node {
+    let lt = lw_type(a);
+    let rt = lw_type(b);
+    if (cls_of_type(lt) == 3 || cls_of_type(rt) == 3) { return n; }
+    let r = simp_bin(n, a, b, ty);
+    if (r != n) { return r; }
+    // x == 0 on a bool: !x ; (a == b) != 0 : a == b
+    if (cls_of_type(lt) <= 1 && is_cnode(b) && b->ival == 0 && a->kind == N_BIN && is_cmp_op(a->op) && (n->op == OP_NE)) { return a; }
+    if (cls_of_type(lt) <= 1 && is_cnode(b) && b->ival == 0 && a->kind == N_BIN && is_cmp_op(a->op) && (n->op == OP_EQEQ)) {
+        let lt2 = lw_type(a->a); let rt2 = lw_type(a->b);
+        if (cls_of_type(lt2) != 3 && cls_of_type(rt2) != 3) { return mk_bin(invert_cmp_op(a->op), a->a, a->b, a, ty_bool); }
+    }
+    return n;
+}
+
+// ---- division by constants
+fn magic_s(d: int, out: *int) {
+    let two63: u64 = 1 << 63;
+    let ad: u64 = (d < 0 ? 0 - d : d) as u64;
+    let t: u64 = two63 + ((d as u64) >> 63);
+    let anc: u64 = t - 1 - t % ad;
+    var p = 63;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1 * anc;
+    var q2: u64 = two63 / ad;
+    var r2: u64 = two63 - q2 * ad;
+    var delta: u64 = 0;
+    var more = true;
+    while (more) {
+        p++;
+        q1 = 2 * q1; r1 = 2 * r1;
+        if (r1 >= anc) { q1 = q1 + 1; r1 = r1 - anc; }
+        q2 = 2 * q2; r2 = 2 * r2;
+        if (r2 >= ad) { q2 = q2 + 1; r2 = r2 - ad; }
+        delta = ad - r2;
+        more = q1 < delta || (q1 == delta && r1 == 0);
+    }
+    var m = (q2 + 1) as int;
+    if (d < 0) { m = 0 - m; }
+    out[0] = m;
+    out[1] = p - 64;
+}
+
+/// unsigned magic number: out[0] = multiplier, out[1] = shift, out[2] = needs the "add" fix-up
+fn magic_u(d: int, out: *int) {
+    let du: u64 = d as u64;
+    let two63: u64 = 1 << 63;
+    var add = 0;
+    var p = 63;
+    let nc: u64 = (0 - 1) as u64 - (0 - du) % du;
+    var q1: u64 = two63 / nc;
+    var r1: u64 = two63 - q1 * nc;
+    var q2: u64 = (two63 - 1) / du;
+    var r2: u64 = (two63 - 1) - q2 * du;
+    var delta: u64 = 0;
+    var more = true;
+    while (more) {
+        p++;
+        if (r1 >= nc - r1) { q1 = 2 * q1 + 1; r1 = 2 * r1 - nc; } else { q1 = 2 * q1; r1 = 2 * r1; }
+        if (r2 + 1 >= du - r2) {
+            if (q2 >= two63 - 1) { add = 1; }
+            q2 = 2 * q2 + 1; r2 = 2 * r2 + 1 - du;
+        } else {
+            if (q2 >= two63) { add = 1; }
+            q2 = 2 * q2; r2 = 2 * r2 + 1;
+        }
+        delta = du - 1 - r2;
+        more = p < 128 && (q1 < delta || (q1 == delta && r1 == 0));
+    }
+    out[0] = (q2 + 1) as int;
+    out[1] = p - 64;
+    out[2] = add;
+}
+
+var mg: int[4];
+
+fn mulh_ir(d: int, a: int, c: int, sgn: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    emit_ir(I_MULH, r, a, -1, -1, c, 0, sgn, 0, -1);
+    return r;
+}
+
+/// quotient / remainder of `a` by the constant c; returns -1 when the generic divide is the better choice
+fn div_by_const(rem: int, a: int, c: int, uns: int, dst: int) -> int {
+    if (c == 1) { if (rem != 0) { return e_movi(dst, 0); } return e_mov(dst, a); }
+    if (c == -1 || c == 0) { return -1; }
+    var q = -1;
+    if (uns != 0) {
+        if (c < 0) { return -1; }                       // divisors >= 2^63: leave to the divider
+        magic_u(c, &mg[0]);
+        let t = mulh_ir(-1, a, mg[0], 0);
+        if (mg[2] == 0) { q = mg[1] > 0 ? e_shifti(5, -1, t, mg[1]) : t; }
+        else {
+            let u = e_bin(ALU_SUB, -1, a, t);
+            let h = e_shifti(5, -1, u, 1);
+            let s = e_bin(ALU_ADD, -1, h, t);
+            q = mg[1] > 1 ? e_shifti(5, -1, s, mg[1] - 1) : s;
+        }
+    } else {
+        let ac = c < 0 ? 0 - c : c;
+        let sh = pow2_shift(ac);
+        if (sh >= 1) {
+            // signed power of two: add (2^k - 1) to negative dividends before the arithmetic shift
+            var bias = -1;
+            if (sh == 1) { bias = e_shifti(5, -1, a, 63); }                 // the sign bit alone is the bias
+            else { let sgn = e_shifti(7, -1, a, 63); bias = e_shifti(5, -1, sgn, 64 - sh); }
+            if (rem == 0 && c > 0) {                                    // write straight into the destination: no trailing copy
+                let adj0 = e_bin(ALU_ADD, dst, a, bias);
+                return e_shifti(7, dst, adj0, sh);
+            }
+            let adj = e_bin(ALU_ADD, -1, a, bias);
+            if (rem != 0) {
+                let masked = e_bin(ALU_AND, -1, adj, e_movi(-1, 0 - ac));
+                return e_bin(ALU_SUB, dst, a, masked);
+            }
+            let qq = e_shifti(7, -1, adj, sh);
+            if (c < 0) { return e_un(I_NEG, dst, qq); }
+            return e_mov(dst, qq);
+        }
+        magic_s(c, &mg[0]);
+        var t = mulh_ir(-1, a, mg[0], 1);
+        if (c > 0 && mg[0] < 0) { t = e_bin(ALU_ADD, -1, t, a); }
+        if (c < 0 && mg[0] > 0) { t = e_bin(ALU_SUB, -1, t, a); }
+        if (mg[1] > 0) { t = e_shifti(7, -1, t, mg[1]); }
+        let sgn = e_shifti(5, -1, t, 63);
+        q = e_bin(ALU_ADD, -1, t, sgn);
+    }
+    if (rem == 0) { return e_mov(dst, q); }
+    let prod = lw_mul(-1, q, e_movi(-1, c));
+    return e_bin(ALU_SUB, dst, a, prod);
+}
+
+// ---- a + b*s + disp as one LEA
+var la_t: int[8];
+var la_s: int[8];
+var la_n: int;
+var la_nd: int[8];
+var la_disp: int;
+
+fn la_collect(n0: *Node) {
+    let n = o1_simplify(n0);
+    if (n->kind == N_BIN && n->op == '+') {
+        let lt = lw_type(n->a); let rt = lw_type(n->b);
+        if (cls_of_type(lt) <= 1 && cls_of_type(rt) <= 1) { la_collect(n->a); la_collect(n->b); return; }
+    }
+    if (is_cnode(n)) { la_disp = la_disp + n->ival; return; }
+    if (la_n >= 4) { la_n = 99; return; }
+    la_nd[la_n] = n as int;
+    la_s[la_n] = 1;
+    if (n->kind == N_BIN && n->op == '*' && is_cnode(n->b) && (n->b->ival == 2 || n->b->ival == 4 || n->b->ival == 8)) { la_nd[la_n] = n->a as int; la_s[la_n] = n->b->ival; }
+    else if (n->kind == N_BIN && n->op == OP_SHL && is_cnode(n->b) && n->b->ival >= 1 && n->b->ival <= 3) { la_nd[la_n] = n->a as int; la_s[la_n] = 1 << n->b->ival; }
+    la_n++;
+}
+
+fn lw_add_lea(n: *Node, dst: int) -> int {
+    la_n = 0; la_disp = 0;
+    la_collect(n);
+    if (la_n < 2 || la_n > 4 || !fits32(la_disp)) { return -1; }
+    var any_scaled = false;
+    var has_one = false;
+    for (q in 0..la_n) { if (la_s[q] > 1) { any_scaled = true; } else { has_one = true; } }
+    if (!any_scaled && la_disp == 0) { return -1; }
+    if (!has_one) { return -1; }
+    var nodes: int[4];
+    var sc: int[4];
+    let cnt = la_n;
+    for (q in 0..cnt) { nodes[q] = la_nd[q]; sc[q] = la_s[q]; }
+    let disp = la_disp;
+    var vs: int[4];
+    for (q in 0..cnt) {
+        var v = lw(nodes[q] as *Node, -1);
+        // later terms must not change the earlier terms' locals
+        if (v_loc[v] != 0) { var later = false; for (j in q + 1..cnt) { if (has_assign(nodes[j] as *Node)) { later = true; } } if (later) { v = e_mov(-1, v); } }
+        vs[q] = v;
+    }
+    // combine: acc = first scale-1 term; every other term is an index (or a plain addend)
+    var acc = -1;
+    var used: int[4];
+    for (q in 0..cnt) { used[q] = 0; }
+    for (q in 0..cnt) { if (sc[q] == 1) { acc = vs[q]; used[q] = 1; break; } }
+    var left = cnt - 1;
+    for (q in 0..cnt) {
+        if (used[q] != 0) { continue; }
+        left--;
+        ad_reset();
+        ad_v = acc; ad_i = vs[q]; ad_s = sc[q];
+        ad_o = left == 0 ? disp : 0;
+        acc = e_lea(left == 0 ? dst : -1);
+    }
+    return acc;
+}
+
+// ---- if / else and ?: into cmov (only speculation-safe arms: register values and arithmetic on them)
+var cm_cnt: int;
+
+fn cm_cond(c0: *Node) -> *Node {
+    let c = o1_simplify(c0);
+    if (c->kind != N_BIN || !is_cmp_op(c->op)) { return null; }
+    let lt = lw_type(c->a);
+    let rt = lw_type(c->b);
+    if (!(is_scalar(lt) && is_scalar(rt)) || lt->kind == T_FLT || rt->kind == T_FLT) { return null; }
+    if (!is_pure_reg(c->a) || !is_pure_reg(c->b)) { return null; }
+    if (node_count(c) > 12) { return null; }
+    return c;
+}
+
+fn cm_arm_ok(a: *Node) -> bool {
+    return is_pure_reg(a) && node_count(a) <= 10;
+}
+
+fn o1_try_cmov(n: *Node, r: int) -> bool {
+    let rtp = lw_type(n);
+    if (!is_scalar(rtp) || rtp->kind == T_FLT) { return false; }
+    let t1 = lw_type(n->b);
+    let t2 = lw_type(n->c);
+    if (t1->kind != rtp->kind || t2->kind != rtp->kind) { return false; }
+    if (!cm_arm_ok(n->b) || !cm_arm_ok(n->c)) { return false; }
+    let c = cm_cond(n->a);
+    if (c == null) { return false; }
+    let lt = lw_type(c->a);
+    let rt = lw_type(c->b);
+    let a = lw(c->a, -1);
+    let b = lw(c->b, -1);
+    let tv = lw(n->b, -1);
+    let fv = lw(n->c, -1);
+    e_cmov(r, cc_for(c->op, lt, rt), a, b, tv, fv);
+    cm_cnt++;
+    return true;
+}
+
+/// the register-variable assignment `x = e` that makes up a whole block, or null
+fn cm_single(blk: *Node) -> *Node {
+    if (blk == null) { return null; }
+    var st = blk;
+    if (blk->kind == N_BLOCK) {
+        if (blk->a == null || blk->a->next != null) { return null; }
+        st = blk->a;
+    }
+    if (st->kind != N_EXPR || st->a->kind != N_ASSIGN) { return null; }
+    let e = st->a;
+    if (e->op != '=' || e->a->kind != N_ID) { return null; }
+    let s = sc_find(e->a->name);
+    if (s < 0 || sc_kind[s] != 0) { return null; }
+    let lt = lv_type(e->a);
+    if (!is_scalar(lt) || lt->kind == T_FLT) { return null; }
+    if (!cm_arm_ok(e->b)) { return null; }
+    let rt = lw_type(e->b);
+    if (rt->kind == T_FLT || !is_scalar(rt)) { return null; }
+    return e;
+}
+
+fn o1_try_cmov_if(n: *Node) -> bool {
+    let a1 = cm_single(n->b);
+    if (a1 == null) { return false; }
+    var a2: *Node = null;
+    if (n->c != null) {
+        var cn = n->c;
+        a2 = cm_single(cn);
+        if (a2 == null) { return false; }
+        if (sc_find(a2->a->name) != sc_find(a1->a->name)) { return false; }
+    }
+    let c = cm_cond(n->a);
+    if (c == null) { return false; }
+    let s = sc_find(a1->a->name);
+    let x = sc_v[s];
+    let lt = lv_type(a1->a);
+    let clt = lw_type(c->a);
+    let crt = lw_type(c->b);
+    let a = lw(c->a, -1);
+    let b = lw(c->b, -1);
+    let tv = conv_assign(lw(a1->b, -1), lw_type(a1->b), lt, -1);
+    var fv = x;
+    if (a2 != null) { fv = conv_assign(lw(a2->b, -1), lw_type(a2->b), lt, -1); }
+    e_cmov(x, cc_for(c->op, clt, crt), a, b, tv, fv);
+    cm_cnt++;
+    return true;
+}
+// ---- folding of calls by unrolling the callee's AST: a pure interpreter over signed 64-bit integers.
+// Calls whose arguments are all constants (recursive ones included) are evaluated at compile time within a step budget.
+var ce_nm: int[256];
+var ce_vl: int[256];
+var ce_n: int;
+var ce_steps: int;
+var ce_fail: int;
+var ce_ret: int;         // 1 after a return, 2 after break, 3 after continue
+var ce_rv: int;
+var ce_depth: int;
+var ce_fnmap: *Map;
+var ce_cache_built: int;
+
+fn ce_fn_of(name: *u8) -> *Node {
+    if (ce_cache_built == 0) {
+        ce_fnmap = map_new(8192);
+        var q = prog_head;
+        while (q != null) {
+            if (q->kind == N_FN && q->c != null && q->name != null) { map_put(ce_fnmap, q->name, q as *u8); }
+            q = q->next;
+        }
+        ce_cache_built = 1;
+    }
+    return map_get(ce_fnmap, name) as *Node;
+}
+
+fn ce_int_ty(t: *Type) -> bool { return t != null && ((t->kind == T_INT && t->size == 8 && t->sgn != 0) || t->kind == T_BOOL); }
+
+fn ce_lookup(name: *u8, base: int) -> int {
+    var i = ce_n - 1;
+    while (i >= base) { if (ce_nm[i] == (name as int)) { return i; } i--; }
+    return -1;
+}
+
+fn ce_expr(n: *Node, base: int) -> int {
+    ce_steps--;
+    if (ce_steps <= 0) { ce_fail = 1; }
+    if (ce_fail != 0) { return 0; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return n->ival; }
+    if (k == N_ID) {
+        let i = ce_lookup(n->name, base);
+        if (i >= 0) { return ce_vl[i]; }
+        if (sc_find(n->name) < 0 && map_get(syms, n->name) == null) {
+            let c = const_find(n->name);
+            if (c != null) { return c->ival; }
+        }
+        ce_fail = 1; return 0;
+    }
+    if (k == N_UNARY) {
+        let v = ce_expr(n->a, base);
+        if (n->op == '-') { return 0 - v; }
+        if (n->op == '~') { return ~v; }
+        if (n->op == '!') { return v == 0 ? 1 : 0; }
+        ce_fail = 1; return 0;
+    }
+    if (k == N_LOGIC) {
+        let a = ce_expr(n->a, base);
+        if (n->op == OP_ANDAND) { if (a == 0) { return 0; } return ce_expr(n->b, base) != 0 ? 1 : 0; }
+        if (a != 0) { return 1; }
+        return ce_expr(n->b, base) != 0 ? 1 : 0;
+    }
+    if (k == N_TERN) {
+        if (ce_expr(n->a, base) != 0) { return ce_expr(n->b, base); }
+        return ce_expr(n->c, base);
+    }
+    if (k == N_CAST) {
+        if (!ce_int_ty(n->ty) || n->ty->kind == T_BOOL) { ce_fail = 1; return 0; }
+        return ce_expr(n->a, base);
+    }
+    if (k == N_BIN) {
+        let a = ce_expr(n->a, base);
+        let b = ce_expr(n->b, base);
+        if (ce_fail != 0) { return 0; }
+        let op = n->op;
+        if (op == '+') { return a + b; }
+        if (op == '-') { return a - b; }
+        if (op == '*') { return a * b; }
+        if (op == '/' || op == '%') {
+            if (b == 0 || (b == -1 && a == (1 << 63))) { ce_fail = 1; return 0; }
+            return op == '/' ? a / b : a % b;
+        }
+        if (op == '&') { return a & b; }
+        if (op == '|') { return a | b; }
+        if (op == '^') { return a ^ b; }
+        if (op == OP_SHL) { return a << (b & 63); }
+        if (op == OP_SHR) { return a >> (b & 63); }
+        if (op == OP_SHRU) { return a >>> (b & 63); }
+        if (op == '<') { return a < b ? 1 : 0; }
+        if (op == '>') { return a > b ? 1 : 0; }
+        if (op == OP_LE) { return a <= b ? 1 : 0; }
+        if (op == OP_GE) { return a >= b ? 1 : 0; }
+        if (op == OP_EQEQ) { return a == b ? 1 : 0; }
+        if (op == OP_NE) { return a != b ? 1 : 0; }
+        ce_fail = 1; return 0;
+    }
+    if (k == N_ASSIGN) {
+        if (n->a->kind != N_ID) { ce_fail = 1; return 0; }
+        let i = ce_lookup(n->a->name, base);
+        if (i < 0) { ce_fail = 1; return 0; }
+        let r = ce_expr(n->b, base);
+        if (ce_fail != 0) { return 0; }
+        let op = n->op;
+        var o = ce_vl[i];
+        if (op == '=') { o = r; }
+        else {
+            let bop = compound_op(op);
+            if (bop == '+') { o = o + r; } else if (bop == '-') { o = o - r; } else if (bop == '*') { o = o * r; }
+            else if (bop == '&') { o = o & r; } else if (bop == '|') { o = o | r; } else if (bop == '^') { o = o ^ r; }
+            else if (bop == OP_SHL) { o = o << (r & 63); } else if (bop == OP_SHR) { o = o >> (r & 63); }
+            else if ((bop == '/' || bop == '%') && r != 0 && r != -1) { o = bop == '/' ? o / r : o % r; }
+            else { ce_fail = 1; return 0; }
+        }
+        ce_vl[i] = o;
+        return o;
+    }
+    if (k == N_INCDEC) {
+        if (n->a->kind != N_ID) { ce_fail = 1; return 0; }
+        let i = ce_lookup(n->a->name, base);
+        if (i < 0) { ce_fail = 1; return 0; }
+        let o = ce_vl[i];
+        let nv_ = n->op == OP_INC ? o + 1 : o - 1;
+        ce_vl[i] = nv_;
+        return n->flag == 0 ? o : nv_;
+    }
+    if (k == N_CALL) { return ce_call(n, base); }
+    ce_fail = 1; return 0;
+}
+
+fn ce_stmt(n: *Node, base: int) {
+    if (ce_fail != 0 || ce_ret != 0) { return; }
+    ce_steps--;
+    if (ce_steps <= 0) { ce_fail = 1; return; }
+    let k = n->kind;
+    if (k == N_EMPTY) { return; }
+    if (k == N_BLOCK) {
+        let save = ce_n;
+        var s = n->a;
+        while (s != null && ce_ret == 0 && ce_fail == 0) { ce_stmt(s, base); s = s->next; }
+        ce_n = save;
+        return;
+    }
+    if (k == N_EXPR) { ce_expr(n->a, base); return; }
+    if (k == N_LET) {
+        if (n->ty != null && !ce_int_ty(n->ty)) { ce_fail = 1; return; }
+        if (n->ty != null && n->ty->kind == T_BOOL) { ce_fail = 1; return; }
+        var v = 0;
+        if (n->a != null) { v = ce_expr(n->a, base); }
+        if (ce_n >= 250) { ce_fail = 1; return; }
+        ce_nm[ce_n] = n->name as int; ce_vl[ce_n] = v; ce_n++;
+        return;
+    }
+    if (k == N_RETURN) {
+        if (n->a == null) { ce_fail = 1; return; }
+        ce_rv = ce_expr(n->a, base);
+        ce_ret = 1;
+        return;
+    }
+    if (k == N_IF) {
+        if (ce_expr(n->a, base) != 0) { ce_stmt(n->b, base); } else if (n->c != null) { ce_stmt(n->c, base); }
+        return;
+    }
+    if (k == N_WHILE) {
+        while (ce_fail == 0) {
+            if (ce_expr(n->a, base) == 0) { break; }
+            ce_stmt(n->b, base);
+            if (ce_ret == 1) { return; }
+            if (ce_ret == 2) { ce_ret = 0; break; }
+            if (ce_ret == 3) { ce_ret = 0; }
+        }
+        return;
+    }
+    if (k == N_BREAK) { ce_ret = 2; return; }
+    if (k == N_CONTINUE) { ce_ret = 3; return; }
+    ce_fail = 1;
+}
+
+fn ce_call(n: *Node, base: int) -> int {
+    if (n->a->kind != N_ID) { ce_fail = 1; return 0; }
+    if (ce_lookup(n->a->name, base) >= 0) { ce_fail = 1; return 0; }
+    let fn_ = ce_fn_of(n->a->name);
+    if (fn_ == null || fn_->ival != n->ival || ce_depth > 60) { ce_fail = 1; return 0; }
+    if (!ce_int_ty(fn_->ty) || fn_->ty->kind == T_BOOL) { ce_fail = 1; return 0; }
+    var vals: int[16];
+    if (n->ival > 14) { ce_fail = 1; return 0; }
+    var a = n->b;
+    var p = fn_->a;
+    var i = 0;
+    while (a != null && p != null) {
+        if (!ce_int_ty(p->ty) || p->ty->kind == T_BOOL) { ce_fail = 1; return 0; }
+        vals[i] = ce_expr(a, base);
+        a = a->next; p = p->next; i++;
+    }
+    if (ce_fail != 0) { return 0; }
+    let save = ce_n;
+    let nb = ce_n;
+    p = fn_->a; i = 0;
+    while (p != null) {
+        if (ce_n >= 250) { ce_fail = 1; ce_n = save; return 0; }
+        ce_nm[ce_n] = p->name as int; ce_vl[ce_n] = vals[i]; ce_n++;
+        p = p->next; i++;
+    }
+    ce_depth++;
+    let oldret = ce_ret;
+    ce_ret = 0;
+    ce_stmt(fn_->c, nb);
+    var r = ce_rv;
+    if (ce_ret != 1) { ce_fail = 1; }
+    ce_ret = oldret;
+    ce_depth--;
+    ce_n = save;
+    return r;
+}
+
+var cx_cnt: int;
+
+fn o1_try_inline(n: *Node, f: *Sym, dst: int) -> int {
+    if (f->ty == null || !ce_int_ty(f->ty) || f->ty->kind == T_BOOL) { return -2; }
+    // every argument must itself be a compile-time value
+    var a = n->b;
+    while (a != null) {
+        let at = lw_type(a);
+        if (at->kind != T_INT || !is_pure_reg(a)) { return -2; }
+        a = a->next;
+    }
+    ce_n = 0; ce_steps = 400000; ce_fail = 0; ce_ret = 0; ce_depth = 0;
+    let call_node = n;
+    // evaluate with an empty environment: register variables are not constants, so any use of one fails the lookup
+    let save_n = sc_n;
+    let v = ce_call(call_node, 0);
+    sc_n = save_n;
+    if (ce_fail != 0) { return -2; }
+    cx_cnt++;
+    return e_movi(dst, v);
+}
+fn o1_loop_enter(n: *Node) { }
+fn o1_loop_leave(n: *Node) { }
+// ---- IR-level fusion: a*b +/- c  ->  fused multiply-add (only with -mfma / -march=native)
+var fm_cnt: int;
+var fm_uc: int[65536];
+
+fn fm_defines(i: int, v: int) -> bool { return i_d[i] == v; }
+
+fn o1_fma_fuse() {
+    for (v in 0..n_v) { fm_uc[v] = 0; }
+    for (i in 0..n_i) {
+        if (i_op[i] == I_NOP) { continue; }
+        if (i_op[i] == I_CALL) { for (q in 0..i_m[i]) { fm_uc[ca_v[i_k[i] + q]]++; } }
+        ins_uses(i);
+        for (q in 0..n_us) { fm_uc[us[q]]++; }
+    }
+    for (i in 0..n_i) {
+        if (i_op[i] != I_FBIN || i_s[i] != 2) { continue; }
+        let t = i_d[i];
+        if (t < 0 || v_ndef[t] != 1 || fm_uc[t] != 1) { continue; }
+        let a = i_a[i]; let b = i_b[i];
+        var j = i + 1;
+        var found = -1;
+        while (j < n_i && j < i + 24) {
+            let op = i_op[j];
+            if (op == I_LABEL || op == I_JMP || op == I_BR || op == I_FBR || op == I_RET || op == I_CALL) { break; }
+            if (op == I_FBIN && (i_s[j] == 0 || i_s[j] == 1) && (i_a[j] == t || i_b[j] == t)) { found = j; break; }
+            if (op != I_NOP) {
+                ins_uses(j);
+                var uses_t = false;
+                for (q in 0..n_us) { if (us[q] == t) { uses_t = true; } }
+                if (uses_t) { break; }
+                if (i_d[j] == a || i_d[j] == b) { break; }
+            }
+            j++;
+        }
+        if (found < 0) { continue; }
+        let k = i_s[found];
+        var c = -1; var kind = 0;
+        if (i_a[found] == t && i_b[found] != t) { c = i_b[found]; kind = k == 0 ? 0 : 1; }
+        else if (i_b[found] == t && i_a[found] != t) { c = i_a[found]; kind = k == 0 ? 0 : 2; }
+        if (c < 0) { continue; }
+        // a and b must still hold their values at the fused instruction (checked above for the instructions in between)
+        i_op[found] = I_FMA; i_a[found] = a; i_b[found] = b; i_c[found] = c; i_s[found] = kind; i_f[found] = 0;
+        i_op[i] = I_NOP; i_d[i] = -1; v_ndef[t]--;
+        fm_cnt++;
+    }
+}
+
+// ---- loop-invariant memory accesses (scalar promotion): a global / frame scalar that is loaded and stored inside a
+// call-free loop with no pointer-based stores lives in a register for the whole loop.
+var licm_cnt: int;
+var lc_seen: int[65536];       // label -> 1 when it is inside the region being examined
+var lc_key_op: int[16];        // 0 int, 1 double
+var lc_key_f: int[16];
+var lc_key_x: int[16];
+var lc_key_m: int[16];
+var lc_key_v: int[16];
+var lc_key_st: int[16];
+var lc_key_ok: int[16];
+var lc_nk: int;
+
+fn ir_ins(pos: int, cnt: int) {
+    if (n_i + cnt >= MAXI) { o1_bail("function too large for -O1"); }
+    var k = n_i - 1;
+    while (k >= pos) {
+        i_op[k + cnt] = i_op[k]; i_d[k + cnt] = i_d[k]; i_a[k + cnt] = i_a[k]; i_b[k + cnt] = i_b[k]; i_x[k + cnt] = i_x[k];
+        i_m[k + cnt] = i_m[k]; i_k[k + cnt] = i_k[k]; i_s[k + cnt] = i_s[k]; i_f[k + cnt] = i_f[k]; i_c[k + cnt] = i_c[k]; call_sym_ir[k + cnt] = call_sym_ir[k];
+        k--;
+    }
+    n_i += cnt;
+}
+
+fn lc_is_mem(op: int) -> bool { return op == I_LOAD || op == I_STORE || op == I_FLOAD || op == I_FSTORE; }
+fn lc_is_store(op: int) -> bool { return op == I_STORE || op == I_FSTORE; }
+
+/// a direct scalar slot: section-relative, or frame-relative without an index
+fn lc_direct(i: int) -> bool { return i_f[i] == 4 || (i_f[i] == 2 && i_x[i] < 0); }
+
+fn lc_find(i: int) -> int {
+    let fp = (i_op[i] == I_FLOAD || i_op[i] == I_FSTORE) ? 1 : 0;
+    for (q in 0..lc_nk) {
+        if (lc_key_op[q] == fp && lc_key_f[q] == i_f[i] && lc_key_m[q] == i_m[i] && (i_f[i] != 4 || lc_key_x[q] == i_x[i])) { return q; }
+    }
+    return -1;
+}
+
+fn lc_loop(i: int) -> bool {
+    // i: the entry jmp; i + 1: the body label
+    let lbody = i_k[i + 1];
+    let lcond = i_k[i];
+    var e = -1;
+    var q = i + 2;
+    while (q < n_i) {
+        if ((i_op[q] == I_BR || i_op[q] == I_FBR) && i_k[q] == lbody) { e = q; }
+        q++;
+    }
+    if (e < 0) { return false; }
+    // the region: labels defined inside
+    var cond_in = false;
+    for (q in i + 1..e + 1) { if (i_op[q] == I_LABEL) { lc_seen[i_k[q]] = 1; if (i_k[q] == lcond) { cond_in = true; } } }
+    var ok = cond_in;
+    lc_nk = 0;
+    // pass 1: legality and candidates
+    for (q in i + 2..e + 1) {
+        let op = i_op[q];
+        if (op == I_CALL || op == I_RET || op == I_VSTORE || (op >= I_TRYIN && op <= I_THROW)) { ok = false; break; }
+        if (op == I_JMP || op == I_BR || op == I_FBR) { if (lc_seen[i_k[q]] == 0) { ok = false; break; } }
+        if (lc_is_mem(op)) {
+            if (lc_is_store(op) && !lc_direct(q)) { ok = false; break; }
+            if (lc_direct(q) && i_k[q] == 8 && lc_find(q) < 0 && lc_nk < 16) {
+                lc_key_op[lc_nk] = (op == I_FLOAD || op == I_FSTORE) ? 1 : 0;
+                lc_key_f[lc_nk] = i_f[q]; lc_key_x[lc_nk] = i_x[q]; lc_key_m[lc_nk] = i_m[q]; lc_key_st[lc_nk] = 0; lc_key_ok[lc_nk] = 1;
+                lc_nk++;
+            }
+        }
+    }
+    for (q in i + 1..e + 1) { if (i_op[q] == I_LABEL) { lc_seen[i_k[q]] = 0; } }
+    if (!ok || lc_nk == 0) { return false; }
+    // pass 2: a candidate dies when another access of a different shape overlaps its bytes
+    for (q in i + 2..e + 1) {
+        if (!lc_is_mem(i_op[q]) || !lc_direct(q)) { continue; }
+        for (c in 0..lc_nk) {
+            if (lc_key_f[c] != i_f[q]) { continue; }
+            if (i_f[q] == 4 && lc_key_x[c] != i_x[q]) { continue; }
+            let fp = (i_op[q] == I_FLOAD || i_op[q] == I_FSTORE) ? 1 : 0;
+            let same = lc_key_m[c] == i_m[q] && i_k[q] == 8 && lc_key_op[c] == fp;
+            if (!same) {
+                let lo = i_m[q]; let hi = i_m[q] + i_k[q];
+                if (lo < lc_key_m[c] + 8 && lc_key_m[c] < hi) { lc_key_ok[c] = 0; }
+            }
+        }
+    }
+    var any = false;
+    for (c in 0..lc_nk) { if (lc_key_ok[c] != 0) { any = true; } }
+    if (!any) { return false; }
+    // create the registers
+    for (c in 0..lc_nk) { lc_key_v[c] = lc_key_ok[c] != 0 ? nv(lc_key_op[c] == 1 ? 1 : 0) : -1; }
+    // rewrite the loop body
+    for (q in i + 2..e + 1) {
+        if (!lc_is_mem(i_op[q]) || !lc_direct(q) || i_k[q] != 8) { continue; }
+        let c = lc_find(q);
+        if (c < 0 || lc_key_v[c] < 0) { continue; }
+        let pv = lc_key_v[c];
+        let fp = lc_key_op[c];
+        if (lc_is_store(i_op[q])) {
+            let src = i_b[q];
+            i_op[q] = fp == 1 ? I_FMOV : I_MOV; i_d[q] = pv; i_a[q] = src; i_b[q] = -1; i_x[q] = -1; i_m[q] = 0; i_k[q] = 0; i_s[q] = 0; i_f[q] = 0; i_c[q] = -1;
+            v_ndef[pv]++;
+            lc_key_st[c] = 1;
+        } else {
+            i_op[q] = fp == 1 ? I_FMOV : I_MOV; i_a[q] = pv; i_b[q] = -1; i_x[q] = -1; i_m[q] = 0; i_k[q] = 0; i_s[q] = 0; i_f[q] = 0; i_c[q] = -1;
+        }
+    }
+    // store-backs after the loop (highest position first so `i` stays valid), then the preheader loads
+    var nst = 0;
+    for (c in 0..lc_nk) { if (lc_key_v[c] >= 0 && lc_key_st[c] != 0) { nst++; } }
+    if (nst > 0) {
+        ir_ins(e + 1, nst);
+        var w = e + 1;
+        for (c in 0..lc_nk) {
+            if (lc_key_v[c] >= 0 && lc_key_st[c] != 0) {
+                i_op[w] = lc_key_op[c] == 1 ? I_FSTORE : I_STORE; i_d[w] = -1; i_a[w] = -1; i_b[w] = lc_key_v[c]; i_x[w] = lc_key_x[c];
+                i_m[w] = lc_key_m[c]; i_k[w] = 8; i_s[w] = 1; i_f[w] = lc_key_f[c]; i_c[w] = -1;
+                w++;
+            }
+        }
+    }
+    var nl = 0;
+    for (c in 0..lc_nk) { if (lc_key_v[c] >= 0) { nl++; } }
+    ir_ins(i, nl);
+    var w = i;
+    for (c in 0..lc_nk) {
+        if (lc_key_v[c] >= 0) {
+            i_op[w] = lc_key_op[c] == 1 ? I_FLOAD : I_LOAD; i_d[w] = lc_key_v[c]; i_a[w] = -1; i_b[w] = -1; i_x[w] = lc_key_x[c];
+            i_m[w] = lc_key_m[c]; i_k[w] = 8; i_s[w] = 1; i_f[w] = lc_key_f[c]; i_c[w] = 0;
+            v_ndef[lc_key_v[c]]++;
+            licm_cnt++;
+            w++;
+        }
+    }
+    return true;
+}
+
+fn o1_licm() {
+    // collect loop entries: jmp L ; label B
+    var starts: int[512];
+    var ns = 0;
+    for (i in 0..n_i - 1) {
+        if (i_op[i] == I_JMP && i_op[i + 1] == I_LABEL && ns < 512) { starts[ns] = i; ns++; }
+    }
+    var q = ns - 1;
+    while (q >= 0) {
+        lc_loop(starts[q]);
+        q--;
+    }
+}
+
+/// loop-invariant pure computations (global addresses, address arithmetic on invariant registers) move to the preheader
+var hl_in: int[65536];
+
+fn o1_hoist_loop(i: int) {
+    let lbody = i_k[i + 1];
+    var e = -1;
+    var q = i + 2;
+    while (q < n_i) { if ((i_op[q] == I_BR || i_op[q] == I_FBR) && i_k[q] == lbody) { e = q; } q++; }
+    if (e < 0) { return; }
+    for (q in i + 2..e + 1) { if (i_d[q] >= 0) { hl_in[i_d[q]] = 1; } }
+    var pos: int[16];
+    var cnt = 0;
+    for (q in i + 2..e + 1) {
+        let op = i_op[q];
+        let d = i_d[q];
+        if (d < 0 || cnt >= 16 || !is_pure_op(op) || (op >= I_VLOAD && op <= I_VZERO) || v_ndef[d] != 1) { continue; }
+        ins_uses(q);
+        var inv = true;
+        for (u in 0..n_us) { if (hl_in[us[u]] != 0) { inv = false; } }
+        if (!inv) { continue; }
+        pos[cnt] = q; cnt++;
+        hl_in[d] = 0;
+    }
+    for (q in i + 2..e + 1) { if (i_d[q] >= 0) { hl_in[i_d[q]] = 0; } }
+    if (cnt == 0) { return; }
+    // identical values hoisted from sibling loops (global addresses, i*n, ...): keep one, rename the others' uses to it
+    for (c in 0..cnt) {
+        let q2 = pos[c];
+        if (i_d[q2] < 0 || i_op[q2] == I_NOP) { continue; }
+        for (c0 in 0..c) {
+            let q1 = pos[c0];
+            if (i_d[q1] < 0 || i_op[q1] != i_op[q2] || i_a[q1] != i_a[q2] || i_b[q1] != i_b[q2] || i_x[q1] != i_x[q2] || i_m[q1] != i_m[q2] || i_k[q1] != i_k[q2] ||
+                i_s[q1] != i_s[q2] || i_f[q1] != i_f[q2] || i_c[q1] != i_c[q2] || v_cls[i_d[q1]] != v_cls[i_d[q2]]) { continue; }
+            let dd = i_d[q2];
+            let ds = i_d[q1];
+            for (r in 0..n_i) {
+                let rop = i_op[r];
+                if (rop == I_NOP || rop == I_GADDR) { continue; }
+                ins_uses(r);
+                var hit = false;
+                for (u in 0..n_us) { if (us[u] == dd) { hit = true; } }
+                if (rop == I_CALL) { for (u in 0..i_m[r]) { if (ca_v[i_k[r] + u] == dd) { ca_v[i_k[r] + u] = ds; } } }
+                if (!hit) { continue; }
+                let addr_op = rop == I_LEA || rop == I_LOAD || rop == I_FLOAD || rop == I_VLOAD || rop == I_STORE || rop == I_FSTORE || rop == I_VSTORE || rop == I_BINM || rop == I_RMW || rop == I_RMWI;
+                let imm_b = (rop == I_BIN || rop == I_MUL || rop == I_SHIFT || rop == I_SETCC || rop == I_BR || rop == I_CMOV) && (i_f[r] & 1) != 0;
+                if (i_a[r] == dd && (!addr_op || (i_f[r] & 6) == 0)) { i_a[r] = ds; }
+                if (i_b[r] == dd && !imm_b) { i_b[r] = ds; }
+                if (i_x[r] == dd && (!addr_op || (i_f[r] & 4) == 0)) { i_x[r] = ds; }
+                if (i_c[r] == dd && (rop == I_CMOV || rop == I_FMA)) { i_c[r] = ds; }
+            }
+            i_op[q2] = I_NOP; i_d[q2] = -1; i_a[q2] = -1; i_b[q2] = -1; i_x[q2] = -1;
+            break;
+        }
+    }
+    ir_ins(i, cnt);
+    for (c in 0..cnt) {
+        let from = pos[c] + cnt;
+        let to = i + c;
+        i_op[to] = i_op[from]; i_d[to] = i_d[from]; i_a[to] = i_a[from]; i_b[to] = i_b[from]; i_x[to] = i_x[from];
+        i_m[to] = i_m[from]; i_k[to] = i_k[from]; i_s[to] = i_s[from]; i_f[to] = i_f[from]; i_c[to] = i_c[from];
+        i_op[from] = I_NOP; i_d[from] = -1; i_a[from] = -1; i_b[from] = -1; i_x[from] = -1;
+    }
+}
+
+fn o1_hoist() {
+    var starts: int[512];
+    var ns = 0;
+    for (i in 0..n_i - 1) { if (i_op[i] == I_JMP && i_op[i + 1] == I_LABEL && ns < 512) { starts[ns] = i; ns++; } }
+    var q = ns - 1;
+    while (q >= 0) { o1_hoist_loop(starts[q]); q--; }
+}
+
+// ---- memory-operand folding: `d = r op load` becomes one instruction, `load; op; store` of one address becomes `op [mem], r`
+var mf_uc: int[65536];
+var mf_cnt: int;
+
+fn mf_count() {
+    for (v in 0..n_v) { mf_uc[v] = 0; }
+    for (i in 0..n_i) {
+        if (i_op[i] == I_NOP) { continue; }
+        if (i_op[i] == I_CALL) { for (q in 0..i_m[i]) { mf_uc[ca_v[i_k[i] + q]]++; } }
+        ins_uses(i);
+        for (q in 0..n_us) { mf_uc[us[q]]++; }
+    }
+}
+
+fn mf_next(i: int) -> int {
+    var j = i + 1;
+    while (j < n_i && i_op[j] == I_NOP) { j++; }
+    return j;
+}
+
+fn mf_same_addr(a: int, b: int) -> bool {
+    return i_f[a] == i_f[b] && i_a[a] == i_a[b] && i_x[a] == i_x[b] && i_m[a] == i_m[b] && i_s[a] == i_s[b];
+}
+
+fn o1_memfuse() {
+    mf_count();
+    var i = 0;
+    while (i < n_i) {
+        // t = a & imm; if (t ==/!= 0) goto L   ->   test a, imm ; jcc
+        if (i_op[i] == I_BIN && i_f[i] == 1 && i_s[i] == ALU_AND && i_d[i] >= 0 && v_ndef[i_d[i]] == 1 && mf_uc[i_d[i]] == 1) {
+            let jb = mf_next(i);
+            if (jb < n_i && i_op[jb] == I_BR && i_f[jb] == 1 && i_a[jb] == i_d[i] && i_m[jb] == 0 && (i_s[jb] == CC_E || i_s[jb] == CC_NE)) {
+                i_f[jb] = 17; i_a[jb] = i_a[i]; i_m[jb] = i_m[i];
+                i_op[i] = I_NOP; i_d[i] = -1; i_a[i] = -1; i_b[i] = -1; i_x[i] = -1;
+                i = jb;
+                continue;
+            }
+        }
+        // lea t,[a+x*s+m1]; lea d,[t+m2]  ->  lea d,[a+x*s+m1+m2]
+        if (i_op[i] == I_LEA && i_f[i] == 0 && i_d[i] >= 0 && v_ndef[i_d[i]] == 1 && mf_uc[i_d[i]] == 1) {
+            let j2 = mf_next(i);
+            if (j2 < n_i && i_op[j2] == I_BIN && i_f[j2] == 1 && (i_s[j2] == ALU_ADD || i_s[j2] == ALU_SUB) && i_a[j2] == i_d[i] && i_d[j2] >= 0) {
+                let dsp = i_s[j2] == ALU_ADD ? i_m[j2] : 0 - i_m[j2];
+                if (fits32(i_m[i] + dsp)) {
+                    i_op[j2] = I_LEA; i_m[j2] = i_m[i] + dsp; i_k[j2] = 0; i_f[j2] = 0; i_c[j2] = -1; i_b[j2] = -1;
+                    i_a[j2] = i_a[i]; i_x[j2] = i_x[i]; i_s[j2] = i_s[i];
+                    i_op[i] = I_NOP; i_d[i] = -1; i_a[i] = -1; i_b[i] = -1; i_x[i] = -1;
+                    i = j2;
+                    continue;
+                }
+            }
+            if (j2 < n_i && i_op[j2] == I_LEA && i_f[j2] == 0 && i_a[j2] == i_d[i] && i_x[j2] < 0 && i_d[j2] != i_d[i] && fits32(i_m[i] + i_m[j2])) {
+                i_m[j2] = i_m[i] + i_m[j2];
+                i_a[j2] = i_a[i]; i_x[j2] = i_x[i]; i_s[j2] = i_s[i];
+                i_op[i] = I_NOP; i_d[i] = -1; i_a[i] = -1; i_b[i] = -1; i_x[i] = -1;
+                i = j2;
+                continue;
+            }
+        }
+        if (i_op[i] == I_LOAD && i_k[i] == 8) {
+            let d = i_d[i];
+            let j = mf_next(i);
+            if (j < n_i && d >= 0 && v_ndef[d] == 1 && mf_uc[d] == 1 && i_op[j] == I_BIN && (i_f[j] & 1) == 0 && i_b[j] != i_a[j]) {
+                // load; op; store of the same address -> op [mem], r  (or imm)
+                let st = mf_next(j);
+                if (i_a[j] == d && i_d[j] >= 0 && v_ndef[i_d[j]] == 1 && mf_uc[i_d[j]] == 1 && st < n_i && i_op[st] == I_STORE && i_k[st] == 8 &&
+                    i_b[st] == i_d[j] && mf_same_addr(i, st) && i_b[j] != d) {
+                    let kind = i_s[j];
+                    let r = i_b[j];
+                    i_op[st] = I_RMW; i_k[st] = kind; i_b[st] = r;
+                    i_op[i] = I_NOP; i_d[i] = -1; i_op[j] = I_NOP; i_d[j] = -1;
+                    mf_cnt++;
+                    i = st + 1;
+                    continue;
+                }
+                // d = r op load
+                if (i_b[j] == d && i_a[j] != d) {
+                    i_op[j] = I_BINM; i_k[j] = i_s[j]; i_b[j] = i_a[j]; i_a[j] = i_a[i]; i_x[j] = i_x[i]; i_m[j] = i_m[i]; i_s[j] = i_s[i]; i_f[j] = i_f[i];
+                    i_op[i] = I_NOP; i_d[i] = -1; v_ndef[d]--;
+                    mf_cnt++;
+                    i = j + 1;
+                    continue;
+                }
+                if (i_a[j] == d && i_b[j] != d && is_commutative(i_s[j])) {
+                    i_op[j] = I_BINM; i_k[j] = i_s[j]; i_a[j] = i_a[i]; i_x[j] = i_x[i]; i_m[j] = i_m[i]; i_s[j] = i_s[i]; i_f[j] = i_f[i];
+                    i_op[i] = I_NOP; i_d[i] = -1; v_ndef[d]--;
+                    mf_cnt++;
+                    i = j + 1;
+                    continue;
+                }
+            }
+            // load; op imm; store -> op [mem], imm
+            if (j < n_i && d >= 0 && v_ndef[d] == 1 && mf_uc[d] == 1 && i_op[j] == I_BIN && (i_f[j] & 1) != 0 && i_a[j] == d) {
+                let st = mf_next(j);
+                if (i_d[j] >= 0 && v_ndef[i_d[j]] == 1 && mf_uc[i_d[j]] == 1 && st < n_i && i_op[st] == I_STORE && i_k[st] == 8 &&
+                    i_b[st] == i_d[j] && mf_same_addr(i, st)) {
+                    i_op[st] = I_RMWI; i_k[st] = i_s[j]; i_c[st] = i_m[j]; i_b[st] = -1;
+                    i_op[i] = I_NOP; i_d[i] = -1; i_op[j] = I_NOP; i_d[j] = -1;
+                    mf_cnt++;
+                    i = st + 1;
+                    continue;
+                }
+            }
+        }
+        i++;
+    }
+}
+
+// ---- local CSE: an identical pure lea / ALU op later in the same basic block reuses the earlier result
+fn lcse_rename(dd: int, ds: int) {
+    for (r in 0..n_i) {
+        let rop = i_op[r];
+        if (rop == I_NOP || rop == I_GADDR) { continue; }
+        ins_uses(r);
+        var hit = false;
+        for (u in 0..n_us) { if (us[u] == dd) { hit = true; } }
+        if (rop == I_CALL) { for (u in 0..i_m[r]) { if (ca_v[i_k[r] + u] == dd) { ca_v[i_k[r] + u] = ds; } } }
+        if (!hit) { continue; }
+        let addr_op = rop == I_LEA || rop == I_LOAD || rop == I_FLOAD || rop == I_VLOAD || rop == I_STORE || rop == I_FSTORE || rop == I_VSTORE || rop == I_BINM || rop == I_RMW || rop == I_RMWI;
+        let imm_b = (rop == I_BIN || rop == I_MUL || rop == I_SHIFT || rop == I_SETCC || rop == I_BR || rop == I_CMOV) && (i_f[r] & 1) != 0;
+        if (i_a[r] == dd && (!addr_op || (i_f[r] & 6) == 0)) { i_a[r] = ds; }
+        if (i_b[r] == dd && !imm_b) { i_b[r] = ds; }
+        if (i_x[r] == dd && (!addr_op || (i_f[r] & 4) == 0)) { i_x[r] = ds; }
+        if (i_c[r] == dd && (rop == I_CMOV || rop == I_FMA)) { i_c[r] = ds; }
+    }
+}
+
+fn lcse_ok(op: int, f: int) -> bool {
+    if (op == I_LEA) { return (f & 6) == 0; }
+    return op == I_BIN || op == I_MUL;
+}
+
+fn o1_lcse() {
+    for (i in 0..n_i) {
+        let op = i_op[i];
+        let d = i_d[i];
+        if (d < 0 || !lcse_ok(op, i_f[i]) || v_ndef[d] != 1 || v_cls[d] != 0) { continue; }
+        let a = i_a[i];
+        let b = i_b[i];
+        let x = i_x[i];
+        var j = i + 1;
+        var lim = 0;
+        while (j < n_i && lim < 48) {
+            let o2 = i_op[j];
+            if (o2 == I_LABEL || o2 == I_CALL) { break; }
+            let d2 = i_d[j];
+            if (d2 >= 0 && (d2 == a || d2 == b || d2 == x || d2 == d)) {
+                if (d2 != d || v_ndef[d] != 1) { break; }
+            }
+            if (o2 == op && d2 >= 0 && d2 != d && v_ndef[d2] == 1 && v_cls[d2] == 0 && i_a[j] == a && i_b[j] == b && i_x[j] == x && i_m[j] == i_m[i] && i_k[j] == i_k[i] &&
+                i_s[j] == i_s[i] && i_f[j] == i_f[i] && i_c[j] == i_c[i] && d2 != a && d2 != b && d2 != x) {
+                lcse_rename(d2, d);
+                i_op[j] = I_NOP; i_d[j] = -1; i_a[j] = -1; i_b[j] = -1; i_x[j] = -1;
+            }
+            j++; lim++;
+        }
+    }
+}
+
+// ---- copy coalescing:  t = a op b ; x = t   (t a single-use temporary)   becomes   x = a op b
+var co_cnt: int;
+fn o1_coalesce() {
+    for (v in 0..n_v) { use_cnt[v] = 0; }
+    for (i in 0..n_i) {
+        if (i_op[i] == I_NOP) { continue; }
+        if (i_op[i] == I_CALL) { for (q in 0..i_m[i]) { use_cnt[ca_v[i_k[i] + q]]++; } }
+        ins_uses(i);
+        for (q in 0..n_us) { use_cnt[us[q]]++; }
+    }
+    var i = 0;
+    while (i < n_i) {
+        let op = i_op[i];
+        if (op == I_BIN || op == I_LEA || op == I_MUL || op == I_SHIFT || op == I_NEG || op == I_NOT || op == I_EXT || op == I_LOAD || op == I_FBIN || op == I_FLOAD) {
+            var j = i + 1;
+            while (j < n_i && i_op[j] == I_NOP) { j++; }
+            let t = i_d[i];
+            if (j < n_i && i_op[j] == ((op == I_FBIN || op == I_FLOAD) ? I_FMOV : I_MOV) && t >= 0 && i_a[j] == t && use_cnt[t] == 1 && v_ndef[t] == 1 && v_loc[t] == 0) {
+                let x = i_d[j];
+                if (x >= 0 && x != t && v_cls[x] == v_cls[t]) {
+                    ins_uses(i);
+                    var nx = 0;
+                    for (q in 0..n_us) { if (us[q] == x) { nx++; } }
+                    var bad = nx > 1;
+                    if (op == I_FBIN) { bad = false; }          // em_fbin handles a destination that aliases either operand
+                    if (nx == 1 && !(i_a[i] == x && (op == I_FBIN || op == I_BIN || op == I_MUL || op == I_SHIFT || op == I_NEG || op == I_NOT || op == I_EXT))) { bad = true; }
+                    if (!bad) { i_d[i] = x; i_op[j] = I_NOP; i_d[j] = -1; v_ndef[t] = 0; co_cnt++; }
+                }
+            }
+        }
+        i++;
+    }
+}
+
+fn o1_ir_opt() {
+    o1_hoist();
+    o1_licm();
+    o1_lcse();
+    if (opt_fma != 0) { o1_fma_fuse(); }
+    o1_memfuse();
+    o1_coalesce();
+}
+
+// ---- SSE2 loop vectoriser: `for (i in lo..hi) { D[i] = <expr of X[i] and invariants>; }` and integer reductions `s += X[i]`.
+// A vector loop handles whole groups of lanes; the ordinary loop that follows finishes the remainder (or runs everything
+// when the runtime alias check fails).
+var vz_iv: *u8;
+var vz_et: *Type;
+var vz_dbl: int;
+var vz_sz: int;
+var vz_nl: int;
+var vz_ld: int[8];        // the N_INDEX nodes that are loaded
+var vz_ni: int;
+var vz_inv: int[8];       // invariant sub-expressions
+var vz_invv: int[8];
+var vec_cnt: int;
+var vz_vb: int = 16;      // bytes per vector (16 SSE2, 32 AVX2)
+var vz_disp: int;        // byte displacement of the copy being emitted (the body is unrolled twice)
+
+fn vz_mentions(n: *Node) -> bool {
+    if (n == null) { return false; }
+    if (n->kind == N_ID && n->name == vz_iv) { return true; }
+    return vz_mentions(n->a) || vz_mentions(n->b) || vz_mentions(n->c);
+}
+
+/// the index is `i`, `i + inv` or `inv + i` where inv is loop-invariant and made of registers
+fn vz_is_iv(x: *Node) -> bool { return x->kind == N_ID && x->name == vz_iv; }
+fn vz_idx_ok(b: *Node) -> bool {
+    if (vz_is_iv(b)) { return true; }
+    if (b->kind != N_BIN || b->op != '+') { return false; }
+    if (vz_is_iv(b->a)) { return !vz_mentions(b->b) && is_pure_reg(b->b) && lw_type(b->b)->kind == T_INT; }
+    if (vz_is_iv(b->b)) { return !vz_mentions(b->a) && is_pure_reg(b->a) && lw_type(b->a)->kind == T_INT; }
+    return false;
+}
+/// the invariant part of the index, or null
+fn vz_off(b: *Node) -> *Node {
+    if (vz_is_iv(b)) { return null; }
+    if (vz_is_iv(b->a)) { return b->b; }
+    return b->a;
+}
+
+fn vz_base_ok(a: *Node) -> bool {
+    if (a->kind != N_ID) { return false; }
+    let s = sc_find(a->name);
+    if (s >= 0) {
+        let t = sc_ty[s] as *Type;
+        if (sc_kind[s] == 0) { return t->kind == T_PTR; }
+        return t->kind == T_ARR;
+    }
+    let g = map_get(syms, a->name) as *Sym;
+    return g != null && g->kind == S_GLOBAL && g->ty->kind == T_ARR;
+}
+
+fn vz_elem(n: *Node) -> *Type {
+    if (!vz_base_ok(n->a)) { return null; }
+    if (!vz_idx_ok(n->b)) { return null; }
+    let t = lv_type(n);
+    return t;
+}
+
+fn vz_et_ok(t: *Type, red: bool) -> bool {
+    if (t == null) { return false; }
+    if (t->kind == T_FLT) { return t->size == 8 && !red; }
+    if (t->kind == T_INT) { return t->size == 8 || (t->size == 4 && !red); }
+    return false;
+}
+
+fn vz_same_et(t: *Type) -> bool {
+    if (t == null) { return false; }
+    if (vz_et->kind == T_FLT) { return t->kind == T_FLT && t->size == 8; }
+    return t->kind == T_INT && t->size == vz_et->size;
+}
+
+fn vz_collect(n: *Node) -> bool {
+    if (n->kind == N_INDEX && vz_idx_ok(n->b)) {
+        let t = vz_elem(n);
+        if (!vz_same_et(t)) { return false; }
+        for (q in 0..vz_nl) { if ((vz_ld[q] as *Node) == n) { return true; } }
+        if (vz_nl >= 8) { return false; }
+        vz_ld[vz_nl] = n as int; vz_nl++;
+        return true;
+    }
+    if (!vz_mentions(n)) {
+        if (!is_pure_reg(n)) { return false; }
+        let t = lw_type(n);
+        if (vz_dbl != 0) { if (t->kind != T_FLT || t->size != 8) { return false; } }
+        else { if (t->kind != T_INT) { return false; } }
+        for (q in 0..vz_ni) { if ((vz_inv[q] as *Node) == n) { return true; } }
+        if (vz_ni >= 8) { return false; }
+        vz_inv[vz_ni] = n as int; vz_ni++;
+        return true;
+    }
+    if (n->kind == N_TERN) {
+        // select: compare + blend on int32 and double lanes (SSE2 and AVX2), int64 lanes (AVX2: needs a 64-bit compare)
+        if (vz_dbl == 0 && vz_sz == 8 && opt_avx2 == 0) { return false; }
+        if (vz_dbl == 0 && vz_sz != 8 && vz_sz != 4) { return false; }
+        if (vz_dbl == 0 && vz_et->sgn == 0) { vz_usel = 1; }
+        let c = n->a;
+        if (c->kind != N_BIN || !is_cmp_op(c->op)) { return false; }
+        return vz_collect(c->a) && vz_collect(c->b) && vz_collect(n->b) && vz_collect(n->c);
+    }
+    if (n->kind == N_BIN) {
+        let op = n->op;
+        if (vz_dbl != 0) { if (!(op == '+' || op == '-' || op == '*' || op == '/')) { return false; } }
+        else { if (!(op == '+' || op == '-' || op == '&' || op == '|' || op == '^')) { return false; } }
+        return vz_collect(n->a) && vz_collect(n->b);
+    }
+    return false;
+}
+
+fn vz_new() -> int { let r = nv(1); v_vec[r] = 1; return r; }
+
+var vz_usel: int;         // an unsigned-lane select needs the sign-bit vector
+var vz_sbv: int;
+// base pointers: &array[invariant part of the index], computed once before the loop; the loop then addresses [base + i*size]
+var vz_bn: int[24];          // element node ...
+var vz_bv: int[24];          // ... and the vreg holding its base
+var vz_nb: int;
+var vz_ivv: int;
+fn vz_base_find(n: *Node) -> int {
+    for (q in 0..vz_nb) { if ((vz_bn[q] as *Node) == n) { return vz_bv[q]; } }
+    return -1;
+}
+
+/// the pending address (ad_*) of element n for the copy being emitted
+fn vz_addr(n: *Node) {
+    let bv = vz_base_find(n);
+    if (bv < 0) { lw_addr(n); ad_o = ad_o + vz_disp; return; }
+    ad_reset();
+    ad_v = bv; ad_i = vz_ivv; ad_s = vz_sz; ad_o = vz_disp;
+}
+
+/// before the loop: one base pointer per distinct (array, invariant index part); nodes with the same pair share it
+fn vz_make_base(n: *Node) {
+    if (vz_nb >= 24) { return; }
+    let off = vz_off(n->b);
+    for (q in 0..vz_nb) {
+        let m = vz_bn[q] as *Node;
+        if (m->a->kind == N_ID && n->a->kind == N_ID && m->a->name == n->a->name) {
+            let o2 = vz_off(m->b);
+            if ((off == null && o2 == null) || (off != null && o2 != null && ts_same(off, o2))) { vz_bn[vz_nb] = n as int; vz_bv[vz_nb] = vz_bv[q]; vz_nb++; return; }
+        }
+    }
+    let tm = node_at(N_INDEX, n);
+    tm->a = n->a;
+    tm->b = off == null ? ts_num(0, n) : off;
+    lw_addr(tm);
+    ad_to_reg();
+    vz_bn[vz_nb] = n as int; vz_bv[vz_nb] = ad_v; vz_nb++;
+}
+
+var vz_mn: int[64];
+var vz_mv: int[64];
+var vz_mc: int;
+
+fn vz_emit(n: *Node) -> int {
+    for (q in 0..vz_mc) { if (vz_mn[q] == (n as int)) { return vz_mv[q]; } }
+    let r = vz_emit1(n);
+    if (vz_mc < 64) { vz_mn[vz_mc] = n as int; vz_mv[vz_mc] = r; vz_mc++; }
+    return r;
+}
+
+fn vz_emit1(n: *Node) -> int {
+    for (q in 0..vz_ni) { if ((vz_inv[q] as *Node) == n) { return vz_invv[q]; } }
+    if (n->kind == N_TERN) {
+        let c = n->a;
+        var x = vz_emit(c->a);
+        var y = vz_emit(c->b);
+        var tv = vz_emit(n->b);
+        var fv = vz_emit(n->c);
+        let op = c->op;
+        let m = vz_new();
+        if (vz_dbl != 0) {
+            // cmppd predicates: 0 eq, 1 lt, 2 le, 4 neq (true for NaN, like C's !=); > and >= swap the operands
+            var l = x; var r = y; var pred = 0;
+            if (op == '<') { pred = 1; } else if (op == '>') { pred = 1; l = y; r = x; }
+            else if (op == OP_LE) { pred = 2; } else if (op == OP_GE) { pred = 2; l = y; r = x; }
+            else if (op == OP_EQEQ) { pred = 0; } else { pred = 4; }
+            emit_ir(I_VCMP, m, l, r, -1, 0, 8, pred, 1, -1);
+        } else {
+            if (vz_et->sgn == 0) {
+                // unsigned lanes: flip the sign bit of both sides, then compare as signed
+                let fx = vz_new(); emit_ir(I_VBIN, fx, x, vz_sbv, -1, 0, vz_sz, 4, 0, -1); x = fx;
+                let fy = vz_new(); emit_ir(I_VBIN, fy, y, vz_sbv, -1, 0, vz_sz, 4, 0, -1); y = fy;
+            }
+            var gt = true;                       // mask from a > b (else a == b)
+            var l = x; var r = y;
+            var swap = false;
+            if (op == '<') { l = y; r = x; }
+            else if (op == '>') { }
+            else if (op == OP_LE) { swap = true; }
+            else if (op == OP_GE) { l = y; r = x; swap = true; }
+            else if (op == OP_EQEQ) { gt = false; }
+            else { gt = false; swap = true; }
+            emit_ir(I_VCMP, m, l, r, -1, 0, vz_sz, gt ? 0 : 1, 0, -1);
+            if (swap) { let t = tv; tv = fv; fv = t; }
+        }
+        let d = vz_new();
+        emit_ir(I_VBLEND, d, fv, tv, m, 0, vz_sz, 0, vz_dbl, -1);
+        return d;
+    }
+    if (n->kind == N_INDEX && vz_idx_ok(n->b)) {
+        vz_addr(n);
+        let r = vz_new();
+        emit_ir(I_VLOAD, r, ad_v, -1, ad_fl == 4 ? ad_sec : ad_i, ad_o, vz_vb, ad_s, ad_fl, vz_dbl);
+        return r;
+    }
+    for (q in 0..vz_ni) { if ((vz_inv[q] as *Node) == n) { return vz_invv[q]; } }
+    let a = vz_emit(n->a);
+    let b = vz_emit(n->b);
+    var code = 0;
+    let op = n->op;
+    if (op == '-') { code = 1; } else if (op == '&') { code = 2; } else if (op == '|') { code = 3; } else if (op == '^') { code = 4; }
+    else if (op == '*') { code = 5; } else if (op == '/') { code = 6; }
+    let d = vz_new();
+    emit_ir(I_VBIN, d, a, b, -1, 0, vz_sz, code, vz_dbl, -1);
+    return d;
+}
+
+fn vz_log2(sz: int) -> int { if (sz == 4) { return 2; } return 3; }
+
+/// the address of element 0 of the array/pointer designated by `base`
+fn vz_base_ptr(base: *Node, like: *Node) -> int {
+    let idx = node_at(N_INDEX, like);
+    idx->a = base; idx->b = o1_mk_int(0, like, ty_int);
+    let pn = mk_un('&', idx, like, ptr_to(vz_et));
+    return lw(pn, -1);
+}
+
+// ---- calls inside a vectorizable expression: `if (c) { v = e; } ... return v;` bodies become nested selects
+var vx_nm: int[8];          // parameter names ...
+var vx_val: int[8];         // ... and the expression each currently stands for
+var vx_n: int;
+var vx_fail: bool;
+
+fn vx_clone(n: *Node) -> *Node {
+    if (n == null) { return null; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL || k == N_FLT) { return n; }
+    if (k == N_ID) {
+        for (q in 0..vx_n) { if ((vx_nm[q] as *u8) == n->name) { return vx_val[q] as *Node; } }
+        if (sc_find(n->name) >= 0) { vx_fail = true; }       // a caller local that the callee must not see
+        return n;
+    }
+    if (k == N_UNARY && (n->op == '&' || n->op == '*')) { vx_fail = true; return n; }
+    if (k != N_BIN && k != N_UNARY && k != N_TERN && k != N_CAST && k != N_INDEX) { vx_fail = true; return n; }
+    let m = node_at(k, n);
+    m->op = n->op; m->ival = n->ival; m->name = n->name; m->ty = n->ty; m->flag = n->flag;
+    m->a = vx_clone(n->a); m->b = vx_clone(n->b); m->c = vx_clone(n->c);
+    return m;
+}
+
+/// the single assignment `v = e;` of a block (or the statement itself), or null
+fn vx_assign(b: *Node) -> *Node {
+    var s = b;
+    if (s->kind == N_BLOCK) { if (s->a == null || s->a->next != null) { return null; } s = s->a; }
+    if (s->kind != N_EXPR || s->a->kind != N_ASSIGN || s->a->op != '=' || s->a->a->kind != N_ID) { return null; }
+    return s->a;
+}
+fn vx_slot(name: *u8) -> int {
+    for (q in 0..vx_n) { if ((vx_nm[q] as *u8) == name) { return q; } }
+    return -1;
+}
+
+/// the call as an expression, or null
+fn vx_call(n: *Node) -> *Node {
+    if (n->a->kind != N_ID || sc_find(n->a->name) >= 0) { return null; }
+    let g = map_get(syms, n->a->name) as *Sym;
+    if (g == null || g->kind != S_FUNC || n->ival != g->nparams || n->ival > 8) { return null; }
+    let fnn = ce_fn_of(g->name);
+    if (fnn == null || fnn->c == null || fnn->ival != n->ival || fnn->ty->kind != T_INT || fnn->ty->size != 8) { return null; }
+    vx_n = 0; vx_fail = false;
+    var p = fnn->a;
+    var a = n->b;
+    while (p != null && a != null) {
+        let at = lw_type(a);
+        if (p->ty->kind != T_INT || p->ty->size != 8 || p->flag == 2 || at->kind != T_INT || at->size != 8 || at->sgn != p->ty->sgn) { return null; }
+        vx_nm[vx_n] = p->name as int; vx_val[vx_n] = a as int; vx_n++;
+        p = p->next; a = a->next;
+    }
+    if (p != null || a != null) { return null; }
+    var st = fnn->c->a;
+    var res: *Node = null;
+    while (st != null) {
+        if (st->kind == N_RETURN) {
+            if (st->next != null || st->a == null) { return null; }
+            res = vx_clone(st->a);
+            break;
+        }
+        if (st->kind != N_IF) { return null; }
+        let ta = vx_assign(st->b);
+        if (ta == null) { return null; }
+        var ea: *Node = null;
+        if (st->c != null) { ea = vx_assign(st->c); if (ea == null) { return null; } }
+        let ts = vx_slot(ta->a->name);
+        if (ts < 0) { return null; }
+        var es = -1;
+        if (ea != null) { es = vx_slot(ea->a->name); if (es < 0) { return null; } }
+        let cnd = vx_clone(st->a);
+        let tval = vx_clone(ta->b);
+        var eval: *Node = null;
+        if (ea != null) { eval = vx_clone(ea->b); }
+        if (vx_fail) { return null; }
+        let curT = vx_val[ts] as *Node;
+        var curE: *Node = null;
+        if (es >= 0) { curE = vx_val[es] as *Node; }
+        let t = node_at(N_TERN, st);
+        t->a = cnd; t->b = tval; t->c = (es == ts) ? eval : curT;
+        vx_val[ts] = t as int;
+        if (es >= 0 && es != ts) {
+            let t2 = node_at(N_TERN, st);
+            t2->a = cnd; t2->b = curE; t2->c = eval;
+            vx_val[es] = t2 as int;
+        }
+        st = st->next;
+    }
+    if (res == null || vx_fail) { return null; }
+    return res;
+}
+
+fn vz_expand(n: *Node) -> *Node {
+    if (n == null) { return null; }
+    if (n->kind == N_CALL) { let r = vx_call(n); if (r != null) { return r; } return n; }
+    if (n->kind != N_BIN && n->kind != N_UNARY && n->kind != N_TERN && n->kind != N_CAST) { return n; }
+    let a = vz_expand(n->a);
+    let b = vz_expand(n->b);
+    let c = vz_expand(n->c);
+    if (a == n->a && b == n->b && c == n->c) { return n; }
+    let m = node_at(n->kind, n);
+    m->op = n->op; m->ival = n->ival; m->name = n->name; m->ty = n->ty; m->flag = n->flag;
+    m->a = a; m->b = b; m->c = c;
+    return m;
+}
+
+// ======== tensor optimizer: GEMM / axpy register blocking (unroll-and-jam of the k loop) ========
+//   for (k in lo..hi) { let a = E(k); for (j in jlo..jhi) { C[x] = C[x] + a * B[y(k,j)]; } }
+// becomes, with the k loop jammed 4 deep (the add order of every C element is unchanged, so the result is bit-identical):
+//   for (g in 0..(hi-lo)/4) { let k0 = lo + g*4; let a0 = E(k0) ... a3 = E(k0+3);
+//                             for (j ..) { C[x] = (((C[x] + a0*B[y(k0,j)]) + a1*B[y(k0+1,j)]) + a2*B..) + a3*B..; } }
+//   for (k in lo + (hi-lo)/4*4 .. hi) { original body }
+// C, B and the arrays read by E must be distinct global arrays, so the hoisted loads and the delayed stores cannot alias.
+var ts_skip: *Node;
+var ts_cnt: int;
+var opt_tensor: int = 1;
+
+fn ts_mentions(n: *Node, name: *u8) -> bool {
+    if (n == null) { return false; }
+    if (n->kind == N_ID && n->name == name) { return true; }
+    return ts_mentions(n->a, name) || ts_mentions(n->b, name) || ts_mentions(n->c, name);
+}
+
+/// side-effect free, made of names, constants and arithmetic
+fn ts_pure(n: *Node) -> bool {
+    if (n == null) { return true; }
+    let k = n->kind;
+    if (k != N_ID && k != N_INT && k != N_FLT && k != N_BIN && k != N_UNARY && k != N_CAST && k != N_INDEX) { return false; }
+    if (k == N_UNARY && (n->op == '&' || n->op == '*')) { return false; }
+    return ts_pure(n->a) && ts_pure(n->b) && ts_pure(n->c);
+}
+
+fn ts_garr(b: *Node) -> bool {
+    if (b->kind != N_ID || sc_find(b->name) >= 0) { return false; }
+    let g = map_get(syms, b->name) as *Sym;
+    return g != null && g->kind == S_GLOBAL && g->ty->kind == T_ARR;
+}
+
+/// every array element read by e comes from a global array other than `cname`
+fn ts_reads_ok(e: *Node, cname: *u8) -> bool {
+    if (e == null) { return true; }
+    if (e->kind == N_INDEX) { if (!ts_garr(e->a) || e->a->name == cname) { return false; } return ts_reads_ok(e->b, cname); }
+    if (e->kind == N_ID && e->name == cname) { return false; }
+    return ts_reads_ok(e->a, cname) && ts_reads_ok(e->b, cname) && ts_reads_ok(e->c, cname);
+}
+
+fn ts_subst(n: *Node, name: *u8, repl: *Node) -> *Node {
+    if (n == null) { return null; }
+    if (n->kind == N_ID) { if (n->name == name) { return repl; } return n; }
+    if (n->kind == N_INT || n->kind == N_FLT) { return n; }
+    let m = node_at(n->kind, n);
+    m->op = n->op; m->ival = n->ival; m->name = n->name; m->ty = n->ty; m->flag = n->flag;
+    m->a = ts_subst(n->a, name, repl); m->b = ts_subst(n->b, name, repl); m->c = ts_subst(n->c, name, repl);
+    return m;
+}
+
+fn ts_same(a: *Node, b: *Node) -> bool {
+    if (a->kind == N_INDEX && b->kind == N_INDEX) { return ts_same(a->a, b->a) && ts_same(a->b, b->b); }
+    return same_expr(a, b);
+}
+
+fn ts_id(name: *u8, like: *Node) -> *Node { let m = node_at(N_ID, like); m->name = name; return m; }
+fn ts_bin(op: int, a: *Node, b: *Node, like: *Node) -> *Node { let m = node_at(N_BIN, like); m->op = op; m->a = a; m->b = b; return m; }
+fn ts_num(v: int, like: *Node) -> *Node { let m = node_at(N_INT, like); m->ival = v; return m; }
+fn ts_let(name: *u8, init: *Node, like: *Node) -> *Node { let m = node_at(N_LET, like); m->name = name; m->a = init; m->flag = 0; return m; }
+fn ts_block(first: *Node, like: *Node) -> *Node { let m = node_at(N_BLOCK, like); m->a = first; return m; }
+
+/// true when the loop was rewritten (and lowered) here
+fn ts_try_jam(n: *Node) -> bool {
+    if (opt_tensor == 0 || n == ts_skip || n->flag != 0 || n->b == null || lw_inl_depth != 0) { return false; }
+    let body = n->c;
+    if (body == null || body->kind != N_BLOCK) { return false; }
+    let ld = body->a;
+    if (ld == null || ld->kind != N_LET || ld->a == null || ld->next == null || ld->next->next != null) { return false; }
+    let jl = ld->next;
+    if (jl->kind != N_FORIN || jl->flag != 0 || jl->b == null) { return false; }
+    let jb = jl->c;
+    if (jb == null || jb->kind != N_BLOCK || jb->a == null || jb->a->next != null) { return false; }
+    let st = jb->a;
+    if (st->kind != N_EXPR || st->a->kind != N_ASSIGN || st->a->op != '=') { return false; }
+    let asg = st->a;
+    let lhs = asg->a;
+    let rhs = asg->b;
+    if (lhs->kind != N_INDEX || rhs->kind != N_BIN || rhs->op != '+') { return false; }
+    let cv = rhs->a;
+    let prod = rhs->b;
+    if (cv->kind != N_INDEX || !ts_same(cv, lhs) || prod->kind != N_BIN || prod->op != '*') { return false; }
+    var bnode: *Node = null;
+    var a_first = false;
+    if (prod->a->kind == N_ID && prod->a->name == ld->name) { bnode = prod->b; a_first = true; }
+    else if (prod->b->kind == N_ID && prod->b->name == ld->name) { bnode = prod->a; }
+    if (bnode == null || bnode->kind != N_INDEX) { return false; }
+    // shapes and independence
+    let kn = n->name;
+    let jn = jl->name;
+    if (kn == jn || ld->name == kn || ld->name == jn) { return false; }
+    if (!ts_garr(lhs->a) || !ts_garr(bnode->a) || lhs->a->name == bnode->a->name) { return false; }
+    let cname = lhs->a->name;
+    if (!ts_pure(ld->a) || !ts_reads_ok(ld->a, cname) || ts_mentions(ld->a, jn) || ts_mentions(ld->a, ld->name)) { return false; }
+    if (!ts_pure(n->a) || !ts_pure(n->b) || !ts_pure(jl->a) || !ts_pure(jl->b) || !ts_pure(lhs->b) || !ts_pure(bnode->b)) { return false; }
+    if (ts_mentions(jl->a, kn) || ts_mentions(jl->b, kn) || ts_mentions(lhs->b, kn) || ts_mentions(lhs->b, ld->name)) { return false; }
+    if (!ts_mentions(bnode->b, kn) || !ts_mentions(ld->a, kn)) { return false; }
+    if (ts_mentions(n->a, kn) || ts_mentions(n->b, kn) || map_get(at_set, kn) != null || map_get(at_set, jn) != null) { return false; }
+    let ct = lw_type(lhs);
+    if (ct->kind != T_FLT || ct->size != 8 || lw_type(bnode)->kind != T_FLT || lw_type(bnode)->size != 8) { return false; }
+    let at = lw_type(ld->a);
+    if (at->kind != T_FLT || at->size != 8) { return false; }
+    if (sc_find(intern("__tq")) >= 0) { return false; }            // already inside a rewritten nest
+    // ---- build the jammed nest
+    let U = 4;
+    let nq = intern("__tq");
+    let ng = intern("__tg");
+    var names: int[4];
+    names[0] = intern("__ta0") as int; names[1] = intern("__ta1") as int; names[2] = intern("__ta2") as int; names[3] = intern("__ta3") as int;
+    let gid = ts_id(ng, n);
+    var stmts: *Node = null;
+    var last: *Node = null;
+    // let __tg = lo + __tq * 4
+    let l0 = ts_let(ng, ts_bin('+', n->a, ts_bin('*', ts_id(nq, n), ts_num(U, n), n), n), n);
+    stmts = l0; last = l0;
+    var chain: *Node = cv;
+    for (u in 0..U) {
+        let kexp = u == 0 ? gid : ts_bin('+', gid, ts_num(u, n), n);
+        let au = ts_let(names[u] as *u8, ts_subst(ld->a, kn, kexp), n);
+        last->next = au; last = au;
+        let bu = ts_subst(bnode, kn, kexp);
+        let term = a_first ? ts_bin('*', ts_id(names[u] as *u8, n), bu, n) : ts_bin('*', bu, ts_id(names[u] as *u8, n), n);
+        chain = ts_bin('+', chain, term, n);
+    }
+    let asg2 = node_at(N_ASSIGN, asg); asg2->op = '='; asg2->a = lhs; asg2->b = chain;
+    let st2 = node_at(N_EXPR, st); st2->a = asg2;
+    let jl2 = node_at(N_FORIN, jl); jl2->name = jl->name; jl2->a = jl->a; jl2->b = jl->b; jl2->flag = 0;
+    jl2->c = ts_block(st2, jb);
+    last->next = jl2; last = jl2;
+    let outer = node_at(N_FORIN, n);
+    outer->name = nq; outer->flag = 0;
+    outer->a = ts_num(0, n);
+    outer->b = ts_bin('/', ts_bin('-', n->b, n->a, n), ts_num(U, n), n);
+    outer->c = ts_block(stmts, body);
+    // the remainder: the original loop over the leftover iterations
+    let rem = node_at(N_FORIN, n);
+    rem->name = n->name; rem->flag = 0; rem->c = n->c; rem->b = n->b;
+    rem->a = ts_bin('+', n->a, ts_bin('*', ts_bin('/', ts_bin('-', n->b, n->a, n), ts_num(U, n), n), ts_num(U, n), n), n);
+    ts_skip = rem;
+    ts_cnt++;
+    lw_stmt(outer);
+    lw_stmt(rem);
+    return true;
+}
+
+fn o1_vec_pre(n: *Node, iv: int, hv: int) {
+    let blk = n->c;
+    if (blk == null || blk->kind != N_BLOCK || blk->a == null || blk->a->next != null) { return; }
+    let st = blk->a;
+    if (st->kind != N_EXPR || st->a->kind != N_ASSIGN) { return; }
+    let e = st->a;
+    vz_iv = n->name; vz_nl = 0; vz_ni = 0; vz_usel = 0;
+    var red = false;
+    var redop = 0;
+    var sv = -1;
+    var dnode: *Node = null;
+    var rhs: *Node = e->b;
+    if (opt_avx2 != 0) { rhs = vz_expand(rhs); }
+    if (e->a->kind == N_INDEX) {
+        if (e->op != '=') { return; }
+        dnode = e->a;
+        let t = vz_elem(dnode);
+        if (!vz_et_ok(t, false)) { return; }
+        vz_et = t;
+    } else if (e->a->kind == N_ID) {
+        let s = sc_find(e->a->name);
+        if (s < 0 || sc_kind[s] != 0) { return; }
+        let lt = sc_ty[s] as *Type;
+        if (lt->kind != T_INT || lt->size != 8) { return; }
+        if (e->op == '=') { return; }
+        let bop = compound_op(e->op);
+        if (bop == '+') { redop = ALU_ADD; } else if (bop == '^') { redop = ALU_XOR; } else if (bop == '|') { redop = ALU_OR; } else { return; }
+        sv = sc_v[s];
+        red = true;
+        // the element type comes from the first array element mentioned
+        var found: *Type = null;
+        var stk: int[32]; var sp = 0;
+        stk[0] = rhs as int; sp = 1;
+        while (sp > 0 && found == null) {
+            sp--;
+            let x = stk[sp] as *Node;
+            if (x == null) { continue; }
+            if (x->kind == N_INDEX && vz_idx_ok(x->b)) { found = vz_elem(x); break; }
+            if (sp < 29) { stk[sp] = x->a as int; stk[sp + 1] = x->b as int; stk[sp + 2] = x->c as int; sp += 3; }
+        }
+        if (!vz_et_ok(found, true)) { return; }
+        vz_et = found;
+    } else { return; }
+    vz_vb = opt_avx2 != 0 ? 32 : 16;
+    vz_dbl = vz_et->kind == T_FLT ? 1 : 0;
+    vz_sz = vz_et->size;
+    if (!vz_collect(rhs)) { return; }
+    if (vz_nl == 0) { return; }
+    if (red && vz_ni > 0 && vz_dbl != 0) { return; }
+    let vb = opt_avx2 != 0 ? 32 : 16;          // vector bytes
+    let un = opt_avx2 != 0 ? 4 : 2;            // body copies per iteration
+    let lanes = vb / vz_sz;
+    let lskip = new_label();
+    let vbody = new_label(); let vcond = new_label();
+    let vend = e_bini(ALU_SUB, -1, hv, un * lanes - 1);
+    // runtime alias checks between the destination and every loaded array that is not provably the same or distinct
+    if (!red) {
+        var pd = -1; var dlo = -1; var dhi = -1;
+        for (q in 0..vz_nl) {
+            let ln = vz_ld[q] as *Node;
+            if (ln->a->name == dnode->a->name) {
+                let od = vz_off(dnode->b); let ol = vz_off(ln->b);
+                if ((od == null && ol == null) || (od != null && ol != null && same_expr(od, ol))) { continue; }
+            }
+            let sd = sc_find(dnode->a->name); let sl = sc_find(ln->a->name);
+            var dist = false;
+            if (ln->a->name != dnode->a->name && vz_base_ok(dnode->a) && vz_base_ok(ln->a)) {
+                // two distinct arrays can never overlap
+                var da = false; var la = false;
+                if (sd >= 0) { da = sc_kind[sd] != 0; } else { da = true; }
+                if (sl >= 0) { la = sc_kind[sl] != 0; } else { la = true; }
+                dist = da && la;
+            }
+            if (dist) { continue; }
+            if (pd < 0) {
+                pd = vz_base_ptr(dnode->a, dnode);
+                let od = vz_off(dnode->b);
+                if (od != null) { pd = e_bin(ALU_ADD, -1, pd, e_shifti(4, -1, lw(od, -1), vz_log2(vz_sz))); }
+                dlo = e_bin(ALU_ADD, -1, pd, e_shifti(4, -1, iv, vz_log2(vz_sz)));
+                dhi = e_bin(ALU_ADD, -1, pd, e_shifti(4, -1, hv, vz_log2(vz_sz)));
+            }
+            var pb = vz_base_ptr(ln->a, ln);
+            let ol2 = vz_off(ln->b);
+            if (ol2 != null) { pb = e_bin(ALU_ADD, -1, pb, e_shifti(4, -1, lw(ol2, -1), vz_log2(vz_sz))); }
+            let blo = e_bin(ALU_ADD, -1, pb, e_shifti(4, -1, iv, vz_log2(vz_sz)));
+            let bhi = e_bin(ALU_ADD, -1, pb, e_shifti(4, -1, hv, vz_log2(vz_sz)));
+            let lok = new_label();
+            e_br(CC_BE, dhi, blo, lok);
+            e_br(CC_BE, bhi, dlo, lok);
+            e_jmp(lskip);
+            e_label(lok);
+        }
+    }
+    var accs: int[4];
+    if (red) { for (u in 0..un) { accs[u] = vz_new(); emit_ir(I_VZERO, accs[u], -1, -1, -1, 0, 0, 0, 0, -1); } }
+    if (vz_usel != 0) {
+        let sbc = e_movi(-1, vz_sz == 8 ? (1 << 63) : 0x80000000);
+        vz_sbv = vz_new();
+        emit_ir(I_VSPLAT, vz_sbv, sbc, -1, -1, 0, vz_sz, 0, 0, -1);
+    }
+    for (q in 0..vz_ni) {
+        let x = vz_inv[q] as *Node;
+        let v = lw(x, -1);
+        let r = vz_new();
+        emit_ir(I_VSPLAT, r, v, -1, -1, 0, vz_sz, 0, vz_dbl, -1);
+        vz_invv[q] = r;
+    }
+    vz_nb = 0; vz_ivv = iv;
+    for (q in 0..vz_nl) { vz_make_base(vz_ld[q] as *Node); }
+    if (!red) { vz_make_base(dnode); }
+    e_jmp(vcond);
+    e_label(vbody);
+    let rcode = redop == ALU_XOR ? 4 : (redop == ALU_OR ? 3 : 0);
+    for (u in 0..un) {
+        vz_disp = u * vb;
+        vz_mc = 0;
+        let val = vz_emit(rhs);
+        if (red) { let ac = accs[u]; emit_ir(I_VBIN, ac, ac, val, -1, 0, 8, rcode, 0, -1); }
+        else {
+            vz_addr(dnode);
+            emit_ir(I_VSTORE, -1, ad_v, val, ad_fl == 4 ? ad_sec : ad_i, ad_o, vb, ad_s, ad_fl, vz_dbl);
+        }
+    }
+    vz_disp = 0;
+    e_bini(ALU_ADD, iv, iv, un * lanes);
+    e_label(vcond);
+    e_br(CC_L, iv, vend, vbody);
+    if (red) {
+        var step = 1;
+        while (step < un) {
+            var u = 0;
+            while (u + step < un) { emit_ir(I_VBIN, accs[u], accs[u], accs[u + step], -1, 0, 8, rcode, 0, -1); u += step * 2; }
+            step = step * 2;
+        }
+        let r = nv(0);
+        emit_ir(I_VRED, r, accs[0], -1, -1, 0, 8, redop, 0, -1);
+        e_bin(redop, sv, sv, r);
+    }
+    if (opt_avx2 != 0) { emit_ir(I_VZUP, -1, -1, -1, -1, 0, 0, 0, 0, -1); }
+    e_label(lskip);
+    vec_cnt++;
+}
+
+// ---- inlining of small callees at the AST level (parameters become fresh locals, returns jump to the end of the body)
+var inl_stack: int[8];
+var inl_n: int;
+var inl_total: int;
+var inl_cnt: int;
+var opt_inline: int = 1;
+var inl_self: int = 2;
+var opt_shrinkwrap: int = 1;
+var inl_self_size: int = 40;
+
+fn inl_size(n: *Node) -> int {
+    var t = 0;
+    var q = n;
+    while (q != null) { t = t + 1 + inl_size(q->a) + inl_size(q->b) + inl_size(q->c) + inl_size(q->d); q = q->next; }
+    return t;
+}
+
+fn inl_ok(n: *Node) -> bool {
+    var q = n;
+    while (q != null) {
+        let k = q->kind;
+        var good = k == N_BLOCK || k == N_EXPR || k == N_LET || k == N_IF || k == N_WHILE || k == N_DOWHILE || k == N_FOR || k == N_RETURN ||
+                   k == N_BREAK || k == N_CONTINUE || k == N_EMPTY || k == N_ID || k == N_INT || k == N_BOOL || k == N_FLT || k == N_BIN ||
+                   k == N_LOGIC || k == N_TERN || k == N_ASSIGN || k == N_INCDEC || k == N_CAST || k == N_INDEX || k == N_FIELD ||
+                   k == N_UNARY || k == N_CALL;
+        if (k == N_FORIN && q->flag == 0) { good = true; }
+        if (!good) { return false; }
+        if ((k == N_BREAK || k == N_CONTINUE) && q->name != null) { return false; }
+        if (k == N_UNARY && q->op == '&') { return false; }
+        if (k == N_LET && q->ty != null && (q->ty->kind == T_STRUCT || q->ty->kind == T_ARR)) { return false; }
+        if (k == N_CALL) {
+            if (q->a->kind != N_ID) { return false; }
+            let g = map_get(syms, q->a->name) as *Sym;
+            if (g == null || g->kind != S_FUNC || q->ival != g->nparams || g->sec == 77) { return false; }
+            var gp = g->params;
+            while (gp != null) { if (gp->flag == 2 || !type_is_scalar_reg(gp->ty)) { return false; } gp = gp->next; }
+            if (g->ty->kind == T_STRUCT || g->ty->kind == T_ARR) { return false; }
+        }
+        if (!inl_ok(q->a) || !inl_ok(q->b) || !inl_ok(q->c) || !inl_ok(q->d)) { return false; }
+        q = q->next;
+    }
+    return true;
+}
+
+fn o1_inline_call(n: *Node, f: *Sym, dst: int) -> int {
+    if (opt_inline == 0 || lw_inl_depth >= 3 || inl_total >= 120) { return -2; }
+    let fnn = ce_fn_of(f->name);
+    if (fnn == null || fnn->c == null || fnn->ival != n->ival || n->ival > 8) { return -2; }
+    let rt = fnn->ty;
+    if (rt->kind != T_VOID && !type_is_scalar_reg(rt)) { return -2; }
+    // recursion: a function may be inlined into itself once, never into its own inlined copy
+    let fnint = fnn as int;
+    // self-recursive callees may be expanded 'inl_self' levels deep when they are small (the leaves of the call tree then run call-free)
+    var levels = 0;
+    for (q in 0..inl_n) { if (inl_stack[q] == fnint) { levels++; } }
+    var cap = 1;
+    if (fnn == lw_fn) { levels++; cap = 2; if (inl_size(fnn->c) <= inl_self_size) { cap = 1 + inl_self; } }
+    if (levels >= cap) { return -2; }
+    var p = fnn->a;
+    while (p != null) { if (p->flag == 2 || !type_is_scalar_reg(p->ty)) { return -2; } p = p->next; }
+    if (inl_size(fnn->c) > 60 || !inl_ok(fnn->c)) { return -2; }
+    // arguments are evaluated in the caller's scope
+    var vals: int[8];
+    var a = n->b;
+    p = fnn->a;
+    var i = 0;
+    while (a != null) {
+        let at = lw_type(a);
+        var v = lw(a, -1);
+        v = conv_assign(v, at, p->ty, -1);
+        if (v_loc[v] != 0) { v = e_mov(-1, v); }
+        vals[i] = v;
+        a = a->next; p = p->next; i++;
+    }
+    let sv_base = sc_base; let sv_n = sc_n; let sv_ret = lw_ret; let sv_retl = lw_retl; let sv_retv = lw_retv;
+    let sv_fr = fr_cur;
+    // lw_let hides the variable it is declaring by lowering the initializer with sc_n one lower: keep that slot intact
+    let k0 = sc_name[sv_n]; let k1 = sc_ty[sv_n]; let k2 = sc_kind[sv_n]; let k3 = sc_v[sv_n]; let k4 = sc_off[sv_n];
+    sc_base = sc_n;
+    scan_addr(fnn->c);
+    p = fnn->a; i = 0;
+    while (p != null) {
+        let s = declare_local(p->name, p->ty);
+        if (sc_kind[s] == 0) { e_mov(sc_v[s], vals[i]); }
+        else {
+            ad_reset(); ad_fl = 2; ad_o = sc_off[s];
+            if (p->ty->kind == T_FLT) { e_fstore(vals[i], st_size(p->ty) == 5 ? 4 : 8); } else { e_store(vals[i], st_size(p->ty)); }
+        }
+        p = p->next; i++;
+    }
+    var rv = -1;
+    if (rt->kind != T_VOID) { rv = nv(cls_of(rt)); v_loc[rv] = 1; }
+    lw_ret = rt; lw_retl = new_label(); lw_retv = rv;
+    inl_stack[inl_n] = fnint; inl_n++; inl_total++; lw_inl_depth++;
+    lw_block(fnn->c);
+    e_label(lw_retl);
+    lw_inl_depth--; inl_n--;
+    lw_ret = sv_ret; lw_retl = sv_retl; lw_retv = sv_retv;
+    sc_n = sv_n; sc_base = sv_base;
+    sc_name[sv_n] = k0; sc_ty[sv_n] = k1; sc_kind[sv_n] = k2; sc_v[sv_n] = k3; sc_off[sv_n] = k4;
+    fr_cur = sv_fr;
+    inl_cnt++;
+    if (rv < 0) { return e_movi(-1, 0); }
+    if (dst >= 0 && dst != rv) { return e_mov(dst, rv); }
+    return rv;
+}

@@ -1,0 +1,754 @@
+// lex.kc -- tokenizer of kcs.   Author: Divyanshu Sinha (MIT License)
+import "rt.kc";
+import "fp.kc";
+
+// token kinds
+const TK_EOF = 0;
+const TK_INT = 1;
+const TK_STR = 2;
+const TK_CHAR = 3;
+const TK_ID = 4;
+const TK_KW = 5;
+const TK_OP = 6;
+const TK_FLT = 7;
+
+// operators: single characters are their own code; longer ones pack their characters little-endian
+const OP_EQEQ = '=' | ('=' << 8);
+const OP_NE = '!' | ('=' << 8);
+const OP_LE = '<' | ('=' << 8);
+const OP_GE = '>' | ('=' << 8);
+const OP_ANDAND = '&' | ('&' << 8);
+const OP_OROR = '|' | ('|' << 8);
+const OP_SHL = '<' | ('<' << 8);
+const OP_SHR = '>' | ('>' << 8);
+const OP_SHRU = '>' | ('>' << 8) | ('>' << 16);
+const OP_ARROW = '-' | ('>' << 8);
+const OP_PLUSEQ = '+' | ('=' << 8);
+const OP_MINUSEQ = '-' | ('=' << 8);
+const OP_MULEQ = '*' | ('=' << 8);
+const OP_DIVEQ = '/' | ('=' << 8);
+const OP_MODEQ = '%' | ('=' << 8);
+const OP_ANDEQ = '&' | ('=' << 8);
+const OP_OREQ = '|' | ('=' << 8);
+const OP_XOREQ = '^' | ('=' << 8);
+const OP_SHLEQ = '<' | ('<' << 8) | ('=' << 16);
+const OP_SHREQ = '>' | ('>' << 8) | ('=' << 16);
+const OP_SHRUEQ = '>' | ('>' << 8) | ('>' << 16) | ('=' << 24);
+const OP_INC = '+' | ('+' << 8);
+const OP_DEC = '-' | ('-' << 8);
+const OP_DOTDOT = '.' | ('.' << 8);
+const OP_QQ = '?' | ('?' << 8);
+const OP_ELLIPSIS = '.' | ('.' << 8) | ('.' << 16);
+
+// keywords
+const KW_FN = 1;
+const KW_LET = 2;
+const KW_VAR = 3;
+const KW_CONST = 4;
+const KW_STRUCT = 5;
+const KW_ENUM = 6;
+const KW_IF = 7;
+const KW_ELSE = 8;
+const KW_WHILE = 9;
+const KW_DO = 10;
+const KW_FOR = 11;
+const KW_IN = 12;
+const KW_RETURN = 13;
+const KW_BREAK = 14;
+const KW_CONTINUE = 15;
+const KW_SWITCH = 16;
+const KW_CASE = 17;
+const KW_DEFAULT = 18;
+const KW_AS = 19;
+const KW_SIZEOF = 20;
+const KW_EXTERN = 21;
+const KW_STATIC = 22;
+const KW_IMPORT = 23;
+const KW_TRUE = 24;
+const KW_FALSE = 25;
+const KW_NULL = 26;
+const KW_FROM = 27;
+const KW_TYPE = 28;
+const KW_UNION = 29;
+const KW_TYPEDEF = 30;
+const KW_OFFSETOF = 31;
+const KW_ALIGNOF = 32;
+const KW_PACKED = 33;
+const KW_GOTO = 34;
+
+struct Tok { kind: int, op: int, line: int, col: int, ival: int, s: *u8, slen: int, file: *u8 }
+
+var kw_map: *Map;
+var tk_file: *u8;
+var tk_src: *u8;
+var tk_pos: int;
+var tk_line: int;
+var tk_lstart: int;
+var tk_buf: *Buf;
+
+fn kw_add(name: *u8, code: int) { map_put(kw_map, intern(name), code as *u8); }
+
+fn kw_init() {
+    kw_map = map_new(256);
+    kw_add("fn", KW_FN); kw_add("let", KW_LET); kw_add("var", KW_VAR); kw_add("const", KW_CONST);
+    kw_add("struct", KW_STRUCT); kw_add("enum", KW_ENUM); kw_add("if", KW_IF); kw_add("else", KW_ELSE);
+    kw_add("while", KW_WHILE); kw_add("do", KW_DO); kw_add("for", KW_FOR); kw_add("in", KW_IN);
+    kw_add("return", KW_RETURN); kw_add("break", KW_BREAK); kw_add("continue", KW_CONTINUE);
+    kw_add("switch", KW_SWITCH); kw_add("case", KW_CASE); kw_add("default", KW_DEFAULT);
+    kw_add("as", KW_AS); kw_add("sizeof", KW_SIZEOF); kw_add("extern", KW_EXTERN);
+    kw_add("static", KW_STATIC); kw_add("import", KW_IMPORT); kw_add("true", KW_TRUE);
+    kw_add("false", KW_FALSE); kw_add("null", KW_NULL); kw_add("NULL", KW_NULL);
+    kw_add("offsetof", KW_OFFSETOF); kw_add("alignof", KW_ALIGNOF);
+    kw_add("goto", KW_GOTO);
+}
+
+fn lex_err(msg: *u8) { die_at(tk_file, tk_line, tk_pos - tk_lstart + 1, msg); }
+
+fn is_digit(c: int) -> bool { return c >= '0' && c <= '9'; }
+fn is_alpha(c: int) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+fn is_alnum(c: int) -> bool { return is_alpha(c) || is_digit(c); }
+fn hex_val(c: int) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+
+/// One escape sequence after a backslash; tk_pos is on the character after the backslash.
+fn lex_escape() -> int {
+    let c = tk_src[tk_pos] as int;
+    tk_pos++;
+    if (c == 'n') { return 10; }
+    if (c == 't') { return 9; }
+    if (c == 'r') { return 13; }
+    if (c == '0') { return 0; }
+    if (c == 'a') { return 7; }
+    if (c == 'b') { return 8; }
+    if (c == 'f') { return 12; }
+    if (c == 'v') { return 11; }
+    if (c == 'e') { return 27; }
+    if (c == 'x') {
+        let h1 = hex_val(tk_src[tk_pos] as int);
+        let h2 = hex_val(tk_src[tk_pos + 1] as int);
+        if (h1 < 0 || h2 < 0) { lex_err("bad \\x escape"); }
+        tk_pos = tk_pos + 2;
+        return h1 * 16 + h2;
+    }
+    if (c == '\\' || c == '"' || c == '\'') { return c; }
+    lex_err("unknown escape sequence");
+    return 0;
+}
+
+fn tok_new(list: *Buf, kind: int, startpos: int) -> *Tok {
+    buf_grow(list, sizeof(Tok));
+    let t = (list->p + list->len) as *Tok;
+    list->len = list->len + sizeof(Tok);
+    memzero(t as *u8, sizeof(Tok));
+    t->kind = kind;
+    t->line = tk_line;
+    t->col = startpos - tk_lstart + 1;
+    t->file = tk_file;
+    return t;
+}
+
+/// Longest operator at the current position; returns its code and sets the length in tk_oplen.
+var tk_oplen: int;
+fn lex_op() -> int {
+    let c0 = tk_src[tk_pos] as int;
+    let c1 = tk_src[tk_pos + 1] as int;
+    let c2 = tk_src[tk_pos + 2] as int;
+    let c3 = tk_src[tk_pos + 3] as int;
+    if (c0 == '>' && c1 == '>' && c2 == '>' && c3 == '=') { tk_oplen = 4; return OP_SHRUEQ; }
+    if (c0 == '>' && c1 == '>' && c2 == '>') { tk_oplen = 3; return OP_SHRU; }
+    if (c0 == '<' && c1 == '<' && c2 == '=') { tk_oplen = 3; return OP_SHLEQ; }
+    if (c0 == '>' && c1 == '>' && c2 == '=') { tk_oplen = 3; return OP_SHREQ; }
+    if (c0 == '.' && c1 == '.' && c2 == '.') { tk_oplen = 3; return OP_ELLIPSIS; }
+    let two = c0 | (c1 << 8);
+    if (two == OP_EQEQ || two == OP_NE || two == OP_LE || two == OP_GE || two == OP_ANDAND || two == OP_OROR ||
+        two == OP_SHL || two == OP_SHR || two == OP_ARROW || two == OP_PLUSEQ || two == OP_MINUSEQ ||
+        two == OP_MULEQ || two == OP_DIVEQ || two == OP_MODEQ || two == OP_ANDEQ || two == OP_OREQ ||
+        two == OP_XOREQ || two == OP_INC || two == OP_DEC || two == OP_DOTDOT || two == OP_QQ) { tk_oplen = 2; return two; }
+    tk_oplen = 1;
+    return c0;
+}
+
+
+// ------------------------------------------------------------------ preprocessor (object-like macros and conditionals)
+var pp_map: *Map;
+var mac_depth: int;
+
+fn pp_define(name: *u8, text: *u8) {
+    if (pp_map == null) { pp_map = map_new(4096); }
+    map_put(pp_map, intern(name), str_dup(text));
+}
+
+var pp_fn: *Map;                   // function-like macros: name -> *Macro
+
+struct Macro { np: int, variadic: int, params: int[16], body: *u8 }
+
+fn pp_defined(name: *u8) -> bool {
+    if (pp_map != null && map_get(pp_map, name) != null) { return true; }
+    return pp_fn != null && map_get(pp_fn, name) != null;
+}
+
+/// the current line's text after the directive name, as a NUL-terminated copy with comments and the newline removed
+fn pp_rest_of_line() -> *u8 {
+    let b = buf_new();
+    while (tk_src[tk_pos] != 0 && tk_src[tk_pos] != '\n') {
+        if (tk_src[tk_pos] == '/' && tk_src[tk_pos + 1] == '/') { while (tk_src[tk_pos] != 0 && tk_src[tk_pos] != '\n') { tk_pos++; } break; }
+        if (tk_src[tk_pos] == '\\' && (tk_src[tk_pos + 1] == '\n' || (tk_src[tk_pos + 1] == '\r' && tk_src[tk_pos + 2] == '\n'))) {
+            // line continuation: the definition goes on with the next line
+            while (tk_src[tk_pos] != '\n') { tk_pos++; }
+            tk_pos++; tk_line++; tk_lstart = tk_pos;
+            put8(b, ' ');
+            continue;
+        }
+        put8(b, tk_src[tk_pos]);
+        tk_pos++;
+    }
+    while (b->len > 0 && (b->p[b->len - 1] == ' ' || b->p[b->len - 1] == '\t' || b->p[b->len - 1] == '\r')) { b->len--; }
+    put8(b, 0);
+    var s = b->p;
+    while (s[0] == ' ' || s[0] == '\t') { s = s + 1; }
+    return s;
+}
+
+var pe_s: *u8;
+var pe_i: int;
+fn pe_ws() { while (pe_s[pe_i] == ' ' || pe_s[pe_i] == '\t') { pe_i++; } }
+fn pe_ident() -> *u8 {
+    pe_ws();
+    let st = pe_i;
+    while (is_alnum(pe_s[pe_i] as int)) { pe_i++; }
+    return intern_n(pe_s + st, pe_i - st);
+}
+fn pe_or() -> int {
+    var v = pe_and();
+    pe_ws();
+    while (pe_s[pe_i] == '|' && pe_s[pe_i + 1] == '|') { pe_i = pe_i + 2; let r = pe_and(); if (v != 0 || r != 0) { v = 1; } else { v = 0; } pe_ws(); }
+    return v;
+}
+fn pe_and() -> int {
+    var v = pe_unary();
+    pe_ws();
+    while (pe_s[pe_i] == '&' && pe_s[pe_i + 1] == '&') { pe_i = pe_i + 2; let r = pe_unary(); if (v != 0 && r != 0) { v = 1; } else { v = 0; } pe_ws(); }
+    return v;
+}
+fn pe_unary() -> int {
+    pe_ws();
+    let c = pe_s[pe_i] as int;
+    if (c == '!') { pe_i++; if (pe_unary() == 0) { return 1; } return 0; }
+    if (c == '(') { pe_i++; let v = pe_or(); pe_ws(); if (pe_s[pe_i] == ')') { pe_i++; } return v; }
+    if (is_digit(c)) { var v = 0; while (is_digit(pe_s[pe_i] as int)) { v = v * 10 + (pe_s[pe_i] - '0'); pe_i++; } return v; }
+    let id = pe_ident();
+    if (streq(id, "defined")) {
+        pe_ws();
+        var paren = false;
+        if (pe_s[pe_i] == '(') { paren = true; pe_i++; }
+        let nm = pe_ident();
+        pe_ws();
+        if (paren && pe_s[pe_i] == ')') { pe_i++; }
+        if (pp_defined(nm)) { return 1; }
+        return 0;
+    }
+    if (id[0] == 0) { lex_err("bad #if expression"); }
+    if (!pp_defined(id)) { return 0; }
+    let val = map_get(pp_map, id);
+    if (val == null) { return 0; }
+    var v = 0;
+    var k = 0;
+    while (is_digit(val[k] as int)) { v = v * 10 + (val[k] - '0'); k++; }
+    return v;
+}
+
+/// Skip lines up to the #else (returns 1) or #endif (returns 0) that closes the current conditional.
+fn pp_skip(stop_at_else: bool) -> int {
+    var nest = 0;
+    while (tk_src[tk_pos] != 0) {
+        // at the start of a line (tk_pos is just after a newline or at a directive's line)
+        while (tk_src[tk_pos] != 0 && tk_src[tk_pos] != '\n') { tk_pos++; }
+        if (tk_src[tk_pos] == '\n') { tk_pos++; tk_line++; tk_lstart = tk_pos; }
+        var q = tk_pos;
+        while (tk_src[q] == ' ' || tk_src[q] == '\t') { q++; }
+        if (tk_src[q] == '#') {
+            q++;
+            while (tk_src[q] == ' ' || tk_src[q] == '\t') { q++; }
+            let st = q;
+            while (is_alpha(tk_src[q] as int)) { q++; }
+            let dn = intern_n(tk_src + st, q - st);
+            if (streq(dn, "if") || streq(dn, "ifdef") || streq(dn, "ifndef")) { nest++; }
+            else if (streq(dn, "endif")) { if (nest == 0) { tk_pos = q; return 0; } nest--; }
+            else if (streq(dn, "else") && nest == 0 && stop_at_else) { tk_pos = q; return 1; }
+        }
+    }
+    lex_err("unterminated #if");
+    return 0;
+}
+
+// ------------------------------------------------------------------ function-like macros
+/// `#define NAME(a, b, ...) body` : `rest` is the directive text, `i` the length of the name
+fn define_fn_macro(rest: *u8, i0: int) {
+    let nm = intern_n(rest, i0);
+    let m = alloc(sizeof(Macro)) as *Macro;
+    var i = i0 + 1;
+    while (true) {
+        while (rest[i] == ' ' || rest[i] == '\t') { i++; }
+        if (rest[i] == ')') { i++; break; }
+        if (rest[i] == '.' && rest[i + 1] == '.' && rest[i + 2] == '.') {
+            m->variadic = 1; i = i + 3;
+            while (rest[i] == ' ' || rest[i] == '\t') { i++; }
+            if (rest[i] != ')') { lex_err("'...' must be the last macro parameter"); }
+            i++; break;
+        }
+        let st = i;
+        while (is_alnum(rest[i] as int)) { i++; }
+        if (i == st) { lex_err("expected a macro parameter name"); }
+        if (m->np >= 16) { lex_err("too many macro parameters (16 at most)"); }
+        m->params[m->np] = intern_n(rest + st, i - st) as int;
+        m->np++;
+        while (rest[i] == ' ' || rest[i] == '\t') { i++; }
+        if (rest[i] == ',') { i++; continue; }
+        if (rest[i] == ')') { i++; break; }
+        lex_err("expected ',' or ')' in the macro parameter list");
+    }
+    while (rest[i] == ' ' || rest[i] == '\t') { i++; }
+    m->body = str_dup(rest + i);
+    if (pp_fn == null) { pp_fn = map_new(4096); }
+    if (pp_map != null) { map_put(pp_map, nm, null); }
+    map_put(pp_fn, nm, m as *u8);
+}
+
+fn mac_param_index(m: *Macro, id: *u8) -> int {
+    for (k in 0..m->np) { if (m->params[k] == (id as int)) { return k; } }
+    return -1;
+}
+
+fn put_quoted_copy(out: *Buf, s: *u8, i0: int) -> int {          // copies a "..." or '...' literal verbatim, returns the index after it
+    let q = s[i0];
+    var i = i0;
+    put8(out, q); i++;
+    while (s[i] != 0 && s[i] != q) {
+        if (s[i] == '\\' && s[i + 1] != 0) { put8(out, s[i]); i++; }
+        put8(out, s[i]); i++;
+    }
+    if (s[i] == q) { put8(out, q); i++; }
+    return i;
+}
+
+/// the replacement text of a macro call: parameters replaced by their argument text, `#x` stringified, `a ## b` pasted
+fn mac_subst(m: *Macro, args: *int, va: *u8) -> *u8 {
+    let out = buf_new();
+    let s = m->body;
+    var i = 0;
+    while (s[i] != 0) {
+        let c = s[i] as int;
+        if (c == '"' || c == '\'') { i = put_quoted_copy(out, s, i); continue; }
+        if (c == '#' && s[i + 1] == '#') {
+            while (out->len > 0 && (out->p[out->len - 1] == ' ' || out->p[out->len - 1] == '\t')) { out->len--; }
+            i = i + 2;
+            while (s[i] == ' ' || s[i] == '\t') { i++; }
+            continue;
+        }
+        if (c == '#') {
+            var j = i + 1;
+            while (s[j] == ' ' || s[j] == '\t') { j++; }
+            let st = j;
+            while (is_alnum(s[j] as int)) { j++; }
+            let id = intern_n(s + st, j - st);
+            var k = mac_param_index(m, id);
+            var text: *u8 = null;
+            if (k >= 0) { text = args[k] as *u8; }
+            else if (m->variadic != 0 && streq(id, "__VA_ARGS__")) { text = va; }
+            if (text != null) {
+                put8(out, '"');
+                var q = 0;
+                while (text[q] != 0) { if (text[q] == '"' || text[q] == '\\') { put8(out, '\\'); } put8(out, text[q]); q++; }
+                put8(out, '"');
+                i = j;
+                continue;
+            }
+            put8(out, '#'); i++;
+            continue;
+        }
+        if (is_alpha(c)) {
+            let st = i;
+            while (is_alnum(s[i] as int)) { i++; }
+            let id = intern_n(s + st, i - st);
+            let k = mac_param_index(m, id);
+            if (k >= 0) { put_str(out, args[k] as *u8); }
+            else if (m->variadic != 0 && streq(id, "__VA_ARGS__")) { put_str(out, va); }
+            else { put_bytes(out, s + st, i - st); }
+            continue;
+        }
+        if (is_digit(c)) { while (is_alnum(s[i] as int)) { put8(out, s[i]); i++; } continue; }
+        put8(out, c); i++;
+    }
+    put8(out, 0);
+    return out->p;
+}
+
+fn trim_buf_text(b: *Buf) -> *u8 {
+    put8(b, 0);
+    var s = b->p;
+    var n = b->len - 1;
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) { n--; }
+    s[n] = 0;
+    while (s[0] == ' ' || s[0] == '\t') { s = s + 1; }
+    return s;
+}
+
+/// Reads `( arg, arg, ... )` at `q` (tk_src[q] == '(') and expands macro `m` into token list. Returns the position after ')'.
+fn expand_fn_macro(list: *Buf, m: *Macro, q0: int, start: int) {
+    var q = q0 + 1;
+    var args: int[17];
+    var na = 0;
+    var depth = 0;
+    var cur = buf_new();
+    var va: *u8 = "";
+    while (true) {
+        let c = tk_src[q] as int;
+        if (c == 0) { lex_err("unterminated macro argument list"); }
+        if (c == '"' || c == '\'') {
+            q = put_quoted_copy(cur, tk_src, q);
+            continue;
+        }
+        if (c == '\n') { tk_line++; tk_lstart = q + 1; put8(cur, ' '); q++; continue; }
+        if (c == '(') { depth++; }
+        if (c == ')') {
+            if (depth == 0) { break; }
+            depth--;
+        }
+        if (c == ',' && depth == 0 && !(m->variadic != 0 && na == m->np)) {
+            if (na >= 16) { lex_err("too many macro arguments"); }
+            args[na] = trim_buf_text(cur) as int; na++;
+            cur = buf_new();
+            q++;
+            continue;
+        }
+        put8(cur, c); q++;
+    }
+    q++;
+    let last = trim_buf_text(cur);
+    if (m->variadic != 0 && na == m->np) { va = last; }
+    else {
+        if (na < 16) { args[na] = last as int; }
+        na++;
+        if (na == 1 && m->np == 0 && last[0] == 0) { na = 0; }
+    }
+    var want = m->np;
+    if (m->variadic != 0) {
+        if (na < m->np) { lex_err("too few arguments for this macro"); }
+    } else if (na != want) {
+        if (!(want == 1 && na == 1)) { lex_err(na < want ? "too few arguments for this macro" : "too many arguments for this macro"); }
+    }
+    let text = mac_subst(m, &args[0], va);
+    list->len = list->len - 0;
+    if (mac_depth > 32) { lex_err("macro expansion too deep (recursive #define?)"); }
+    let s_src = tk_src; let s_ls = tk_lstart;
+    tk_src = text; tk_pos = 0; tk_lstart = 0 - q + start;
+    let after = q;
+    mac_depth++;
+    lex_run(list);
+    mac_depth--;
+    tk_src = s_src; tk_pos = after; tk_lstart = s_ls;
+}
+
+fn lex_directive(list: *Buf) {
+    // only at the start of a line
+    var q = tk_pos - 1;
+    while (q >= 0 && (tk_src[q] == ' ' || tk_src[q] == '\t')) { q--; }
+    if (q >= 0 && tk_src[q] != '\n' && q >= tk_lstart) { lex_err("'#' must start a line"); }
+    tk_pos++;
+    while (tk_src[tk_pos] == ' ' || tk_src[tk_pos] == '\t') { tk_pos++; }
+    let st = tk_pos;
+    while (is_alpha(tk_src[tk_pos] as int)) { tk_pos++; }
+    let dn = intern_n(tk_src + st, tk_pos - st);
+    if (streq(dn, "define")) {
+        let rest = pp_rest_of_line();
+        var i = 0;
+        while (is_alnum(rest[i] as int)) { i++; }
+        if (i == 0) { lex_err("#define needs a name"); }
+        if (rest[i] == '(') { define_fn_macro(rest, i); return; }
+        let nm = intern_n(rest, i);
+        if (pp_fn != null) { map_put(pp_fn, nm, null); }
+        while (rest[i] == ' ' || rest[i] == '\t') { i++; }
+        if (pp_map == null) { pp_map = map_new(4096); }
+        map_put(pp_map, nm, str_dup(rest + i));
+    } else if (streq(dn, "undef")) {
+        let rest = pp_rest_of_line();
+        if (pp_map != null) { map_put(pp_map, intern(rest), null); }
+        if (pp_fn != null) { map_put(pp_fn, intern(rest), null); }
+    } else if (streq(dn, "ifdef") || streq(dn, "ifndef") || streq(dn, "if")) {
+        let rest = pp_rest_of_line();
+        var cond = false;
+        if (streq(dn, "if")) { pe_s = rest; pe_i = 0; cond = pe_or() != 0; }
+        else { cond = pp_defined(intern(rest)); if (streq(dn, "ifndef")) { cond = !cond; } }
+        if (!cond) { pp_skip(true); if (tk_src[tk_pos] != 0) { } }
+    } else if (streq(dn, "else")) {
+        pp_rest_of_line();
+        pp_skip(false);                                        // the other branch ran: skip to #endif
+    } else if (streq(dn, "endif")) {
+        pp_rest_of_line();
+    } else if (streq(dn, "include")) {
+        let rest = pp_rest_of_line();
+        if (rest[0] != '"') { lex_err("#include expects \"file\""); }
+        var n = 1;
+        while (rest[n] != 0 && rest[n] != '"') { n++; }
+        let a = tok_new(list, TK_KW, tk_pos); a->op = KW_IMPORT;
+        let b = tok_new(list, TK_STR, tk_pos); b->s = intern_n(rest + 1, n - 1); b->slen = n - 1;
+        let c = tok_new(list, TK_OP, tk_pos); c->op = ';';
+    } else if (streq(dn, "error")) {
+        lex_err(pp_rest_of_line());
+    } else { lex_err("unknown preprocessor directive"); }
+}
+
+/// decimal floating-point literal at tk_pos: digits [. digits] [e [+-] digits]  ->  double bits
+fn lex_float() -> int {
+    var m = 0;
+    var ndig = 0;
+    var e10 = 0;
+    while (is_digit(tk_src[tk_pos] as int) || tk_src[tk_pos] == '_') {
+        if (tk_src[tk_pos] != '_') {
+            if (ndig < 18) { m = m * 10 + (tk_src[tk_pos] - '0'); if (m != 0) { ndig++; } } else { e10++; }
+        }
+        tk_pos++;
+    }
+    if (tk_src[tk_pos] == '.') {
+        tk_pos++;
+        while (is_digit(tk_src[tk_pos] as int) || tk_src[tk_pos] == '_') {
+            if (tk_src[tk_pos] != '_' && ndig < 18) { m = m * 10 + (tk_src[tk_pos] - '0'); if (m != 0) { ndig++; } e10--; }
+            tk_pos++;
+        }
+    }
+    if (tk_src[tk_pos] == 'e' || tk_src[tk_pos] == 'E') {
+        tk_pos++;
+        var neg = false;
+        if (tk_src[tk_pos] == '+') { tk_pos++; } else if (tk_src[tk_pos] == '-') { neg = true; tk_pos++; }
+        var ev = 0;
+        while (is_digit(tk_src[tk_pos] as int)) { if (ev < 100000) { ev = ev * 10 + (tk_src[tk_pos] - '0'); } tk_pos++; }
+        if (neg) { e10 = e10 - ev; } else { e10 = e10 + ev; }
+    }
+    return dec_to_double(m, e10);
+}
+
+/// Tokenize `src` (NUL-terminated). Returns the token array; `*count` receives the number of tokens (EOF included).
+// ------------------------------------------------------------------ f-strings
+fn fs_tok_id(list: *Buf, start: int, name: *u8) { let t = tok_new(list, TK_ID, start); t->s = intern(name); t->slen = slen(name); }
+fn fs_tok_op(list: *Buf, start: int, code: int) { let t = tok_new(list, TK_OP, start); t->op = code; }
+
+/// f"text {expr} text" is rewritten into  __fs_end(__fs_add(__fs_add(__fs_new(), "text "), (expr)) ...)
+/// (the code generator turns __fs_add into a call chosen by the static type of the expression)
+fn lex_fstring(list: *Buf, start: int) {
+    tk_pos++;                                          // the opening quote
+    var kinds: int[256];                               // 0 literal, 1 expression
+    var texts: int[256];
+    var lens: int[256];
+    var n = 0;
+    var lit = buf_new();
+    while (true) {
+        let d = tk_src[tk_pos] as int;
+        if (d == 0 || d == '\n') { lex_err("unterminated string literal"); }
+        if (d == '"') { tk_pos++; break; }
+        if (d == '\\') { tk_pos++; put8(lit, lex_escape()); continue; }
+        if (d == '{' && tk_src[tk_pos + 1] == '{') { put8(lit, '{'); tk_pos = tk_pos + 2; continue; }
+        if (d == '}' && tk_src[tk_pos + 1] == '}') { put8(lit, '}'); tk_pos = tk_pos + 2; continue; }
+        if (d == '}') { lex_err("a single '}' in an f-string; write '}}' for a literal brace"); }
+        if (d == '{') {
+            if (lit->len > 0) {
+                if (n >= 254) { lex_err("too many parts in one f-string"); }
+                put8(lit, 0); kinds[n] = 0; texts[n] = lit->p as int; lens[n] = lit->len - 1; n++;
+                lit = buf_new();
+            }
+            tk_pos++;
+            let eb = buf_new();
+            var depth = 0;
+            while (true) {
+                let e = tk_src[tk_pos] as int;
+                if (e == 0 || e == '\n') { lex_err("unterminated '{' in an f-string"); }
+                if (e == '"' || e == '\'') {
+                    let q = e;
+                    put8(eb, e); tk_pos++;
+                    while (tk_src[tk_pos] != q) {
+                        if (tk_src[tk_pos] == 0 || tk_src[tk_pos] == '\n') { lex_err("unterminated string in an f-string expression"); }
+                        if (tk_src[tk_pos] == '\\') { put8(eb, '\\'); tk_pos++; }
+                        put8(eb, tk_src[tk_pos]); tk_pos++;
+                    }
+                    put8(eb, q); tk_pos++;
+                    continue;
+                }
+                if (e == '{' || e == '(' || e == '[') { depth++; }
+                if (e == '}' || e == ')' || e == ']') { if (depth == 0 && e == '}') { tk_pos++; break; } depth--; }
+                put8(eb, e); tk_pos++;
+            }
+            put8(eb, 0);
+            if (eb->len <= 1) { lex_err("empty expression in an f-string"); }
+            if (n >= 254) { lex_err("too many parts in one f-string"); }
+            kinds[n] = 1; texts[n] = eb->p as int; lens[n] = eb->len - 1; n++;
+            continue;
+        }
+        put8(lit, d); tk_pos++;
+    }
+    if (lit->len > 0 || n == 0) {
+        put8(lit, 0); kinds[n] = 0; texts[n] = lit->p as int; lens[n] = lit->len - 1; n++;
+    }
+    fs_tok_id(list, start, "__fs_end"); fs_tok_op(list, start, '(');
+    for (k in 0..n) { fs_tok_id(list, start, "__fs_add"); fs_tok_op(list, start, '('); }
+    fs_tok_id(list, start, "__fs_new"); fs_tok_op(list, start, '('); fs_tok_op(list, start, ')');
+    for (k in 0..n) {
+        fs_tok_op(list, start, ',');
+        if (kinds[k] == 0) {
+            let t = tok_new(list, TK_STR, start);
+            t->s = texts[k] as *u8; t->slen = lens[k];
+        } else {
+            fs_tok_op(list, start, '(');
+            let s_src = tk_src; let s_pos = tk_pos; let s_ls = tk_lstart;
+            tk_src = texts[k] as *u8; tk_pos = 0; tk_lstart = 0 - s_pos + start;
+            mac_depth++;
+            lex_run(list);
+            mac_depth--;
+            tk_src = s_src; tk_pos = s_pos; tk_lstart = s_ls;
+            fs_tok_op(list, start, ')');
+        }
+        fs_tok_op(list, start, ')');
+    }
+    fs_tok_op(list, start, ')');
+}
+
+fn lex_run(list: *Buf) {
+    while (true) {
+        let c = tk_src[tk_pos] as int;
+        if (c == 0) { break; }
+        if (c == '\n') { tk_pos++; tk_line++; tk_lstart = tk_pos; continue; }
+        if (c == ' ' || c == '\t' || c == '\r') { tk_pos++; continue; }
+        if (c == '/' && tk_src[tk_pos + 1] == '/') {
+            while (tk_src[tk_pos] != 0 && tk_src[tk_pos] != '\n') { tk_pos++; }
+            continue;
+        }
+        if (c == '/' && tk_src[tk_pos + 1] == '*') {
+            tk_pos = tk_pos + 2;
+            while (tk_src[tk_pos] != 0 && !(tk_src[tk_pos] == '*' && tk_src[tk_pos + 1] == '/')) {
+                if (tk_src[tk_pos] == '\n') { tk_line++; tk_lstart = tk_pos + 1; }
+                tk_pos++;
+            }
+            if (tk_src[tk_pos] == 0) { lex_err("unterminated comment"); }
+            tk_pos = tk_pos + 2;
+            continue;
+        }
+        let start = tk_pos;
+        if (is_alpha(c)) {
+            while (is_alnum(tk_src[tk_pos] as int)) { tk_pos++; }
+            if ((tk_src[tk_pos] == '"') && (tk_pos - start == 1) && c == 'f') { lex_fstring(list, start); continue; }
+            let t = tok_new(list, TK_ID, start);
+            t->s = intern_n(tk_src + start, tk_pos - start);
+            t->slen = tk_pos - start;
+            let kw = map_get(kw_map, t->s) as int;
+            if (kw != 0) { t->kind = TK_KW; t->op = kw; continue; }
+            if (t->s[0] == '_' && t->s[1] == '_') {
+                if (streq(t->s, "__LINE__")) { t->kind = TK_INT; t->ival = tk_line; continue; }
+                if (streq(t->s, "__FILE__")) { t->kind = TK_STR; t->s = str_dup(tk_file); t->slen = slen(tk_file); continue; }
+            }
+            if (pp_fn != null && mac_depth <= 32) {
+                let fm = map_get(pp_fn, t->s) as *Macro;
+                if (fm != null) {
+                    var q = tk_pos;
+                    while (tk_src[q] == ' ' || tk_src[q] == '\t') { q++; }
+                    if (tk_src[q] == '(') {
+                        list->len = list->len - sizeof(Tok);
+                        expand_fn_macro(list, fm, q, start);
+                        continue;
+                    }
+                }
+            }
+            let mac = map_get(pp_map, t->s);
+            if (mac != null) {                                  // object-like macro: lex its replacement text in place
+                list->len = list->len - sizeof(Tok);
+                if (mac_depth > 32) { lex_err("macro expansion too deep (recursive #define?)"); }
+                let s_src = tk_src; let s_pos = tk_pos; let s_ls = tk_lstart;
+                tk_src = mac; tk_pos = 0; tk_lstart = 0 - s_pos + start;
+                mac_depth++;
+                lex_run(list);
+                mac_depth--;
+                tk_src = s_src; tk_pos = s_pos; tk_lstart = s_ls;
+            }
+            continue;
+        }
+        if (is_digit(c)) {
+            var v = 0;
+            if (c == '0' && (tk_src[tk_pos + 1] == 'x' || tk_src[tk_pos + 1] == 'X')) {
+                tk_pos = tk_pos + 2;
+                if (hex_val(tk_src[tk_pos] as int) < 0) { lex_err("expected hex digits"); }
+                while (hex_val(tk_src[tk_pos] as int) >= 0 || tk_src[tk_pos] == '_') {
+                    if (tk_src[tk_pos] != '_') { v = v * 16 + hex_val(tk_src[tk_pos] as int); }
+                    tk_pos++;
+                }
+            } else if (c == '0' && (tk_src[tk_pos + 1] == 'b' || tk_src[tk_pos + 1] == 'B')) {
+                tk_pos = tk_pos + 2;
+                while (tk_src[tk_pos] == '0' || tk_src[tk_pos] == '1' || tk_src[tk_pos] == '_') {
+                    if (tk_src[tk_pos] != '_') { v = v * 2 + (tk_src[tk_pos] - '0'); }
+                    tk_pos++;
+                }
+            } else {
+                while (is_digit(tk_src[tk_pos] as int) || tk_src[tk_pos] == '_') {
+                    if (tk_src[tk_pos] != '_') { v = v * 10 + (tk_src[tk_pos] - '0'); }
+                    tk_pos++;
+                }
+                let nx = tk_src[tk_pos] as int;
+                let n2 = tk_src[tk_pos + 1] as int;
+                let n3 = tk_src[tk_pos + 2] as int;
+                if ((nx == '.' && is_digit(n2)) || ((nx == 'e' || nx == 'E') && (is_digit(n2) || ((n2 == '+' || n2 == '-') && is_digit(n3))))) {
+                    tk_pos = start;
+                    let bits = lex_float();
+                    let ft = tok_new(list, TK_FLT, start);
+                    ft->ival = bits;
+                    ft->s = intern_n(tk_src + start, tk_pos - start);
+                    continue;
+                }
+            }
+            let t = tok_new(list, TK_INT, start);
+            t->ival = v;
+            continue;
+        }
+        if (c == '"') {
+            tk_pos++;
+            let sb = buf_new();
+            while (tk_src[tk_pos] != '"') {
+                let d = tk_src[tk_pos] as int;
+                if (d == 0 || d == '\n') { lex_err("unterminated string literal"); }
+                tk_pos++;
+                if (d == '\\') { put8(sb, lex_escape()); } else { put8(sb, d); }
+            }
+            tk_pos++;
+            let t = tok_new(list, TK_STR, start);
+            put8(sb, 0);
+            t->s = sb->p;
+            t->slen = sb->len - 1;
+            continue;
+        }
+        if (c == '\'') {
+            tk_pos++;
+            var v = tk_src[tk_pos] as int;
+            tk_pos++;
+            if (v == '\\') { v = lex_escape(); }
+            if (tk_src[tk_pos] != '\'') { lex_err("unterminated character literal"); }
+            tk_pos++;
+            let t = tok_new(list, TK_INT, start);
+            t->ival = v;
+            continue;
+        }
+        if (c == '#') { lex_directive(list); continue; }
+        let code = lex_op();
+        let t = tok_new(list, TK_OP, start);
+        t->op = code;
+        tk_pos = tk_pos + tk_oplen;
+    }
+}
+
+/// Tokenize `src` (NUL-terminated). Returns the token array; `*count` receives the number of tokens (EOF included).
+fn lex(src: *u8, file: *u8, count: *int) -> *Tok {
+    tk_src = src; tk_file = file; tk_pos = 0; tk_line = 1; tk_lstart = 0;
+    let list = buf_new();
+    lex_run(list);
+    let e = tok_new(list, TK_EOF, tk_pos);
+    *count = list->len / sizeof(Tok);
+    return list->p as *Tok;
+}

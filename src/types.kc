@@ -1,0 +1,197 @@
+// types.kc -- the type model of kcs: ints, bool, pointers, arrays, structs/unions.   Author: Divyanshu Sinha (MIT License)
+import "rt.kc";
+
+const T_VOID = 0;
+const T_INT = 1;
+const T_BOOL = 2;
+const T_PTR = 3;
+const T_ARR = 4;
+const T_STRUCT = 5;
+const T_FN = 6;
+const T_FLT = 7;
+
+struct Type { kind: int, size: int, align: int, sgn: int, base: *Type, len: int, sd: *SDef, ptr: *Type, name: *u8, params: *int }
+struct Field { name: *u8, ty: *Type, off: int, next: *Field }
+struct SDef { name: *u8, fields: *Field, size: int, align: int, defined: int, is_union: int, packed: int, gen: *u8, nargs: int, args: *int }
+
+var ty_void: *Type;
+var ty_int: *Type;
+var ty_i8: *Type;
+var ty_i16: *Type;
+var ty_i32: *Type;
+var ty_u8: *Type;
+var ty_u16: *Type;
+var ty_u32: *Type;
+var ty_u64: *Type;
+var ty_bool: *Type;
+var ty_f64: *Type;
+var ty_f32: *Type;
+var ty_voidp: *Type;
+var ty_u8p: *Type;
+var type_map: *Map;
+
+fn new_type(kind: int, size: int, align: int) -> *Type {
+    let t = alloc(sizeof(Type)) as *Type;
+    t->kind = kind; t->size = size; t->align = align;
+    return t;
+}
+
+fn int_type(size: int, sgn: int, name: *u8) -> *Type {
+    let t = new_type(T_INT, size, size);
+    t->sgn = sgn;
+    t->name = intern(name);
+    map_put(type_map, t->name, t as *u8);
+    return t;
+}
+
+fn type_alias(name: *u8, t: *Type) { map_put(type_map, intern(name), t as *u8); }
+
+fn ptr_to(b: *Type) -> *Type {
+    if (b->ptr == null) {
+        b->ptr = new_type(T_PTR, wsz, wsz);
+        b->ptr->base = b;
+    }
+    return b->ptr;
+}
+
+fn arr_of(b: *Type, n: int) -> *Type {
+    let t = new_type(T_ARR, n * b->size, b->align);
+    t->base = b;
+    t->len = n;
+    return t;
+}
+
+fn types_init() {
+    type_map = map_new(4096);
+    ty_void = new_type(T_VOID, 0, 1);
+    type_alias("void", ty_void);
+    ty_int = int_type(wsz, 1, "int");
+    if (wsz == 8) { type_alias("i64", ty_int); }               // 32-bit targets have no 64-bit integers
+    type_alias("isize", ty_int);
+    ty_i8 = int_type(1, 1, "i8");
+    ty_i16 = int_type(2, 1, "i16");
+    ty_i32 = int_type(4, 1, "i32");
+    ty_u8 = int_type(1, 0, "u8");
+    ty_u16 = int_type(2, 0, "u16");
+    ty_u32 = int_type(4, 0, "u32");
+    if (wsz == 8) { ty_u64 = int_type(8, 0, "u64"); } else { ty_u64 = ty_u32; }      // ty_u64 is "the unsigned machine word"
+    type_alias("usize", ty_u64);
+    ty_bool = new_type(T_BOOL, 1, 1);
+    ty_bool->name = intern("bool");
+    type_alias("bool", ty_bool);
+    ty_f64 = new_type(T_FLT, wsz, wsz);                          // riscv32: `float` is single precision (F extension)
+    ty_f64->name = intern("float");
+    type_alias("float", ty_f64); type_alias("f64", ty_f64); type_alias("double", ty_f64);
+    ty_f32 = new_type(T_FLT, 4, 4);
+    ty_f32->name = intern("f32");
+    type_alias("f32", ty_f32);
+    ty_voidp = ptr_to(ty_void);
+    ty_u8p = ptr_to(ty_u8);
+    type_alias("string", ty_u8p);
+}
+
+fn is_intlike(t: *Type) -> bool { return t->kind == T_INT || t->kind == T_BOOL; }
+fn is_ptrlike(t: *Type) -> bool { return t->kind == T_PTR; }
+fn is_scalar(t: *Type) -> bool { return t->kind == T_INT || t->kind == T_BOOL || t->kind == T_PTR || t->kind == T_FN || t->kind == T_FLT; }
+fn is_flt(t: *Type) -> bool { return t->kind == T_FLT; }
+fn is_u64(t: *Type) -> bool { return t->kind == T_INT && t->size == wsz && t->sgn == 0; }
+
+fn type_same(a: *Type, b: *Type) -> bool {
+    if (a == b) { return true; }
+    if (a->kind != b->kind) { return false; }
+    if (a->kind == T_PTR) { return type_same(a->base, b->base); }
+    if (a->kind == T_ARR) { return a->len == b->len && type_same(a->base, b->base); }
+    if (a->kind == T_FN) {
+        if (a->len != b->len || !type_same(a->base, b->base)) { return false; }
+        for (i in 0..a->len) { if (!type_same(a->params[i] as *Type, b->params[i] as *Type)) { return false; } }
+        return true;
+    }
+    return false;
+}
+
+fn type_name_buf(b: *Buf, t: *Type) {
+    if (t->kind == T_PTR) { put8(b, '*'); type_name_buf(b, t->base); return; }
+    if (t->kind == T_ARR) {
+        type_name_buf(b, t->base);
+        put8(b, '[');
+        var tmp: u8[24];
+        var i = 23;
+        var u = t->len;
+        tmp[i] = 0;
+        if (u == 0) { i--; tmp[i] = '0'; }
+        while (u > 0) { i--; tmp[i] = (u % 10 + '0') as u8; u = u / 10; }
+        put_str(b, &tmp[i]);
+        put8(b, ']');
+        return;
+    }
+    if (t->kind == T_STRUCT) { put_str(b, t->sd->name); return; }
+    if (t->kind == T_FN) {
+        put_str(b, "fn(");
+        for (i in 0..t->len) { if (i > 0) { put_str(b, ", "); } type_name_buf(b, t->params[i] as *Type); }
+        put_str(b, ") -> ");
+        type_name_buf(b, t->base);
+        return;
+    }
+    if (t->name != null) { put_str(b, t->name); return; }
+    put_str(b, "void");
+}
+
+fn type_str(t: *Type) -> *u8 {
+    let b = buf_new();
+    type_name_buf(b, t);
+    put8(b, 0);
+    return b->p;
+}
+
+/// The struct type called `name`, created as an incomplete placeholder on first mention.
+fn struct_type(name: *u8) -> *Type {
+    let have = map_get(type_map, name) as *Type;
+    if (have != null) { return have; }
+    let t = new_type(T_STRUCT, 0, 1);
+    t->sd = alloc(sizeof(SDef)) as *SDef;
+    t->sd->name = name;
+    t->name = name;
+    map_put(type_map, name, t as *u8);
+    return t;
+}
+
+fn find_field(sd: *SDef, name: *u8) -> *Field {
+    var f = sd->fields;
+    while (f != null) {
+        if (f->name == name) { return f; }
+        f = f->next;
+    }
+    return null;
+}
+
+/// Compute the C layout of a struct (or union / packed struct) whose field list is complete.
+fn layout_struct(sd: *SDef) {
+    var off = 0;
+    var al = 1;
+    var maxsz = 0;
+    var f = sd->fields;
+    while (f != null) {
+        var fa = f->ty->align;
+        if (sd->packed != 0) { fa = 1; }
+        if (fa > al) { al = fa; }
+        if (sd->is_union != 0) {
+            f->off = 0;
+            if (f->ty->size > maxsz) { maxsz = f->ty->size; }
+        } else {
+            off = align_up(off, fa);
+            f->off = off;
+            off = off + f->ty->size;
+        }
+        f = f->next;
+    }
+    if (sd->is_union != 0) { off = maxsz; }
+    sd->align = al;
+    sd->size = align_up(off, al);
+    sd->defined = 1;
+}
+
+fn fn_type(ret: *Type, n: int, params: *int) -> *Type {
+    let t = new_type(T_FN, wsz, wsz);
+    t->base = ret; t->len = n; t->params = params;
+    return t;
+}

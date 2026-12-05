@@ -1,0 +1,372 @@
+// net.kc -- TCP client sockets and a small DNS resolver (IPv4), the layer under http.kc
+//
+//   Linux:   raw system calls (socket, connect, sendto, recvfrom); names are resolved from IPv4 literals, localhost, /etc/hosts,
+//            then DNS over UDP to the nameservers of /etc/resolv.conf (A records; CNAME answers carry their A records).
+//   Windows: ws2_32.dll (WSAStartup, socket, connect, send, recv, gethostbyname).
+//   Every wait has a timeout (net_timeout seconds), so a dead server can never hang a build.
+
+var net_err: *u8;                                            // the last error, in words
+var net_timeout: int;                                        // seconds for connect / send / receive (default 30)
+var net_ready: bool;
+
+fn net_fail(msg: *u8) -> int { net_err = msg; return -1; }
+
+/// "a.b.c.d" -> a 32-bit number (a in the high byte); -1 when it is not an IPv4 literal
+fn net_ipv4(s: *u8) -> int {
+    var v = 0;
+    var parts = 0;
+    var i = 0;
+    while (true) {
+        if (!is_digit_c(s[i])) { return -1; }
+        var n = 0;
+        var digits = 0;
+        while (is_digit_c(s[i])) { n = n * 10 + (s[i] - '0'); i++; digits++; if (digits > 3) { return -1; } }
+        if (n > 255) { return -1; }
+        v = (v << 8) | n;
+        parts++;
+        if (s[i] == '.') { i++; continue; }
+        break;
+    }
+    if (s[i] != 0 || parts != 4) { return -1; }
+    return v;
+}
+
+fn net_ci_eq(a: *u8, b: *u8) -> bool {
+    var i = 0;
+    while (true) {
+        var x = a[i]; var y = b[i];
+        if (x >= 'A' && x <= 'Z') { x = x + 32; }
+        if (y >= 'A' && y <= 'Z') { y = y + 32; }
+        if (x != y) { return false; }
+        if (x == 0) { return true; }
+        i++;
+    }
+    return true;
+}
+
+#ifdef __WINDOWS__
+extern fn WSAStartup(ver: int, data: *u8) -> int from "ws2_32.dll";
+extern fn socket(af: int, kind: int, proto: int) -> int from "ws2_32.dll";
+extern fn connect(s: int, name: *u8, len: int) -> int from "ws2_32.dll";
+extern fn send(s: int, buf: *u8, len: int, flags: int) -> int from "ws2_32.dll";
+extern fn recv(s: int, buf: *u8, len: int, flags: int) -> int from "ws2_32.dll";
+extern fn closesocket(s: int) -> int from "ws2_32.dll";
+extern fn setsockopt(s: int, level: int, opt: int, val: *u8, len: int) -> int from "ws2_32.dll";
+extern fn gethostbyname(name: *u8) -> *u8 from "ws2_32.dll";
+
+fn net_init() -> bool {
+    if (net_ready) { return true; }
+    var wsa: u8[512];
+    if ((WSAStartup(0x0202, &wsa[0]) & 0xFFFFFFFF) != 0) { net_fail("cannot start Winsock (WSAStartup failed)"); return false; }
+    net_ready = true;
+    return true;
+}
+
+fn net_resolve(host: *u8) -> int {
+    let lit = net_ipv4(host);
+    if (lit >= 0) { return lit; }
+    if (!net_init()) { return -1; }
+    let he = gethostbyname(host);
+    if (he == null) { return net_fail(cat3("cannot resolve the host name '", host, "'")); }
+    let list = *((he + 24) as **u8);                         // hostent.h_addr_list
+    if (list == null) { return net_fail(cat3("the host name '", host, "' has no IPv4 address")); }
+    let a = *(list as **u8);
+    if (a == null) { return net_fail(cat3("the host name '", host, "' has no IPv4 address")); }
+    return ((a[0] as int) << 24) | ((a[1] as int) << 16) | ((a[2] as int) << 8) | (a[3] as int);
+}
+
+fn net_sockopt_timeout(s: int, secs: int) {
+    var ms: u8[8];
+    memzero(&ms[0], 8);
+    *((&ms[0]) as *u32) = secs * 1000;
+    setsockopt(s, 0xFFFF, 0x1006, &ms[0], 4);                // SO_RCVTIMEO
+    setsockopt(s, 0xFFFF, 0x1005, &ms[0], 4);                // SO_SNDTIMEO
+}
+
+/// connect to addr:port; the socket, or -1
+fn net_connect(addr: int, port: int) -> int {
+    if (!net_init()) { return -1; }
+    let s = socket(2, 1, 6);
+    if (s == -1 || s == 0) { return net_fail("cannot create a socket"); }
+    net_sockopt_timeout(s, net_timeout);
+    var sa: u8[16];
+    memzero(&sa[0], 16);
+    sa[0] = 2;
+    sa[1] = 0;
+    sa[2] = (port >> 8) & 255; sa[3] = port & 255;
+    sa[4] = (addr >> 24) & 255; sa[5] = (addr >> 16) & 255; sa[6] = (addr >> 8) & 255; sa[7] = addr & 255;
+    if (sx32(connect(s, &sa[0], 16)) != 0) { closesocket(s); return net_fail("cannot connect (refused, unreachable or timed out)"); }
+    return s;
+}
+
+fn net_send(s: int, p: *u8, n: int) -> int {
+    var sent = 0;
+    while (sent < n) {
+        let r = sx32(send(s, p + sent, n - sent, 0));
+        if (r <= 0) { return net_fail("the connection was lost while sending"); }
+        sent = sent + r;
+    }
+    return sent;
+}
+
+/// bytes received (> 0), 0 at the end of the stream, -1 on an error or a timeout
+fn net_recv(s: int, p: *u8, cap: int) -> int {
+    let r = sx32(recv(s, p, cap, 0));
+    if (r < 0) { return net_fail("the connection was lost or timed out while receiving"); }
+    return r;
+}
+
+fn net_close(s: int) { closesocket(s); }
+
+#else
+fn net_init() -> bool { return true; }
+
+// the socket system calls: Linux 41 42 44 45 54 3, macOS (BSD) 97 98 133 29 105 6
+fn net_sys_socket(kind: int) -> int {
+#ifdef __MACOS__
+    return syscall(97, 2, kind, 0);
+#else
+    return syscall(41, 2, kind, 0);
+#endif
+}
+fn net_sys_connect(s: int, sa: *u8) -> int {
+#ifdef __MACOS__
+    return syscall(98, s, sa, 16);
+#else
+    return syscall(42, s, sa, 16);
+#endif
+}
+fn net_sys_sendto(s: int, p: *u8, n: int, sa: *u8) -> int {
+#ifdef __MACOS__
+    return syscall(133, s, p, n, 0, sa, sa == null ? 0 : 16);               // no MSG_NOSIGNAL here: SO_NOSIGPIPE is set on the socket
+#else
+    return syscall(44, s, p, n, sa == null ? 0x4000 : 0, sa, sa == null ? 0 : 16);   // MSG_NOSIGNAL on a connected socket
+#endif
+}
+fn net_sys_recvfrom(s: int, p: *u8, cap: int) -> int {
+#ifdef __MACOS__
+    return syscall(29, s, p, cap, 0, 0, 0);
+#else
+    return syscall(45, s, p, cap, 0, 0, 0);
+#endif
+}
+fn net_sys_close(s: int) {
+#ifdef __MACOS__
+    syscall(6, s);
+#else
+    syscall(3, s);
+#endif
+}
+
+fn net_sockopt_timeout(s: int, secs: int) {
+    var tv: int[2];
+    tv[0] = secs; tv[1] = 0;
+#ifdef __MACOS__
+    syscall(105, s, 0xFFFF, 0x1006, &tv[0], 16);             // setsockopt SOL_SOCKET, SO_RCVTIMEO
+    syscall(105, s, 0xFFFF, 0x1005, &tv[0], 16);             // SO_SNDTIMEO
+    var one: int[1];
+    one[0] = 1;
+    syscall(105, s, 0xFFFF, 0x1022, &one[0], 4);             // SO_NOSIGPIPE: a closed peer must not kill us with SIGPIPE
+#else
+    syscall(54, s, 1, 20, &tv[0], 16);                       // setsockopt SOL_SOCKET, SO_RCVTIMEO
+    syscall(54, s, 1, 21, &tv[0], 16);                       // SO_SNDTIMEO
+#endif
+}
+
+fn net_sockaddr(sa: *u8, addr: int, port: int) {
+    memzero(sa, 16);
+#ifdef __MACOS__
+    sa[0] = 16; sa[1] = 2;                                   // sin_len, AF_INET
+#else
+    sa[0] = 2; sa[1] = 0;                                    // AF_INET
+#endif
+    sa[2] = (port >> 8) & 255; sa[3] = port & 255;
+    sa[4] = (addr >> 24) & 255; sa[5] = (addr >> 16) & 255; sa[6] = (addr >> 8) & 255; sa[7] = addr & 255;
+}
+
+fn net_connect(addr: int, port: int) -> int {
+    let s = net_sys_socket(1);                               // socket(AF_INET, SOCK_STREAM)
+    if (s < 0) { return net_fail("cannot create a socket"); }
+    net_sockopt_timeout(s, net_timeout);
+    var sa: u8[16];
+    net_sockaddr(&sa[0], addr, port);
+    var r = net_sys_connect(s, &sa[0]);
+    while (r == 0 - OS_EINTR) { r = net_sys_connect(s, &sa[0]); }
+    if (r < 0) { net_sys_close(s); return net_fail(r == 0 - OS_ECONNREFUSED ? "connection refused" : (r == 0 - OS_ETIMEDOUT || r == 0 - OS_EAGAIN ? "the connection timed out" : "cannot connect (the network is unreachable?)")); }
+    return s;
+}
+
+fn net_send(s: int, p: *u8, n: int) -> int {
+    var sent = 0;
+    while (sent < n) {
+        let r = net_sys_sendto(s, p + sent, n - sent, null);
+        if (r == 0 - OS_EINTR) { continue; }
+        if (r <= 0) { return net_fail("the connection was lost while sending"); }
+        sent = sent + r;
+    }
+    return sent;
+}
+
+fn net_recv(s: int, p: *u8, cap: int) -> int {
+    while (true) {
+        let r = net_sys_recvfrom(s, p, cap);
+        if (r == 0 - OS_EINTR) { continue; }
+        if (r == 0 - OS_EAGAIN) { return net_fail("the connection timed out while receiving"); }
+        if (r < 0) { return net_fail("the connection was lost while receiving"); }
+        return r;
+    }
+    return -1;
+}
+
+fn net_close(s: int) { net_sys_close(s); }
+
+// ------------------------------------------------------------------ names
+/// /etc/hosts: the first IPv4 address of a line that lists the name; -1 when there is none
+fn net_hosts_lookup(host: *u8) -> int {
+    let hf = env_get("KCS_HOSTS");                             // (for tests) another hosts file
+    let t = read_text(hf != null && hf[0] != 0 ? hf : "/etc/hosts");
+    if (t == null) { return -1; }
+    var i = 0;
+    while (t[i] != 0) {
+        var j = i;
+        while (t[j] != 0 && t[j] != '\n') { j++; }
+        let line = sub_str(t, i, j);
+        let hash = find_char(line, '#');
+        let body = hash >= 0 ? sub_str(line, 0, hash) : line;
+        var k = 0;
+        var first = true;
+        var addr = -1;
+        while (body[k] != 0) {
+            while (body[k] == ' ' || body[k] == 9) { k++; }
+            var e = k;
+            while (body[e] != 0 && body[e] != ' ' && body[e] != 9) { e++; }
+            if (e > k) {
+                let word = sub_str(body, k, e);
+                if (first) { addr = net_ipv4(word); first = false; if (addr < 0) { break; } }
+                else if (net_ci_eq(word, host)) { return addr; }
+            }
+            k = e;
+        }
+        if (t[j] == 0) { break; }
+        i = j + 1;
+    }
+    return -1;
+}
+
+/// the IPv4 nameservers of /etc/resolv.conf (up to 4); count in net_ns_n
+var net_ns: int[4];
+var net_ns_n: int;
+fn net_nameservers() {
+    net_ns_n = 0;
+    let rc = env_get("KCS_RESOLV_CONF");                      // (for tests) another resolv.conf
+    let t = read_text(rc != null && rc[0] != 0 ? rc : "/etc/resolv.conf");
+    if (t == null) { return; }
+    var i = 0;
+    while (t[i] != 0) {
+        var j = i;
+        while (t[j] != 0 && t[j] != '\n') { j++; }
+        let line = sub_str(t, i, j);
+        if (starts_with(line, "nameserver")) {
+            var k = 10;
+            while (line[k] == ' ' || line[k] == 9) { k++; }
+            let a = net_ipv4(tl_trim(line + k));
+            if (a >= 0 && net_ns_n < 4) { net_ns[net_ns_n] = a; net_ns_n++; }
+        }
+        if (t[j] == 0) { break; }
+        i = j + 1;
+    }
+}
+
+var dns_seq: int;
+/// ask one nameserver for the A record of host; the address or -1 (net_err says why)
+fn net_dns_query(host: *u8, server: int) -> int {
+    let q = alloc(600);
+    var n = 0;
+    dns_seq++;
+    let id = (sys_getpid() * 31 + dns_seq * 7919 + (now_us() >> 4)) & 0xFFFF;
+    q[0] = (id >> 8) & 255; q[1] = id & 255;
+    q[2] = 1; q[3] = 0;                                      // flags: recursion desired
+    q[5] = 1;                                                // one question
+    n = 12;
+    var i = 0;
+    while (true) {                                           // the name as length-prefixed labels
+        var j = i;
+        while (host[j] != 0 && host[j] != '.') { j++; }
+        let len = j - i;
+        if (len == 0 || len > 63) { return net_fail(cat3("'", host, "' is not a valid host name")); }
+        q[n] = len; n++;
+        for (k in 0..len) { q[n] = host[i + k]; n++; }
+        if (host[j] == 0) { break; }
+        i = j + 1;
+        if (host[i] == 0) { break; }                         // a trailing dot
+    }
+    q[n] = 0; n++;
+    q[n] = 0; q[n + 1] = 1; q[n + 2] = 0; q[n + 3] = 1; n = n + 4;   // type A, class IN
+    let s = net_sys_socket(2);                               // UDP socket
+    if (s < 0) { return net_fail("cannot create a UDP socket for the DNS query"); }
+    net_sockopt_timeout(s, 3);
+    var sa: u8[16];
+    var dport = 53;
+    let dp = env_get("KCS_DNS_PORT");                         // (for tests) a nameserver on another port
+    if (dp != null && dp[0] != 0) { dport = 0; var q2 = 0; while (is_digit_c(dp[q2])) { dport = dport * 10 + (dp[q2] - '0'); q2++; } }
+    net_sockaddr(&sa[0], server, dport);
+    let resp = alloc(1500);
+    var got = -1;
+    for (attempt in 0..2) {
+        if (got >= 0) { break; }
+        if (net_sys_sendto(s, q, n, &sa[0]) < 0) { continue; }
+        let r = net_sys_recvfrom(s, resp, 1500);
+        if (r >= 12 && resp[0] == q[0] && resp[1] == q[1]) { got = r; }
+    }
+    net_sys_close(s);
+    if (got < 12) { return net_fail("the DNS server did not answer"); }
+    if ((resp[2] & 2) != 0) { return net_fail("the DNS answer was truncated"); }
+    let rcode = resp[3] & 15;
+    if (rcode == 3) { return net_fail(cat3("no such host: ", host, "")); }
+    if (rcode != 0) { return net_fail("the DNS server refused or failed the query"); }
+    let qd = (resp[4] << 8) | resp[5];
+    let an = (resp[6] << 8) | resp[7];
+    var p = 12;
+    for (k in 0..qd) { p = net_dns_skip(resp, p, got); if (p < 0) { return net_fail("malformed DNS answer"); } p = p + 4; }
+    for (k in 0..an) {
+        p = net_dns_skip(resp, p, got);
+        if (p < 0 || p + 10 > got) { return net_fail("malformed DNS answer"); }
+        let typ = (resp[p] << 8) | resp[p + 1];
+        let rdlen = (resp[p + 8] << 8) | resp[p + 9];
+        p = p + 10;
+        if (p + rdlen > got) { return net_fail("malformed DNS answer"); }
+        if (typ == 1 && rdlen == 4) { return ((resp[p] as int) << 24) | ((resp[p + 1] as int) << 16) | ((resp[p + 2] as int) << 8) | (resp[p + 3] as int); }
+        p = p + rdlen;
+    }
+    return net_fail(cat3("the host '", host, "' has no IPv4 address"));
+}
+
+/// the position after a (possibly compressed) domain name at p; -1 when it is malformed
+fn net_dns_skip(r: *u8, p0: int, n: int) -> int {
+    var p = p0;
+    while (p < n) {
+        let c = r[p];
+        if (c == 0) { return p + 1; }
+        if ((c & 0xC0) == 0xC0) { return p + 2; }
+        if ((c & 0xC0) != 0) { return -1; }
+        p = p + 1 + c;
+    }
+    return -1;
+}
+
+fn net_resolve(host: *u8) -> int {
+    let lit = net_ipv4(host);
+    if (lit >= 0) { return lit; }
+    if (net_ci_eq(host, "localhost")) { return 0x7F000001; }
+    let h = net_hosts_lookup(host);
+    if (h >= 0) { return h; }
+    net_nameservers();
+    if (net_ns_n == 0) { return net_fail("cannot resolve host names: /etc/resolv.conf lists no IPv4 nameserver"); }
+    for (i in 0..net_ns_n) {
+        let a = net_dns_query(host, net_ns[i]);
+        if (a >= 0) { return a; }
+        if (net_err != null && str_contains(net_err, "no such host")) { return -1; }
+    }
+    return -1;
+}
+#endif

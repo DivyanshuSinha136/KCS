@@ -1,0 +1,354 @@
+// diag.kc -- the diagnostics knowledge base of kcs: stable error codes (KC####), one-line fix hints, long
+// explanations for `kcs explain KC0201`, "did you mean ...?" suggestions and machine-readable (JSON) output.
+// Author: Divyanshu Sinha (MIT License)
+//
+// A record is  PATTERN ~ CODE ~ TITLE ~ HINT ~ WHY ~ EXAMPLE
+// PATTERN is a piece of the compiler's message text; the first record whose pattern occurs in a message gives
+// that message its code. Order matters: specific patterns come before general ones.
+
+var diag_format: int;              // 0 text, 1 json (-fdiagnostics-format=json)
+var diag_hints: int = 1;           // -fno-diagnostics-hints turns the "= help:" lines off
+var diag_subject: *u8;             // the name that was not found (set by the code that reports "undefined ...")
+var diag_suggest: *u8;             // the closest known name, or null
+var diag_suggest_kind: *u8;        // "variable", "function", "field", "file", ...
+var diag_extra_hint: *u8;          // one more help line chosen by the reporter (optional)
+
+const DIAG_N = 46;
+
+fn diag_rec(i: int) -> *u8 {
+    if (i == 0) { return "undefined name~KC0201~undefined name~declare it with let/var/const, import the file that defines it, or fix the spelling~A name was used that is not declared in the current scope, as a global, a constant or an imported name. Local variables exist only inside the block that declares them.~fn main() -> int {\n    return count;      // 'count' was never declared\n}"; }
+    if (i == 1) { return "undefined function~KC0202~call of an unknown function~declare the function, import its file, or fix the spelling (methods are written value.method())~A call names a function that does not exist in the program, in an imported file or in the built-in runtime (builtins.kc).~fn main() -> int {\n    return compute(3);   // no fn compute anywhere\n}"; }
+    if (i == 2) { return "no field '~KC0203~unknown struct field~check the struct definition for the exact field name~A field was read, written or destructured that the struct does not declare.~struct P { x: int, y: int }\nfn main() -> int { var p = P { x: 1, y: 2 }; return p.z; }"; }
+    if (i == 3) { return "no such field~KC0203~unknown struct field~check the struct definition for the exact field name~A field was read, written or destructured that the struct does not declare.~struct P { x: int, y: int }\nfn main() -> int { var p = P { x: 1, y: 2 }; return p.z; }"; }
+    if (i == 4) { return "no such method~KC0204~unknown method~methods are declared in `impl Type { fn name(self, ...) }`; check the type and the spelling~value.name() calls the function Type.name declared in an impl block of the value's type. No such function exists.~struct C { n: int }\nfn main() -> int { var c = C { n: 1 }; return c.bump(); }"; }
+    if (i == 5) { return "no such function or method~KC0204~unknown method or namespaced function~check the impl block / the namespace and the spelling~value.name() or ns.name() did not resolve to a function.~import \"geom.kc\" as g;\nfn main() -> int { return g.area(1); }   // geom.kc has no area"; }
+    if (i == 6) { return "defined twice~KC0205~duplicate definition~rename one of them, or remove the second definition~Two declarations in the same scope use one name.~fn f() -> int { return 1; }\nfn f() -> int { return 2; }"; }
+    if (i == 7) { return "duplicate field~KC0205~duplicate definition~rename one of the fields~A struct declares the same field name twice.~struct P { x: int, x: int }"; }
+    if (i == 8) { return "already used by another type~KC0205~duplicate definition~pick a different name for the type~A type name collides with another struct, enum or alias.~struct A { x: int }\nenum A { One }"; }
+    if (i == 9) { return "wrong number of arguments~KC0401~wrong number of arguments~compare the call with the declaration; parameters with a default value may be left out~A call passes more or fewer arguments than the function has parameters (defaults and ...rest parameters excepted).~fn add(a: int, b: int) -> int { return a + b; }\nfn main() -> int { return add(1); }"; }
+    if (i == 10) { return "too many arguments~KC0401~wrong number of arguments~compare the call with the declaration~A call passes more arguments than the target can take.~fn f(a: int) -> int { return a; }\nfn main() -> int { return f(1, 2); }"; }
+    if (i == 11) { return "cannot be called~KC0402~not callable~only functions, function pointers and closures can be called~The expression in front of ( ) is not a function.~fn main() -> int { var x = 3; return x(1); }"; }
+    if (i == 12) { return "must return a value~KC0403~missing return value~end every path of a non-void function with `return value;`~A function declared with -> T can reach its end without returning.~fn sign(x: int) -> int {\n    if (x > 0) { return 1; }\n}"; }
+    if (i == 13) { return "cannot return a value~KC0403~return value in a void function~give the function a return type (-> int) or drop the value~A function without -> T returns nothing.~fn f() { return 1; }"; }
+    if (i == 14) { return "without a default cannot follow~KC0404~default parameter order~put the parameters with defaults last~After a parameter with a default value every later parameter needs one too.~fn f(a: int = 1, b: int) {}"; }
+    if (i == 15) { return "outside a loop~KC0501~break/continue outside a loop~break and continue belong inside while/for/do (break also in switch)~break or continue appears where no loop surrounds it.~fn main() -> int { break; return 0; }"; }
+    if (i == 16) { return "label '~KC0502~label problem~labels are function-wide; a goto may not jump forward out of a try block~A goto or labeled break/continue names a label that does not exist or cannot be reached.~fn main() -> int { goto done; return 1; }"; }
+    if (i == 17) { return "no enclosing loop~KC0502~label problem~`break name;` needs a loop labeled `name:` around it~A labeled break or continue names a loop that does not enclose it.~"; }
+    if (i == 18) { return "goto to label~KC0502~label problem~labels are function-wide; check the spelling and that it is in the same function~goto names a label that is missing or not allowed.~"; }
+    if (i == 19) { return "match ~KC0503~match / switch problem~match works on integers, characters and enums; a match used as a value needs a `_` arm~A match or switch is malformed or has an unsupported selector type.~fn f(x: int) -> int { return match (x) { 1 => 10 }; }"; }
+    if (i == 20) { return "switch needs~KC0503~match / switch problem~switch works on integers, characters and enums~The switch selector is not an integer-like value.~"; }
+    if (i == 21) { return "'catch' after the try~KC0504~try / throw problem~write try { ... } catch (e) { ... }~A try block without its catch block.~"; }
+    if (i == 22) { return "throw needs~KC0504~try / throw problem~throw carries an int or a pointer~Only integers and pointers can be thrown.~"; }
+    if (i == 23) { return "an executable needs a `fn main`~KC0601~no entry point~add fn main() -> int, or build a library with -shared / an object with -c, or use --target=flat --entry name~An executable needs a function named main. Libraries (-shared), objects (-c) and flat images (--entry) do not.~fn helper() -> int { return 1; }   // no fn main: kcs prog.kc -o prog fails"; }
+    if (i == 24) { return "needs an entry function~KC0601~no entry point~define the entry function or name it with --entry~A bare-metal image needs an entry function (default kmain on x86-64 flat, main on RISC-V / AArch64).~"; }
+    if (i == 25) { return "imports (extern fn)~KC0602~imported function in this output~imports work for objects (-c), shared libraries (-shared) and Windows/macOS outputs; a static Linux executable talks to the kernel with syscall(...)~extern fn declarations need a dynamic loader or a linker, which a static executable does not have.~extern fn puts(s: *u8) -> int;"; }
+    if (i == 26) { return "import expects~KC0603~import syntax~write import \"file.kc\"; or import \"file.kc\" as name;~The import statement takes a string literal naming a KingCobra file. std.* modules belong to the interpreter-hosted kcc, not to kcs.~import std.io;"; }
+    if (i == 27) { return "cannot read file~KC0604~file not found~check the path; imports are searched relative to the importing file and in the -I directories~A source file or an imported file could not be opened.~"; }
+    if (i == 28) { return "need the runtime~KC0605~needs the built-in runtime~remove -ffreestanding / -nostdlib / -fno-builtin, or avoid closures that capture variables~The feature needs builtins.kc, which was switched off.~"; }
+    if (i == 29) { return "syscall~KC0606~target-specific intrinsic~use the intrinsic that belongs to the selected --target~Intrinsics such as syscall, inb/outb, csr_read or sysreg_read exist only on some targets.~"; }
+    if (i == 30) { return "this intrinsic belongs~KC0606~target-specific intrinsic~use plain pointer access for memory-mapped I/O on this target~The intrinsic belongs to another instruction set than the selected target.~"; }
+    if (i == 31) { return "atomic instructions need~KC0606~target-specific intrinsic~add the A extension: -march=rv32ima~Atomics on RISC-V need the A extension.~"; }
+    if (i == 32) { return "takes exactly~KC0701~built-in call shape~see the README table of built-in functions for the arguments each takes~A built-in function (len, str, typeof, assert, ...) was called with the wrong arguments.~fn main() -> int { return len(); }"; }
+    if (i == 33) { return "print: ~KC0702~print argument not printable~assign struct/array values to a variable first; print knows the static type of each argument~print/println/str/f-strings format values by their static type; some shapes must be variables or are too deep.~"; }
+    if (i == 34) { return "invalid operands~KC0301~operand types do not fit the operator~convert one side with `as`, e.g. x as float~An operator was applied to types it does not support (struct with +, pointer with *, ...).~"; }
+    if (i == 35) { return "floating-point~KC0301~float operator problem~floats support + - * / and comparisons; convert with `as` for anything else~The operator or the mix of float and integer operands is not allowed.~"; }
+    if (i == 36) { return "cannot compare~KC0301~operand types do not fit the operator~compare scalars, pointers or strings with the matching function~The two values cannot be compared with this operator.~"; }
+    if (i == 37) { return "cannot convert~KC0302~conversion not possible~use `as` between integers, floats and pointers~A value cannot be turned into the requested type.~"; }
+    if (i == 38) { return "invalid cast~KC0302~conversion not possible~use `as` between integers, floats and pointers~The cast is between types that cannot be converted.~"; }
+    if (i == 39) { return "cannot dereference~KC0303~wrong kind of value~* and -> need a pointer; . needs a struct (or a pointer to one: kcs accepts both)~The operation needs a pointer or a struct but got something else.~var x = 3;\nvar y = *x;"; }
+    if (i == 40) { return "non-pointer~KC0303~wrong kind of value~indexing needs an array, a string or a pointer~The value cannot be indexed or dereferenced.~"; }
+    if (i == 41) { return "not an lvalue~KC0304~cannot assign here~assign to a variable, a field, an element or a dereferenced pointer~The left side of = does not denote storage.~"; }
+    if (i == 42) { return "incomplete struct~KC0306~struct is not defined yet~define the struct before use, or use a pointer to it~A struct is used by value (size, field, array) before its fields are known.~"; }
+    if (i == 43) { return "initializer~KC0901~global initializer~globals take constants only: numbers, strings, &global, array literals~A global variable's initializer is not a compile-time constant.~var n = f();"; }
+    if (i == 44) { return "too many~KC0801~compiler capacity limit~split the function or file; this limit is fixed in the compiler~A fixed-size table in kcs is full.~"; }
+    if (i == 45) { return "internal~KC9901~internal compiler error~this is a compiler bug: please report it with the smallest program that triggers it~kcs hit a state that should be impossible.~"; }
+    return null;
+}
+
+/// extra records that are tried after the table above: syntax errors
+fn diag_rec2(i: int) -> *u8 {
+    if (i == 0) { return "expected an expression~KC0101~missing expression~a value is missing here: check the line for a dangling operator, a missing argument or a stray comma~The parser needed an expression (a value) and found something else.~let y = 1 +;"; }
+    if (i == 1) { return "expected a name~KC0102~missing name~write a plain identifier here (letters, digits, _; not a keyword)~A name was expected after let/var/fn/struct/... or after a dot.~let 3x = 1;"; }
+    if (i == 2) { return "expected a type~KC0103~missing type~write a type: int, u8, *T, T[N], fn(A) -> R, or a struct/enum/alias name~A type annotation was expected.~let x: = 1;"; }
+    if (i == 3) { return "expected a declaration~KC0104~not a declaration~top level code is fn, struct, enum, const, let, var, extern, import, type~Statements are only allowed inside functions.~x = 3;"; }
+    if (i == 4) { return "unexpected keyword at top level~KC0104~not a declaration~top level code is fn, struct, enum, const, let, var, extern, import, type~Statements are only allowed inside functions.~"; }
+    if (i == 5) { return "expected '~KC0105~unexpected token~the parser wanted the quoted punctuation: look for a missing ) ] } ; or , just before the caret~A closing or separating token is missing or misplaced.~fn main( -> int { }"; }
+    if (i == 6) { return "unexpected end of file~KC0106~unfinished construct~a { ( or [ was never closed~The file ended in the middle of a block.~fn main() -> int {"; }
+    if (i == 7) { return "unterminated~KC0107~unterminated literal or comment~close the string / comment / macro argument list~A string, comment, f-string or macro call has no end.~let s = \"abc;"; }
+    if (i == 8) { return "escape~KC0108~bad escape~valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\' \\xHH~A backslash escape in a string or character is not valid.~"; }
+    if (i == 9) { return "preprocessor~KC0109~preprocessor error~check the # directive spelling and its arguments~A # directive is malformed.~"; }
+    if (i == 10) { return "macro~KC0109~preprocessor error~check the macro's parameter list and the arguments of the call~A #define macro was used or defined incorrectly.~"; }
+    if (i == 11) { return "unrecognized command-line option~KD0001~unknown option~run kcs --help; options are matched exactly~~"; }
+    if (i == 12) { return "no input files~KD0002~nothing to compile~give a .kc file, or run `kcs build` inside a project (kcs.toml); `kcs init` creates one~kcs was started without a source file and no project file was found.~kcs -o prog"; }
+    if (i == 13) { return "missing argument~KD0003~option needs a value~give the value after the option: -o out, -I dir, --base 0x1000~~"; }
+    if (i == 14) { return "linking is not supported~KD0004~object file as input~kcs writes finished binaries itself; compile all .kc files together, or link .o files with your system linker~~"; }
+    if (i == 15) { return "unknown target~KD0005~unknown target~run `kcs targets` for the list~~"; }
+    return null;
+}
+
+fn diag_nrec1() -> int { return DIAG_N; }
+fn diag_nrec2() -> int { return 16; }
+
+fn diag_get(i: int) -> *u8 {
+    if (i < DIAG_N) { return diag_rec(i); }
+    return diag_rec2(i - DIAG_N);
+}
+
+fn diag_count() -> int { return DIAG_N + 16; }
+
+/// the n-th field (0 pattern, 1 code, 2 title, 3 hint, 4 why, 5 example) of record `rec` as a new string
+fn rec_field(rec: *u8, n: int) -> *u8 {
+    var i = 0;
+    var f = 0;
+    while (f < n) {
+        while (rec[i] != 0 && rec[i] != '~') { i++; }
+        if (rec[i] == 0) { return ""; }
+        i++;
+        f++;
+    }
+    var j = i;
+    while (rec[j] != 0 && rec[j] != '~') { j++; }
+    let b = buf_new();
+    put_bytes(b, rec + i, j - i);
+    put8(b, 0);
+    return b->p;
+}
+
+fn str_contains(s: *u8, pat: *u8) -> bool {
+    let n = slen(s);
+    let m = slen(pat);
+    if (m == 0) { return true; }
+    var i = 0;
+    while (i + m <= n) {
+        if (mem_eq(s + i, pat, m)) { return true; }
+        i++;
+    }
+    return false;
+}
+
+/// index of the first record that matches the message, or -1
+fn diag_classify(msg: *u8) -> int {
+    for (i in 0..diag_count()) {
+        let r = diag_get(i);
+        let pat = rec_field(r, 0);
+        if (str_contains(msg, pat)) { return i; }
+    }
+    return -1;
+}
+
+fn diag_find_code(code: *u8) -> int {
+    for (i in 0..diag_count()) {
+        let c = rec_field(diag_get(i), 1);
+        if (streq(c, code)) { return i; }
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------------ suggestions
+fn to_lower_c(c: int) -> int { if (c >= 'A' && c <= 'Z') { return c + 32; } return c; }
+
+fn ieq(a: *u8, b: *u8) -> bool {
+    var i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (to_lower_c(a[i]) != to_lower_c(b[i])) { return false; }
+        i++;
+    }
+    return a[i] == 0 && b[i] == 0;
+}
+
+var sg_best: *u8;
+var sg_bestd: int;
+
+/// Damerau-Levenshtein (adjacent swaps count once): "cuont" is one edit from "count"
+fn dl_dist(a: *u8, la: int, b: *u8, lb: int) -> int {
+    if (la > 40 || lb > 40) { return 99; }
+    var p2: int[48];
+    var p1: int[48];
+    var cu: int[48];
+    for (j in 0..lb + 1) { p1[j] = j; p2[j] = j; }
+    for (i in 1..la + 1) {
+        cu[0] = i;
+        for (j in 1..lb + 1) {
+            var cost = 1;
+            if (a[i - 1] == b[j - 1]) { cost = 0; }
+            var v = p1[j - 1] + cost;
+            if (p1[j] + 1 < v) { v = p1[j] + 1; }
+            if (cu[j - 1] + 1 < v) { v = cu[j - 1] + 1; }
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && p2[j - 2] + 1 < v) { v = p2[j - 2] + 1; }
+            cu[j] = v;
+        }
+        for (j in 0..lb + 1) { p2[j] = p1[j]; p1[j] = cu[j]; }
+    }
+    return p1[lb];
+}
+
+fn sg_consider(name: *u8, cand: *u8) {
+    if (cand == null || cand[0] == 0) { return; }
+    if (streq(name, cand)) { return; }
+    if (cand[0] == '_' && cand[1] == '_') { return; }                 // compiler-internal names (__bi_...)
+    let ln = slen(name);
+    let lc = slen(cand);
+    var d = 99;
+    if (ieq(name, cand)) { d = 0; }
+    else {
+        d = dl_dist(name, ln, cand, lc);
+        // `y` for `yy`, `cnt` for `count`: a short name that begins the candidate
+        if (d > 1 && lc > ln && lc - ln <= 3 && ln >= 1 && mem_eq(name, cand, ln)) { d = 1; }
+    }
+    var limit = ln / 3;
+    if (limit < 1) { limit = 1; }
+    if (limit > 3) { limit = 3; }
+    if (ln == 1 && d != 0 && !(lc == 2 && cand[0] == name[0])) { limit = 0; }
+    if (d <= limit && d < sg_bestd) { sg_bestd = d; sg_best = cand; }
+}
+
+fn sg_map(name: *u8, m: *Map) {
+    if (m == null) { return; }
+    for (i in 0..m->cap) {
+        let k = m->keys[i];
+        if (k != null) { sg_consider(name, k); }
+    }
+}
+
+/// the closest declared variable / function / constant to `name`
+fn suggest_name(name: *u8) -> *u8 {
+    sg_best = null; sg_bestd = 99;
+    var i = loc_n - 1;
+    while (i >= 0) { let s = loc_syms[i] as *Sym; sg_consider(name, s->name); i--; }
+    sg_map(name, syms);
+    sg_map(name, const_map);
+    return sg_best;
+}
+
+fn suggest_field(name: *u8, sd: *SDef) -> *u8 {
+    sg_best = null; sg_bestd = 99;
+    if (sd == null) { return null; }
+    var f = sd->fields;
+    while (f != null) { sg_consider(name, f->name); f = f->next; }
+    return sg_best;
+}
+
+/// report `msg 'name'` and remember a spelling suggestion for the help line
+fn undefined_name_error(n: *Node, msg: *u8, name: *u8, kind: *u8) {
+    diag_subject = name;
+    diag_suggest = suggest_name(name);
+    diag_suggest_kind = kind;
+    die_at(n->file, n->line, n->col, name_msg(msg, name, "'"));
+}
+
+fn undefined_field_error(n: *Node, sd: *SDef, name: *u8) {
+    diag_subject = name;
+    diag_suggest = suggest_field(name, sd);
+    diag_suggest_kind = "field";
+    die_at(n->file, n->line, n->col, name_msg("no such field '", name, "'"));
+}
+
+// ------------------------------------------------------------------ rendering
+fn put_json_str(s: *u8) {
+    put_err("\"");
+    var i = 0;
+    while (s != null && s[i] != 0) {
+        let c = s[i];
+        if (c == '"') { put_err("\\\""); }
+        else if (c == '\\') { put_err("\\\\"); }
+        else if (c == '\n') { put_err("\\n"); }
+        else if (c == '\t') { put_err("\\t"); }
+        else if (c < 32) { put_err("\\u00"); var h: u8[3]; h[0] = "0123456789abcdef"[c >> 4]; h[1] = "0123456789abcdef"[c & 15]; h[2] = 0; put_err(&h[0]); }
+        else { var one: u8[2]; one[0] = c; one[1] = 0; put_err(&one[0]); }
+        i++;
+    }
+    put_err("\"");
+}
+
+/// the rest of a text diagnostic: the help lines (called after the quoted source line)
+fn diag_help_lines(rec: *u8, code: *u8) {
+    if (diag_hints == 0) { return; }
+    if (diag_suggest != null) {
+        put_spaces(5); put_err("= "); put_col("\x1b[1;36m"); put_err("help:"); put_col("\x1b[0m");
+        if (diag_suggest_kind == null || streq(diag_suggest_kind, "name")) { put_err(" did you mean '"); }
+        else { put_err(" did you mean the "); put_err(diag_suggest_kind); put_err(" '"); }
+        put_err(diag_suggest); put_err("'?\n");
+    }
+    if (rec != null) {
+        let hint = rec_field(rec, 3);
+        if (hint[0] != 0) {
+            put_spaces(5); put_err("= "); put_col("\x1b[1;36m"); put_err("help:"); put_col("\x1b[0m");
+            put_err(" "); put_err(hint); put_err(" (kcs explain "); put_err(code); put_err(")\n");
+        }
+    }
+    if (diag_extra_hint != null) {
+        put_spaces(5); put_err("= "); put_col("\x1b[1;36m"); put_err("help:"); put_col("\x1b[0m"); put_err(" "); put_err(diag_extra_hint); put_err("\n");
+    }
+}
+
+fn diag_json(kind: *u8, file: *u8, line: int, col: int, msg: *u8, flag: *u8, code: *u8, rec: *u8) {
+    put_err("{\"kind\":"); put_json_str(kind);
+    if (code != null) { put_err(",\"code\":"); put_json_str(code); }
+    if (flag != null) { put_err(",\"flag\":"); put_json_str(flag); }
+    if (file != null) { put_err(",\"file\":"); put_json_str(file); }
+    if (line > 0) { put_err(",\"line\":"); put_err_int(line); put_err(",\"column\":"); put_err_int(col); }
+    put_err(",\"message\":"); put_json_str(msg);
+    if (diag_suggest != null) { put_err(",\"suggestion\":"); put_json_str(diag_suggest); }
+    if (rec != null) { let h = rec_field(rec, 3); if (h[0] != 0) { put_err(",\"hint\":"); put_json_str(h); } }
+    put_err("}\n");
+}
+
+// ------------------------------------------------------------------ kcs explain
+fn explain_one(i: int) {
+    let r = diag_get(i);
+    put_out(rec_field(r, 1)); put_out(": "); put_out(rec_field(r, 2)); put_out("\n\n");
+    let why = rec_field(r, 4);
+    if (why[0] != 0) { put_out(why); put_out("\n\n"); }
+    let ex = rec_field(r, 5);
+    if (ex[0] != 0) {
+        put_out("Example that triggers it:\n");
+        var s = 0;
+        put_out("    ");
+        while (ex[s] != 0) {
+            let c = ex[s];
+            if (c == '\n') { put_out("\n    "); } else { var one: u8[2]; one[0] = c; one[1] = 0; put_out(&one[0]); }
+            s++;
+        }
+        put_out("\n\n");
+    }
+    let h = rec_field(r, 3);
+    if (h[0] != 0) { put_out("How to fix: "); put_out(h); put_out("\n"); }
+}
+
+/// `kcs explain KC0201` (also `--explain`, `kcs explain 201`); without a code: the list of all codes
+fn explain_cmd(arg: *u8) -> int {
+    if (arg == null) {
+        put_out("Error codes (kcs explain <code> for the details):\n\n");
+        var last: *u8 = null;
+        for (i in 0..diag_count()) {
+            let r = diag_get(i);
+            let c = rec_field(r, 1);
+            if (last != null && streq(last, c)) { continue; }
+            last = c;
+            put_out("  "); put_out(c); put_out("  "); put_out(rec_field(r, 2)); put_out("\n");
+        }
+        return 0;
+    }
+    // accept kc0201, KC0201 and 201
+    let b = buf_new();
+    var i = 0;
+    if ((arg[0] == 'K' || arg[0] == 'k') && (arg[1] == 'C' || arg[1] == 'c' || arg[1] == 'D' || arg[1] == 'd')) { put8(b, 'K'); put8(b, to_lower_c(arg[1]) == 'c' ? 'C' : 'D'); i = 2; }
+    else { put8(b, 'K'); put8(b, 'C'); if (slen(arg) < 4) { put8(b, '0'); } }
+    while (arg[i] != 0) { put8(b, arg[i]); i++; }
+    put8(b, 0);
+    if (slen(b->p) == 5) {                                    // KC201 -> KC0201
+        let c2 = buf_new();
+        put8(c2, 'K'); put8(c2, b->p[1]); put8(c2, '0'); put_str(c2, b->p + 2); put8(c2, 0);
+        let k = diag_find_code(c2->p);
+        if (k >= 0) { explain_one(k); return 0; }
+    }
+    let k = diag_find_code(b->p);
+    if (k < 0) {
+        let m = buf_new();
+        put_str(m, "no such error code '"); put_str(m, arg); put_str(m, "' (kcs explain lists them)"); put8(m, 0);
+        put_err("kcs: error: "); put_err(m->p); put_err("\n");
+        return 1;
+    }
+    explain_one(k);
+    return 0;
+}

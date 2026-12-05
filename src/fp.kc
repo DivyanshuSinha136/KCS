@@ -1,0 +1,175 @@
+// fp.kc -- exact decimal -> IEEE-754 double conversion with integer arithmetic only (kcs has to convert literals before
+// it can itself run floating-point code).   Author: Divyanshu Sinha (MIT License)
+import "rt.kc";
+
+const NB = 40;                    // limbs of 32 bits (1280 bits: enough for 10^310 and 2^1100 / 10^330)
+
+fn big_zero(a: *int) { for (i in 0..NB) { a[i] = 0; } }
+fn big_set(a: *int, v: int) { big_zero(a); a[0] = v & 0xFFFFFFFF; a[1] = (v >>> 32) & 0xFFFFFFFF; }
+
+fn big_mul_small(a: *int, m: int) {
+    var carry = 0;
+    for (i in 0..NB) {
+        let t = a[i] * m + carry;
+        a[i] = t & 0xFFFFFFFF;
+        carry = t >>> 32;
+    }
+}
+
+fn big_bit(a: *int, i: int) -> int {
+    if (i < 0 || i >= NB * 32) { return 0; }
+    return (a[i / 32] >>> (i % 32)) & 1;
+}
+
+fn big_bitlen(a: *int) -> int {
+    var i = NB * 32 - 1;
+    while (i >= 0) { if (big_bit(a, i) != 0) { return i + 1; } i--; }
+    return 0;
+}
+
+fn big_shl(a: *int, n: int) {
+    let limbs = n / 32;
+    let bits = n % 32;
+    var i = NB - 1;
+    while (i >= 0) {
+        var v = 0;
+        let src = i - limbs;
+        if (src >= 0) {
+            v = (a[src] << bits) & 0xFFFFFFFF;
+            if (bits != 0 && src - 1 >= 0) { v = v | (a[src - 1] >>> (32 - bits)); }
+        }
+        a[i] = v;
+        i--;
+    }
+}
+
+fn big_cmp(a: *int, b: *int) -> int {
+    var i = NB - 1;
+    while (i >= 0) {
+        if (a[i] > b[i]) { return 1; }
+        if (a[i] < b[i]) { return -1; }
+        i--;
+    }
+    return 0;
+}
+
+fn big_sub(a: *int, b: *int) {           // a -= b, requires a >= b
+    var borrow = 0;
+    for (i in 0..NB) {
+        var t = a[i] - b[i] - borrow;
+        if (t < 0) { t = t + 4294967296; borrow = 1; } else { borrow = 0; }
+        a[i] = t;
+    }
+}
+
+fn big_shl1_or(a: *int, bit: int) {     // a = a * 2 + bit
+    var carry = bit;
+    for (i in 0..NB) {
+        let t = (a[i] << 1) | carry;
+        a[i] = t & 0xFFFFFFFF;
+        carry = t >>> 32;
+    }
+}
+
+fn big_low64_after(a: *int, shift: int) -> int {      // low 64 bits of a >> shift
+    var v = 0;
+    for (j in 0..64) { if (big_bit(a, shift + j) != 0) { v = v | (1 << j); } }
+    return v;
+}
+
+fn big_any_below(a: *int, n: int) -> bool {           // any of the lowest n bits set?
+    for (i in 0..n) { if (big_bit(a, i) != 0) { return true; } }
+    return false;
+}
+
+/// value = (q + sticky-fraction) * 2^e2  ->  IEEE double bits (round to nearest even, subnormals, overflow to infinity)
+fn fp_pack(q: *int, e2: int, sticky: bool) -> int {
+    let L = big_bitlen(q);
+    if (L == 0) { return 0; }
+    var biased = L - 1 + e2 + 1023;
+    var shift = L - 53;
+    if (biased <= 0) { shift = shift + (1 - biased); }
+    var mant = 0;
+    if (shift <= 0) { mant = big_low64_after(q, 0) << (0 - shift); }
+    else {
+        if (shift > L + 1) { return 0; }
+        mant = big_low64_after(q, shift);
+        let half = big_bit(q, shift - 1);
+        let rest = big_any_below(q, shift - 1) || sticky;
+        if (half != 0 && (rest || (mant & 1) != 0)) { mant++; }
+    }
+    if (biased > 0) {
+        if (mant >= (1 << 53)) { mant = mant >> 1; biased++; }
+        if (biased >= 2047) { return 0x7FF0000000000000; }
+        return (biased << 52) | (mant & 0xFFFFFFFFFFFFF);
+    }
+    return mant;
+}
+
+/// m * 10^e10 (m < 2^63) as double bits
+fn dec_to_double(m: int, e10: int) -> int {
+    if (m == 0) { return 0; }
+    let n = alloc(NB * 8) as *int;
+    big_set(n, m);
+    if (e10 >= 0) {
+        if (e10 > 310) { return 0x7FF0000000000000; }
+        for (i in 0..e10) { big_mul_small(n, 10); }
+        return fp_pack(n, 0, false);
+    }
+    let k = 0 - e10;
+    if (k > 330) { return 0; }
+    let d = alloc(NB * 8) as *int;
+    big_set(d, 1);
+    for (i in 0..k) { big_mul_small(d, 10); }
+    var s = 64 + (k * 10 + 2) / 3 - big_bitlen(n);
+    if (s < 0) { s = 0; }
+    big_shl(n, s);
+    // q = n / d by binary long division
+    let q = alloc(NB * 8) as *int;
+    let r = alloc(NB * 8) as *int;
+    big_zero(q); big_zero(r);
+    var i = NB * 32 - 1;
+    while (i >= 0) {
+        big_shl1_or(r, big_bit(n, i));
+        big_shl1_or(q, 0);
+        if (big_cmp(r, d) >= 0) { big_sub(r, d); q[0] = q[0] | 1; }
+        i--;
+    }
+    var rem = false;
+    for (j in 0..NB) { if (r[j] != 0) { rem = true; } }
+    return fp_pack(q, 0 - s, rem);
+}
+
+fn int_to_double_bits(v: int) -> int {
+    if (v == 0) { return 0; }
+    let n = alloc(NB * 8) as *int;
+    var neg = false;
+    var u = v;
+    if (v < 0) { neg = true; u = 0 - v; }
+    big_set(n, u);
+    let bits = fp_pack(n, 0, false);
+    if (neg) { return bits | (1 << 63); }
+    return bits;
+}
+
+/// round a double (as bits) to single precision, returned as single bits (round to nearest even)
+fn d2f_bits(d: int) -> int {
+    let sign = (d >>> 63) & 1;
+    let ex = (d >>> 52) & 2047;
+    let mant = d & 0xFFFFFFFFFFFFF;
+    if (ex == 2047) { return (sign << 31) | 0x7F800000 | (mant != 0 ? 0x400000 : 0); }
+    if (ex == 0) { return sign << 31; }
+    var e = ex - 1023 + 127;
+    var m = mant | (1 << 52);
+    var shift = 29;
+    if (e <= 0) { shift = shift + (1 - e); e = 0; }
+    if (shift > 54) { return sign << 31; }
+    var r = m >>> shift;
+    let half = (m >>> (shift - 1)) & 1;
+    let rest = (m & ((1 << (shift - 1)) - 1)) != 0;
+    if (half != 0 && (rest || (r & 1) != 0)) { r++; }
+    if (e == 0) { return (sign << 31) | r; }
+    if (r >= (1 << 24)) { r = r >>> 1; e++; }
+    if (e >= 255) { return (sign << 31) | 0x7F800000; }
+    return (sign << 31) | (e << 23) | (r & 0x7FFFFF);
+}

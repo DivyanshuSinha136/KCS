@@ -1,0 +1,220 @@
+// pe.kc -- PE32+ (Windows x64) writer of kcs: .exe and .dll, with import tables, export tables and base relocations.
+// Author: Divyanshu Sinha (MIT License)
+import "elf.kc";
+
+fn rva_align(v: int) -> int { return align_up(v, 4096); }
+fn file_align(v: int) -> int { return align_up(v, 512); }
+
+fn strcmp_(a: *u8, b: *u8) -> int {
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    return (a[i] as int) - (b[i] as int);
+}
+
+/// Windows spells its C runtime msvcrt.dll; a library written for Linux (libc.so.6, libm.so.6) maps onto it.
+fn win_lib(lib: *u8) -> *u8 {
+    if (lib == null) { return "msvcrt.dll"; }
+    var i = 0;
+    while (lib[i] != 0) {
+        if (lib[i] == '.' && lib[i + 1] == 's' && lib[i + 2] == 'o') { return "msvcrt.dll"; }
+        i++;
+    }
+    return lib;
+}
+
+fn write_pe(path: *u8, start_off: int, is_dll: int, subsystem: int) {
+    var image_base = 0x140000000;
+    if (is_dll != 0) { image_base = 0x180000000; }
+    // ---- group the imports by DLL
+    let dll_names = alloc((m_nexts + 1) * 8) as *int;
+    let dll_of = alloc((m_nexts + 1) * 8) as *int;
+    var ndll = 0;
+    for (i in 0..m_nexts) {
+        let e = ext_list[i] as *Sym;
+        let ln = win_lib(e->lib);
+        var found = -1;
+        for (d in 0..ndll) { if (streq(dll_names[d] as *u8, ln)) { found = d; } }
+        if (found < 0) { dll_names[ndll] = ln as int; found = ndll; ndll++; }
+        dll_of[i] = found;
+    }
+    // ---- section RVAs
+    let text_rva = 0x1000;
+    let rd_rva = rva_align(text_rva + m_text->len);
+    let rd = buf_new();
+    put_bytes(rd, m_ro->p, m_ro->len);
+    pad_to(rd, 16);
+    let iat_rva = alloc((m_nexts + 1) * 8) as *int;          // RVA of each import's IAT slot
+    if (ndll > 0) {
+        let imp_off = rd->len;
+        put_zero(rd, 20 * (ndll + 1));
+        for (d in 0..ndll) {
+            var cnt = 0;
+            for (i in 0..m_nexts) { if (dll_of[i] == d) { cnt++; } }
+            let ilt = rd->len; put_zero(rd, 8 * (cnt + 1));
+            let iat = rd->len; put_zero(rd, 8 * (cnt + 1));
+            var k = 0;
+            for (i in 0..m_nexts) {
+                if (dll_of[i] == d) {
+                    let e = ext_list[i] as *Sym;
+                    let hn = rd->len;
+                    put16(rd, 0); put_cstr(rd, e->name);
+                    if (rd->len % 2 != 0) { put8(rd, 0); }
+                    patch64(rd, ilt + 8 * k, rd_rva + hn);
+                    patch64(rd, iat + 8 * k, rd_rva + hn);
+                    iat_rva[i] = rd_rva + iat + 8 * k;
+                    k++;
+                }
+            }
+            let nm = rd->len;
+            put_cstr(rd, dll_names[d] as *u8);
+            if (rd->len % 2 != 0) { put8(rd, 0); }
+            patch32(rd, imp_off + 20 * d, rd_rva + ilt);
+            patch32(rd, imp_off + 20 * d + 12, rd_rva + nm);
+            patch32(rd, imp_off + 20 * d + 16, rd_rva + iat);
+        }
+        pad_to(rd, 8);
+        iat_rva[m_nexts] = rd_rva + imp_off;                  // import directory RVA (kept in the spare slot)
+    }
+    // ---- exports (DLL)
+    var nexp = 0;
+    var s = m_syms_head;
+    while (s != null) { if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) { nexp++; } s = s->next; }
+    let exp_syms = alloc((nexp + 1) * 8) as *int;
+    var ei = 0;
+    s = m_syms_head;
+    while (s != null) {
+        if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) { exp_syms[ei] = s as int; ei++; }
+        s = s->next;
+    }
+    var export_rva = 0;
+    var export_size = 0;
+    let data_rva_guess = 0;
+    // bases are needed for export addresses, so the data section position is computed first
+    let data_rva = rva_align(rd_rva + rd->len + (is_dll != 0 ? 40 + nexp * 10 + 4096 : 0));
+    base_text = image_base + text_rva;
+    base_ro = image_base + rd_rva;
+    base_data = image_base + data_rva;
+    base_bss = base_data + align_up(m_data->len, 16);
+    if (is_dll != 0 && nexp > 0) {
+        for (a in 0..nexp) {                                  // names must be sorted for the loader's binary search
+            for (b in a + 1..nexp) {
+                if (strcmp_((exp_syms[b] as *Sym)->name, (exp_syms[a] as *Sym)->name) < 0) {
+                    let t = exp_syms[a]; exp_syms[a] = exp_syms[b]; exp_syms[b] = t;
+                }
+            }
+        }
+        pad_to(rd, 8);
+        let ed = rd->len;
+        put_zero(rd, 40);
+        let funcs = rd->len; put_zero(rd, 4 * nexp);
+        let names = rd->len; put_zero(rd, 4 * nexp);
+        let ords = rd->len; put_zero(rd, 2 * nexp);
+        for (i in 0..nexp) {
+            let e = exp_syms[i] as *Sym;
+            var addr = base_text + e->off;
+            if (e->kind == S_GLOBAL) { addr = sec_base(e->sec) + e->off; }
+            patch32(rd, funcs + 4 * i, addr - image_base);
+            patch32(rd, names + 4 * i, rd_rva + rd->len);
+            put_cstr(rd, e->name);
+            rd->p[ords + 2 * i] = (i & 255) as u8; rd->p[ords + 2 * i + 1] = ((i >> 8) & 255) as u8;
+        }
+        let nmo = rd->len;
+        put_cstr(rd, "kcs.dll");
+        patch32(rd, ed + 12, rd_rva + nmo);
+        patch32(rd, ed + 16, 1);
+        patch32(rd, ed + 20, nexp);
+        patch32(rd, ed + 24, nexp);
+        patch32(rd, ed + 28, rd_rva + funcs);
+        patch32(rd, ed + 32, rd_rva + names);
+        patch32(rd, ed + 36, rd_rva + ords);
+        export_rva = rd_rva + ed;
+        export_size = rd->len - ed;
+    }
+    if (rva_align(rd_rva + rd->len) > data_rva) { die("internal: export table did not fit its reserved space"); }
+    // ---- relocations
+    let relocs_pages = buf_new();
+    var nabs = 0;
+    let abs_rva = alloc((reloc_count() + 1) * 8) as *int;
+    for (i in 0..reloc_count()) {
+        let r = reloc_at(i);
+        if (r->kind == REL_ABS64) {
+            patch64(m_data, r->off, sec_base(r->tsec) + r->toff + r->addend);
+            abs_rva[nabs] = data_rva + r->off;
+            nabs++;
+        } else if (r->kind == REL_EXT_GOT) {
+            let slot = image_base + iat_rva[r->ext->id - 1];
+            patch32(m_text, r->off, slot + r->addend - (base_text + r->off));
+        } else if (r->kind == REL_PC32) {
+            let v = sec_base(r->tsec) + r->toff + r->addend;
+            let buf = r->sec == SEC_TEXT ? m_text : m_data;
+            patch32(buf, r->off, v - (sec_base(r->sec) + r->off));
+        } else { die("internal: relocation kind not valid in a PE image"); }
+    }
+    for (a in 0..nabs) {                                      // sort ascending
+        for (b in a + 1..nabs) { if (abs_rva[b] < abs_rva[a]) { let t = abs_rva[a]; abs_rva[a] = abs_rva[b]; abs_rva[b] = t; } }
+    }
+    var ri = 0;
+    while (ri < nabs) {
+        let page = abs_rva[ri] & -4096;
+        let start = relocs_pages->len;
+        put32(relocs_pages, page); put32(relocs_pages, 0);
+        var cnt = 0;
+        while (ri < nabs && (abs_rva[ri] & -4096) == page) { put16(relocs_pages, (10 << 12) | (abs_rva[ri] & 4095)); ri++; cnt++; }
+        if (cnt % 2 != 0) { put16(relocs_pages, 0); cnt++; }
+        patch32(relocs_pages, start + 4, 8 + 2 * cnt);
+    }
+    let data_vsize = align_up(m_data->len, 16) + m_bss;
+    let reloc_rva = rva_align(data_rva + (data_vsize < 1 ? 1 : data_vsize));
+    let has_reloc = relocs_pages->len > 0;
+    let nsec = has_reloc ? 4 : 3;
+    // ---- headers
+    let hdr_size = 0x400;
+    let text_raw = file_align(m_text->len);
+    let rd_raw = file_align(rd->len);
+    let data_raw = file_align(m_data->len);
+    let reloc_raw = file_align(relocs_pages->len);
+    let text_fo = hdr_size;
+    let rd_fo = text_fo + text_raw;
+    let data_fo = rd_fo + rd_raw;
+    let reloc_fo = data_fo + data_raw;
+    var image_end = data_rva + (data_vsize < 1 ? 1 : data_vsize);
+    if (has_reloc) { image_end = reloc_rva + relocs_pages->len; }
+    let o = buf_new();
+    put16(o, 0x5A4D); put_zero(o, 58); put32(o, 0x40);        // DOS header, e_lfanew = 0x40
+    put32(o, 0x4550);                                         // "PE\0\0"
+    put16(o, 0x8664); put16(o, nsec); put32(o, 0); put32(o, 0); put32(o, 0);
+    put16(o, 240);
+    var chars = 0x0022;                                       // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    if (is_dll != 0) { chars = chars | 0x2000; }
+    put16(o, chars);
+    put16(o, 0x20B); put8(o, 14); put8(o, 0);
+    put32(o, text_raw); put32(o, rd_raw + data_raw + reloc_raw); put32(o, 0);
+    var entry_rva = 0;
+    if (is_dll == 0) { entry_rva = text_rva + start_off; }
+    put32(o, entry_rva); put32(o, text_rva);
+    put64(o, image_base); put32(o, 4096); put32(o, 512);
+    put16(o, 6); put16(o, 0); put16(o, 0); put16(o, 0); put16(o, 6); put16(o, 0);
+    put32(o, 0);
+    put32(o, rva_align(image_end)); put32(o, hdr_size); put32(o, 0);
+    put16(o, subsystem); put16(o, 0x0160);
+    put64(o, 0x100000); put64(o, 0x1000); put64(o, 0x100000); put64(o, 0x1000);
+    put32(o, 0); put32(o, 16);
+    // data directories: 0 export, 1 import, 5 base relocation
+    for (d in 0..16) {
+        if (d == 0) { put32(o, export_rva); put32(o, export_size); }
+        else if (d == 1 && ndll > 0) { put32(o, iat_rva[m_nexts]); put32(o, 20 * (ndll + 1)); }
+        else if (d == 5 && has_reloc) { put32(o, reloc_rva); put32(o, relocs_pages->len); }
+        else { put64(o, 0); }
+    }
+    // section headers
+    put_bytes(o, ".text\\0\\0\\0", 8); put32(o, m_text->len); put32(o, text_rva); put32(o, text_raw); put32(o, text_fo); put64(o, 0); put32(o, 0); put32(o, 0x60000020);
+    put_bytes(o, ".rdata\\0\\0", 8); put32(o, rd->len); put32(o, rd_rva); put32(o, rd_raw); put32(o, rd_fo); put64(o, 0); put32(o, 0); put32(o, 0x40000040);
+    put_bytes(o, ".data\\0\\0\\0", 8); put32(o, data_vsize < 1 ? 1 : data_vsize); put32(o, data_rva); put32(o, data_raw); put32(o, data_fo); put64(o, 0); put32(o, 0); put32(o, 0xC0000040);
+    if (has_reloc) { put_bytes(o, ".reloc\\0\\0", 8); put32(o, relocs_pages->len); put32(o, reloc_rva); put32(o, reloc_raw); put32(o, reloc_fo); put64(o, 0); put32(o, 0); put32(o, 0x42000040); }
+    while (o->len < hdr_size) { put8(o, 0); }
+    put_bytes(o, m_text->p, m_text->len); while (o->len < rd_fo) { put8(o, 0); }
+    put_bytes(o, rd->p, rd->len); while (o->len < data_fo) { put8(o, 0); }
+    put_bytes(o, m_data->p, m_data->len); while (o->len < reloc_fo) { put8(o, 0); }
+    if (has_reloc) { put_bytes(o, relocs_pages->p, relocs_pages->len); while (o->len < reloc_fo + reloc_raw) { put8(o, 0); } }
+    write_out(path, o, 493);
+}

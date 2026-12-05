@@ -1,0 +1,5 @@
+src/tls/ is KTLS 1.1.0 (https://... the ktls-kcs-package), a TLS 1.3 library written in KingCobra by Divyanshu Sinha (MIT License).
+It is vendored here so that kcs can download over HTTPS without curl (src/http.kc). Three internal names were renamed to avoid
+clashing with the compiler's own (Buf -> TBuf, buf_new -> tbuf_new, alloc -> talloc); the algorithms are unchanged.
+Added for macOS in this copy (branches under #ifdef __MACOS__): os_random uses getentropy (rng.kc), os_time uses gettimeofday (tls.kc), the heap uses
+the BSD mmap/munmap numbers and flags (heap.kc). Linux and Windows behaviour is unchanged.

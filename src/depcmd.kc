@@ -1,0 +1,727 @@
+// depcmd.kc -- the commands of the package manager that work on a project:
+//   kcs fetch [--locked]     resolve and download everything, write kcs.lock
+//   kcs add <spec> [--name n] [--dev] | --path dir [name]      kcs remove <name>      kcs update [name]
+//   kcs vendor               copy every dependency into vendor/       kcs verify    re-hash the cache and vendor/ against kcs.lock
+//   kcs tree                 the dependency tree                      kcs patch <name|repo> <path> | --remove <name|repo>
+//   kcs publish [--push] [--registry dir]    kcs search [term]    kcs yank name@version [--undo] [--registry dir]
+
+// ------------------------------------------------------------------ editing kcs.toml as text
+var tl_n: int;
+fn tl_split(text: *u8) -> *int {
+    var cap = 64;
+    var out = alloc(cap * 8) as *int;
+    tl_n = 0;
+    var i = 0;
+    while (true) {
+        var j = i;
+        while (text[j] != 0 && text[j] != '\n') { j++; }
+        if (text[j] == 0 && j == i) { break; }
+        if (tl_n >= cap) { let bigger = alloc(cap * 16) as *int; for (k in 0..tl_n) { bigger[k] = out[k]; } out = bigger; cap = cap * 2; }
+        out[tl_n] = sub_str(text, i, j) as int;
+        tl_n++;
+        if (text[j] == 0) { break; }
+        i = j + 1;
+    }
+    return out;
+}
+
+fn tl_join(lines: *int, n: int) -> *u8 {
+    let b = buf_new();
+    for (i in 0..n) { put_str(b, lines[i] as *u8); put8(b, '\n'); }
+    put8(b, 0);
+    return b->p;
+}
+
+fn tl_trim(s: *u8) -> *u8 {
+    var a = 0;
+    while (s[a] == ' ' || s[a] == 9 || s[a] == 13) { a++; }
+    var e = slen(s);
+    while (e > a && (s[e - 1] == ' ' || s[e - 1] == 9 || s[e - 1] == 13)) { e--; }
+    return sub_str(s, a, e);
+}
+
+/// the section a line opens ("dependencies" for "[dependencies]"), null when it is not a header
+fn tl_header(line: *u8) -> *u8 {
+    let t = tl_trim(line);
+    if (t[0] != '[') { return null; }
+    let e = find_char(t, ']');
+    if (e < 0) { return null; }
+    let b = buf_new();
+    for (i in 1..e) { if (t[i] != ' ') { put8(b, t[i]); } }
+    put8(b, 0);
+    return b->p;
+}
+
+/// the key a line sets ("name" for `name = ...`), null for comments, headers and blank lines
+fn tl_key(line: *u8) -> *u8 {
+    let t = tl_trim(line);
+    if (t[0] == 0 || t[0] == '#' || t[0] == '[') { return null; }
+    var i = 0;
+    let b = buf_new();
+    if (t[0] == '"' || t[0] == '\'') {
+        let q = t[0];
+        i = 1;
+        while (t[i] != 0 && t[i] != q) { put8(b, t[i]); i++; }
+    } else {
+        while (t[i] != 0 && t[i] != '=' && t[i] != ' ' && t[i] != 9) { put8(b, t[i]); i++; }
+    }
+    put8(b, 0);
+    return b->p;
+}
+
+fn tl_find_section(lines: *int, n: int, section: *u8) -> int {
+    for (i in 0..n) {
+        let h = tl_header(lines[i] as *u8);
+        if (h != null && streq(h, section)) { return i; }
+    }
+    return -1;
+}
+
+fn tl_section_end(lines: *int, n: int, start: int) -> int {
+    var e = start + 1;
+    while (e < n && tl_header(lines[e] as *u8) == null) { e++; }
+    return e;
+}
+
+/// set `line` for `key` in [section]: replace the line that sets it, or add it at the end of the section (creating the section when needed)
+fn toml_set(text: *u8, section: *u8, key: *u8, line: *u8) -> *u8 {
+    let lines = tl_split(text);
+    let n = tl_n;
+    let out = alloc((n + 4) * 8) as *int;
+    let h = tl_find_section(lines, n, section);
+    if (h < 0) {
+        for (i in 0..n) { out[i] = lines[i]; }
+        var m = n;
+        if (m > 0 && tl_trim(out[m - 1] as *u8)[0] != 0) { out[m] = "" as int; m++; }
+        out[m] = cat3("[", section, "]") as int; m++;
+        out[m] = line as int; m++;
+        return tl_join(out, m);
+    }
+    let e = tl_section_end(lines, n, h);
+    for (i in h + 1..e) {
+        let k = tl_key(lines[i] as *u8);
+        if (k != null && streq(k, key)) { lines[i] = line as int; return tl_join(lines, n); }
+    }
+    var at = e;                                              // after the last non-blank line of the section
+    while (at > h + 1 && tl_trim(lines[at - 1] as *u8)[0] == 0) { at--; }
+    var m = 0;
+    for (i in 0..at) { out[m] = lines[i]; m++; }
+    out[m] = line as int; m++;
+    for (i in at..n) { out[m] = lines[i]; m++; }
+    return tl_join(out, m);
+}
+
+/// remove the line for `key` in [section] and a [section.key] block; false when there was none
+var toml_removed: bool;
+fn toml_remove(text: *u8, section: *u8, key: *u8) -> *u8 {
+    let lines = tl_split(text);
+    let n = tl_n;
+    let out = alloc((n + 2) * 8) as *int;
+    var m = 0;
+    var i = 0;
+    var skip_block = false;
+    let blockname = cat3(section, ".", key);
+    toml_removed = false;
+    var in_sec = false;
+    while (i < n) {
+        let h = tl_header(lines[i] as *u8);
+        if (h != null) {
+            skip_block = streq(h, blockname);
+            in_sec = streq(h, section);
+            if (skip_block) { toml_removed = true; }
+        }
+        if (skip_block) { i++; continue; }
+        if (in_sec && h == null) {
+            let k = tl_key(lines[i] as *u8);
+            if (k != null && streq(k, key)) { toml_removed = true; i++; continue; }
+        }
+        out[m] = lines[i]; m++;
+        i++;
+    }
+    return tl_join(out, m);
+}
+
+fn str_replace_first(s: *u8, a: *u8, b: *u8) -> *u8 {
+    let p = str_find(s, a);
+    if (p < 0) { return null; }
+    return cat3(sub_str(s, 0, p), b, s + p + slen(a));
+}
+
+/// change the version of a dependency in the text: `name = "x@1.0"`, `name = "1.0"`, an inline table or a [section.name] block
+fn toml_bump(text: *u8, section: *u8, key: *u8, oldv: *u8, newv: *u8) -> *u8 {
+    let lines = tl_split(text);
+    let n = tl_n;
+    var in_sec = false;
+    var in_block = false;
+    var changed = false;
+    let blockname = cat3(section, ".", key);
+    for (i in 0..n) {
+        let h = tl_header(lines[i] as *u8);
+        if (h != null) { in_sec = streq(h, section); in_block = streq(h, blockname); continue; }
+        if (changed) { continue; }
+        let k = tl_key(lines[i] as *u8);
+        if (k == null) { continue; }
+        if ((in_sec && streq(k, key)) || (in_block && (streq(k, "version") || streq(k, "tag") || streq(k, "rev") || streq(k, "branch")))) {
+            var r = str_replace_first(lines[i] as *u8, cat3("@", oldv, "\""), cat3("@", newv, "\""));
+            if (r == null) { r = str_replace_first(lines[i] as *u8, cat3("\"", oldv, "\""), cat3("\"", newv, "\"")); }
+            if (r != null) { lines[i] = r as int; changed = true; }
+        }
+    }
+    return tl_join(lines, n);
+}
+
+// ------------------------------------------------------------------ shared pieces
+fn need_project() -> bool {
+    if (!find_project()) {
+        put_err("kcs: error: there is no kcs.toml here or in a parent directory (kcs init creates one)\n");
+        return false;
+    }
+    return true;
+}
+
+fn read_text(path: *u8) -> *u8 {
+    let f = read_file(path);
+    if (f == null) { return null; }
+    return sub_str(f->p, 0, f->len);
+}
+
+fn dep_reset() {
+    dep_done = false;
+    dep_active = false;
+    n_ents = 0; n_ns = 0;
+}
+
+/// the source of an entry, for messages
+fn ent_where(e: *Ent) -> *u8 {
+    if (e->src == 1) { return "vendor"; }
+    if (e->src == 2) { return cat2("path ", e->dir); }
+    if (e->src == 3) { return cat2("patch ", e->dir); }
+    return e->kind == DK_REG ? cat2("registry, ", e->loc) : e->loc;
+}
+
+fn quote_key(k: *u8) -> *u8 {
+    if (find_char(k, '.') >= 0 || find_char(k, '/') >= 0 || find_char(k, ':') >= 0) { return cat3("\"", k, "\""); }
+    return k;
+}
+
+/// the name a package calls itself in its own kcs.toml (null when it has none)
+fn manifest_name(dir: *u8) -> *u8 {
+    let m = mf_load(dir);
+    if (m == null) { return null; }
+    let n = mf_get(m, "package.name");
+    if (n != null && pkg_name_ok(n)) { return n; }
+    return null;
+}
+
+/// a requirement written on the command line (locator@version, locator, name@version, name) -> the dependency, with its version chosen
+fn dep_from_cmdline(spec: *u8, name_hint: *u8) -> *Dep {
+    let d = dep_new(name_hint);
+    dep_from_spec(d, spec);
+    if (d->ver[0] == 0 || streq(d->ver, "latest")) {
+        if (d->kind == DK_GIT) {
+            let v = git_latest_tag(d->key);
+            if (v == null) { die(cat3(d->key, " has no version tags (v1.2.3 or 1.2.3); add one, or write ", cat2(d->key, "@<tag|branch|commit>"))); }
+            d->ver = v;
+        } else {
+            if (reg_base() == null) { die(cat3("'", spec, "' would come from the registry, but none is configured: set KCS_REGISTRY or [registry] url")); }
+            let text = reg_text(cat2("index/", d->key));
+            if (text == null) { die(cat4("the registry has no package called '", d->key, "' (", cat2(reg_base(), ")"))); }
+            if (!reg_pick(text, "")) { die(cat2("every version of ", cat2(d->key, " is yanked in the registry"))); }
+            d->ver = rg_ver;
+        }
+    }
+    return d;
+}
+
+/// download a package for `kcs install` (a git locator or a registry name); null when `spec` is neither
+fn dep_fetch_spec(spec: *u8) -> *u8 {
+    let d = dep_new("pkg");
+    dep_from_spec(d, spec);
+    if (d->kind == DK_REG && reg_base() == null) { return null; }
+    if (d->kind == DK_GIT && is_git_url(d->key) && !str_contains(d->key, "://") && !starts_with(d->key, "git@") && !is_dir(d->key)) { return null; }   // a mistyped local path
+    let d2 = dep_from_cmdline(spec, "pkg");
+    var e: *Ent = null;
+    if (d2->kind == DK_GIT) {
+        e = ent_new(DK_GIT, d2->key, d2->ver);
+        e->loc = d2->key;
+        dep_obtain(e, null, null);
+    } else {
+        let text = reg_text(cat2("index/", d2->key));
+        if (text == null || !reg_pick(text, d2->ver)) { die(cat3("the registry has no version '", d2->ver, cat2("' of ", d2->key))); }
+        e = ent_new(DK_REG, d2->key, rg_ver);
+        e->loc = rg_loc;
+        dep_obtain(e, rg_hash, rg_commit);
+    }
+    return e->dir;
+}
+
+// ------------------------------------------------------------------ fetch / add / remove / update
+fn count_selected() -> int {
+    var c = 0;
+    for (i in 0..n_ents) { let e = ents[i] as *Ent; if (e->sel != 0) { c++; } }
+    return c;
+}
+
+fn fetch_cmd(argc: int, argv: **u8) -> int {
+    for (i in 2..argc) {
+        if (streq(argv[i], "--locked")) { dep_locked = true; }
+        else if (streq(argv[i], "--offline")) { dep_offline = true; }
+        else if (streq(argv[i], "-q")) { cli_quiet = 1; }
+        else { return usage_error(cat3("unknown argument '", argv[i], "' for kcs fetch"), "usage: kcs fetch [--locked] [--offline]"); }
+    }
+    if (!need_project()) { return 1; }
+    dep_reset();
+    dep_dev = true;
+    dep_fresh = !dep_locked;                                 // plain `kcs fetch` re-resolves; --locked only completes what kcs.lock lacks
+    dep_resolve();
+    if (!dep_active) { put_out("This project has no dependencies ([dependencies] in kcs.toml).\n"); return 0; }
+    status_line("Fetched", cat3(int_str(count_selected()), " packages (kcs.lock is up to date)", ""));
+    return 0;
+}
+
+fn add_cmd(argc: int, argv: **u8) -> int {
+    var spec: *u8 = null;
+    var name: *u8 = null;
+    var path: *u8 = null;
+    var dev = false;
+    var i = 2;
+    while (i < argc) {
+        let a = argv[i];
+        if (streq(a, "--dev")) { dev = true; }
+        else if (streq(a, "-q")) { cli_quiet = 1; }
+        else if (streq(a, "--name") && i + 1 < argc) { i++; name = argv[i]; }
+        else if (streq(a, "--path") && i + 1 < argc) { i++; path = argv[i]; }
+        else if (a[0] == '-') { return usage_error(cat3("unknown option '", a, "' for kcs add"), "usage: kcs add <locator@version | name[@version]> [--name n] [--dev]   or   kcs add --path <dir> [--name n]"); }
+        else if (spec == null) { spec = a; }
+        else if (name == null) { name = a; }
+        i++;
+    }
+    if (spec == null && path == null) { return usage_error("usage: kcs add <locator@version | name[@version]> [--name n] [--dev]   or   kcs add --path <dir> [--name n]", null); }
+    if (!need_project()) { return 1; }
+    let section = dev ? "dev-dependencies" : "dependencies";
+    var line: *u8 = null;
+    var depname = name;
+    if (path != null) {
+        if (!is_dir(path)) { return usage_error(cat3("'", path, "' is not a directory"), null); }
+        if (depname == null) { depname = manifest_name(path); }
+        if (depname == null) { depname = basename_of(path); }
+        if (!pkg_name_ok(depname)) { return usage_error(cat3("'", depname, "' is not a valid dependency name: use --name"), null); }
+        line = cat4(depname, " = { path = \"", path, "\" }");
+    } else {
+        let d = dep_from_cmdline(spec, name == null ? "pkg" : name);
+        dep_offline = false;
+        // fetch it once to learn the name the package gives itself
+        var probe_dir: *u8 = null;
+        if (d->kind == DK_GIT) {
+            let e = ent_new(DK_GIT, d->key, d->ver);
+            e->loc = d->key;
+            dep_obtain(e, null, null);
+            probe_dir = e->dir;
+        }
+        if (depname == null && probe_dir != null) { depname = manifest_name(probe_dir); }
+        if (depname == null) { depname = d->kind == DK_REG ? d->key : san_name(basename_of(d->key)); }
+        if (!pkg_name_ok(depname)) { return usage_error(cat3("'", depname, "' is not a valid dependency name: use --name"), null); }
+        if (d->kind == DK_GIT) { line = cat4(depname, " = \"", d->key, cat3("@", d->ver, "\"")); }
+        else if (streq(depname, d->key)) { line = cat4(depname, " = \"", d->ver, "\""); }
+        else { line = cat4(depname, " = \"", d->key, cat3("@", d->ver, "\"")); }
+    }
+    let text = read_text(cfg_file);
+    if (text == null) { die("cannot read kcs.toml"); }
+    var t2 = toml_remove(text, section, depname);              // a [dependencies.name] block would clash with the line
+    t2 = toml_set(t2, section, depname, line);
+    if (!write_file_text(cfg_file, t2)) { die("cannot write kcs.toml"); }
+    status_line("Adding", cat3(depname, " to ", section));
+    dep_reset();
+    dep_fresh = true;
+    dep_dev = dev;
+    dep_resolve();
+    return 0;
+}
+
+fn remove_cmd(argc: int, argv: **u8) -> int {
+    if (argc < 3) { return usage_error("usage: kcs remove <name> [--dev]", null); }
+    var dev = false;
+    var name: *u8 = null;
+    for (i in 2..argc) { if (streq(argv[i], "--dev")) { dev = true; } else if (streq(argv[i], "-q")) { cli_quiet = 1; } else { name = argv[i]; } }
+    if (name == null) { return usage_error("usage: kcs remove <name> [--dev]", null); }
+    if (!need_project()) { return 1; }
+    let section = dev ? "dev-dependencies" : "dependencies";
+    let text = read_text(cfg_file);
+    let t2 = toml_remove(text, section, name);
+    if (!toml_removed) { put_err(cat4("kcs: error: '", name, "' is not in [", cat2(section, "] of kcs.toml\n"))); return 1; }
+    if (!write_file_text(cfg_file, t2)) { die("cannot write kcs.toml"); }
+    status_line("Removing", cat3(name, " from ", section));
+    dep_reset();
+    dep_fresh = true;
+    dep_dev = true;
+    dep_resolve();
+    if (!dep_active && file_exists(lock_path())) { unlink_file(lock_path()); status_line("Removed", "kcs.lock (no dependencies are left)"); }
+    return 0;
+}
+
+fn update_cmd(argc: int, argv: **u8) -> int {
+    var only: *u8 = null;
+    for (i in 2..argc) {
+        if (streq(argv[i], "-q")) { cli_quiet = 1; }
+        else if (argv[i][0] == '-') { return usage_error(cat3("unknown option '", argv[i], "' for kcs update"), "usage: kcs update [name]"); }
+        else { only = argv[i]; }
+    }
+    if (!need_project()) { return 1; }
+    root_mf = mf_load(root_dir());
+    var text = read_text(cfg_file);
+    var updated = 0;
+    var checked = 0;
+    for (pass in 0..2) {
+        let section = pass == 0 ? "dependencies" : "dev-dependencies";
+        let ds = mf_deps(root_mf, section);
+        let n = dep_count;
+        for (i in 0..n) {
+            let d = ds[i] as *Dep;
+            if (only != null && !streq(d->name, only)) { continue; }
+            if (d->kind == DK_PATH) { continue; }
+            if (dep_patch_for(d) != null) { continue; }
+            checked++;
+            var latest: *u8 = null;
+            if (d->kind == DK_GIT) { latest = git_latest_tag(d->key); }
+            else {
+                if (reg_base() == null) { die("the registry is not configured: set KCS_REGISTRY or [registry] url"); }
+                let it = reg_text(cat2("index/", d->key));
+                if (it != null && reg_pick(it, "")) { latest = rg_ver; }
+            }
+            if (latest == null) { put_err(cat3("kcs: warning: cannot find a newer version of ", d->name, "\n")); continue; }
+            if (d->ver[0] != 0 && ver_cmp(latest, d->ver) <= 0) { status_line("Current", cat3(d->name, " ", cat2("v", d->ver))); continue; }
+            text = toml_bump(text, section, d->name, d->ver, latest);
+            status_line("Updating", cat4(d->name, " v", d->ver, cat2(" -> v", latest)));
+            updated++;
+        }
+    }
+    if (only != null && checked == 0) { put_err(cat3("kcs: error: '", only, "' is not a dependency of this project (path and patched dependencies are not updated)\n")); return 1; }
+    if (updated > 0) {
+        if (!write_file_text(cfg_file, text)) { die("cannot write kcs.toml"); }
+        dep_reset();
+        dep_fresh = true;
+        dep_dev = true;
+        dep_resolve();
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ vendor / verify / tree
+fn vendor_cmd(argc: int, argv: **u8) -> int {
+    if (!need_project()) { return 1; }
+    dep_reset();
+    dep_dev = true;
+    dep_resolve();
+    if (!dep_active) { put_out("This project has no dependencies to vendor.\n"); return 0; }
+    let vroot = vendor_dir();
+    var keep = "";
+    var count = 0;
+    for (i in 0..n_ents) {
+        let e = ents[i] as *Ent;
+        if (e->sel == 0 || e->kind == DK_PATH) { continue; }
+        let rel = cat3(san_name(e->loc), "/", san_name(e->ver));
+        keep = cat3(keep, " ", cat2(rel, " "));
+        let dst = cat3(vroot, "/", rel);
+        if (e->src == 1) { count++; continue; }                // already vendored (and just verified against the lock)
+        rm_files = 0; rm_bytes = 0;
+        rm_rf(dst, 0);
+        pkg_copied = 0; pkg_failed = 0;
+        pkg_copy_tree(e->dir, dst, 0);
+        if (pkg_failed != 0) { die(cat2("cannot copy ", dep_what(e))); }
+        let h = tree_hash(dst);
+        if (h == null || !streq(h, e->hash)) { die(cat2("the vendored copy of ", cat2(dep_what(e), " hashes differently from the original"))); }
+        count++;
+    }
+    // vendored packages that nothing needs any more
+    let top = pkg_subdirs(vroot);
+    let nt = pkg_n;
+    for (i in 0..nt) {
+        let locdir = top[i] as *u8;
+        let vs = pkg_subdirs(cat3(vroot, "/", locdir));
+        let nv = pkg_n;
+        for (k in 0..nv) {
+            let rel = cat3(locdir, "/", vs[k] as *u8);
+            if (!str_contains(keep, cat3(" ", rel, " "))) { rm_files = 0; rm_bytes = 0; rm_rf(cat3(vroot, "/", rel), 0); status_line("Removed", cat2("vendor/", rel)); }
+        }
+        if (pkg_subdirs(cat3(vroot, "/", locdir)) != null && pkg_n == 0) { rm_rf(cat3(vroot, "/", locdir), 0); }
+    }
+    status_line("Vendored", cat3(int_str(count), " packages into vendor/ (the build now works offline)", ""));
+    return 0;
+}
+
+fn verify_cmd(argc: int, argv: **u8) -> int {
+    if (!need_project()) { return 1; }
+    lock_load();
+    if (lk_n == 0) { put_out("kcs.lock is empty or missing: nothing to verify.\n"); return 0; }
+    var bad = 0;
+    var ok = 0;
+    for (i in 0..lk_n) {
+        let loc = lk_loc[i] as *u8;
+        let ver = lk_ver[i] as *u8;
+        let hash = lk_hash[i] as *u8;
+        let rel = cat3(san_name(loc), "/", san_name(ver));
+        let label = cat3(loc, "@", ver);
+        var found = false;
+        let vd = cat3(vendor_dir(), "/", rel);
+        if (is_dir(vd)) {
+            found = true;
+            if (dep_dir_ok(vd, hash, false)) { put_out(cat3("  ok       ", label, " (vendor)\n")); ok++; }
+            else { put_out(cat3("  MISMATCH ", label, " (vendor/ was changed)\n")); bad++; }
+        }
+        let cd = cat3(dep_cache_dir(), "/", rel);
+        if (is_dir(cd)) {
+            found = true;
+            if (dep_dir_ok(cd, hash, false)) { put_out(cat3("  ok       ", label, " (cache)\n")); ok++; }
+            else { put_out(cat3("  MISMATCH ", label, " (the cached copy is corrupt: delete it and run kcs fetch)\n")); bad++; }
+        }
+        if (!found) { put_out(cat3("  missing  ", label, " (run kcs fetch)\n")); }
+    }
+    put_out(cat4("\n", int_str(ok), " verified, ", cat2(int_str(bad), " mismatched\n")));
+    return bad == 0 ? 0 : 1;
+}
+
+var tree_shown: int[256];
+var tree_n_shown: int;
+fn tree_print(e: *Ent, prefix: *u8, depth: int) {
+    for (i in 0..e->ndeps) {
+        let d = e->deps[i] as *Dep;
+        let c = ent_best(d->rkind, d->rkey);
+        if (c == null) { continue; }
+        let last = i == e->ndeps - 1;
+        var seen = false;
+        for (k in 0..tree_n_shown) { if (tree_shown[k] == c as int) { seen = true; } }
+        put_out(prefix); put_out(last ? "`-- " : "|-- ");
+        put_out(d->name); put_out(" "); put_out(c->ver[0] == 0 ? "(local)" : cat2("v", c->ver)); put_out("  ["); put_out(ent_where(c)); put_out("]");
+        if (seen && c->ndeps > 0) { put_out(" (*)\n"); continue; }
+        put_out("\n");
+        if (tree_n_shown < 256) { tree_shown[tree_n_shown] = c as int; tree_n_shown++; }
+        if (depth < 24) { tree_print(c, cat2(prefix, last ? "    " : "|   "), depth + 1); }
+    }
+}
+
+fn tree_cmd(argc: int, argv: **u8) -> int {
+    if (!need_project()) { return 1; }
+    dep_reset();
+    dep_dev = true;
+    dep_resolve();
+    let rn = cfg_get_or("package.name", "(project)");
+    put_out(rn); put_out(" v"); put_out(cfg_get_or("package.version", "0.0.0")); put_out("\n");
+    if (!dep_active) { put_out("`-- (no dependencies)\n"); return 0; }
+    let root = alloc(sizeof(Ent)) as *Ent;                   // the root's requirements print like the children of a package
+    root->deps = root_deps; root->ndeps = root_ndeps;
+    tree_n_shown = 0;
+    tree_print(root, "", 0);
+    return 0;
+}
+
+// ------------------------------------------------------------------ patch
+fn patch_cmd(argc: int, argv: **u8) -> int {
+    var remove = false;
+    var key: *u8 = null;
+    var path: *u8 = null;
+    for (i in 2..argc) {
+        if (streq(argv[i], "--remove")) { remove = true; }
+        else if (streq(argv[i], "-q")) { cli_quiet = 1; }
+        else if (argv[i][0] == '-') { return usage_error(cat3("unknown option '", argv[i], "' for kcs patch"), "usage: kcs patch <name|repository> <path>   |   kcs patch --remove <name|repository>"); }
+        else if (key == null) { key = argv[i]; }
+        else { path = argv[i]; }
+    }
+    if (key == null || (!remove && path == null)) { return usage_error("usage: kcs patch <name|repository> <path>   |   kcs patch --remove <name|repository>", "a patch replaces a dependency by a local directory, for this project only; kcs publish refuses to publish while one exists"); }
+    if (!need_project()) { return 1; }
+    let text = read_text(cfg_file);
+    var t2: *u8 = null;
+    if (remove) {
+        t2 = toml_remove(text, "patch", key);
+        if (!toml_removed) { put_err(cat3("kcs: error: there is no patch for '", key, "'\n")); return 1; }
+        status_line("Unpatched", key);
+    } else {
+        if (!is_dir(path)) { return usage_error(cat3("'", path, "' is not a directory"), null); }
+        t2 = toml_set(text, "patch", key, cat4(quote_key(key), " = \"", path, "\""));
+        status_line("Patched", cat3(key, " -> ", path));
+    }
+    if (!write_file_text(cfg_file, t2)) { die("cannot write kcs.toml"); }
+    dep_reset();
+    dep_fresh = true;
+    dep_dev = true;
+    dep_resolve();
+    return 0;
+}
+
+// ------------------------------------------------------------------ registry: publish / search / yank
+fn reg_local_or_die(opt: *u8) -> *u8 {
+    var base = opt;
+    if (base == null) { base = reg_base(); }
+    if (base == null) { die("no registry: pass --registry <directory> or set KCS_REGISTRY / [registry] url"); }
+    if (!reg_is_local(base)) { return null; }
+    return reg_local_dir(base);
+}
+
+fn git1(dir: *u8, a: *u8, b: *u8, c: *u8) -> *u8 {
+    var av: int[8];
+    av[0] = "git" as int; av[1] = "-C" as int; av[2] = dir as int; av[3] = a as int;
+    var n = 4;
+    if (b != null) { av[n] = b as int; n++; }
+    if (c != null) { av[n] = c as int; n++; }
+    return proc_out(&av[0], n);
+}
+
+fn publish_cmd(argc: int, argv: **u8) -> int {
+    var push = false;
+    var regopt: *u8 = null;
+    var i = 2;
+    while (i < argc) {
+        if (streq(argv[i], "--push")) { push = true; }
+        else if (streq(argv[i], "-q")) { cli_quiet = 1; }
+        else if (streq(argv[i], "--registry") && i + 1 < argc) { i++; regopt = argv[i]; }
+        else { return usage_error(cat3("unknown argument '", argv[i], "' for kcs publish"), "usage: kcs publish [--push] [--registry <directory>]"); }
+        i++;
+    }
+    if (!need_project()) { return 1; }
+    let m = mf_load(root_dir());
+    root_mf = m;
+    let name = mf_get(m, "package.name");
+    let ver = mf_get(m, "package.version");
+    let license = mf_get(m, "package.license");
+    let repo = mf_get(m, "package.repository");
+    if (name == null || !pkg_name_ok(name)) { die("[package] name is missing or not valid (a-z, 0-9, '_' and '-')"); }
+    if (ver == null || !pkg_ver_ok(ver)) { die("[package] version is missing or not valid"); }
+    if (license == null) { die("[package] license is missing: a published package needs a license (for example license = \"MIT\")"); }
+    // nothing local may be published
+    let ds = mf_deps(m, "dependencies");
+    let nd = dep_count;
+    for (k in 0..nd) {
+        let d = ds[k] as *Dep;
+        if (d->kind == DK_PATH) { die(cat3("the dependency '", d->name, "' is a path dependency: a published package can only depend on git or registry packages")); }
+    }
+    for (k in 0..m->n) {
+        if (starts_with(m->k[k] as *u8, "patch.")) { die(cat3("kcs.toml has a [patch] entry (", m->k[k] as *u8, "): remove it before publishing (kcs patch --remove ...)")); }
+    }
+    // git: a clean checkout, tagged v<version>
+    let top = git1(root_dir(), "rev-parse", "--show-toplevel", null);
+    if (top == null) { die("this directory is not inside a git repository: a package is published as a git tag"); }
+    let dirty = git1(root_dir(), "status", "--porcelain", null);
+    if (dirty != null && dirty[0] != 0) { die("the git working tree has uncommitted changes: commit them first so the tag agrees with what you publish"); }
+    let head = git1(root_dir(), "rev-parse", "HEAD", null);
+    if (head == null) { die("the repository has no commits yet"); }
+    let tag = cat2("v", ver);
+    let have = git1(root_dir(), "tag", "-l", tag);
+    if (have != null && have[0] != 0) {
+        let tc = git1(root_dir(), "rev-list", "-n1", tag);
+        if (tc == null || !streq(tc, head)) { die(cat3("the tag ", tag, " exists but does not point at the current commit: bump the version in kcs.toml")); }
+        status_line("Tag", cat2(tag, " already exists on this commit"));
+    } else {
+        if (git1(root_dir(), "tag", tag, null) == null) { die(cat2("cannot create the tag ", tag)); }
+        status_line("Tagged", cat3(tag, " at ", sub_str(head, 0, 10)));
+    }
+    if (push) {
+        status_line("Pushing", tag);
+        if (git1(root_dir(), "push", "origin", tag) == null) { proc_fail(cat2("cannot push the tag ", tag)); }
+    }
+    // the hash of exactly what a consumer will get: a fresh checkout of the tag
+    let tmpc = cat3(tmp_dir(), "/kcs-publish-", int_str(sys_getpid()));
+    let commit = git_fetch(top, tag, tmpc);
+    let hash = tree_hash(tmpc);
+    if (!file_exists(cat2(tmpc, "/kcs.toml"))) { rm_rf(tmpc, 0); die("kcs.toml is not at the root of the repository: a package must be the whole repository"); }
+    rm_rf(tmpc, 0);
+    if (hash == null) { die("cannot hash the package"); }
+    status_line("Checked", cat4(name, " v", ver, cat3(" (", hash, ")")));
+    let reg = reg_local_or_die(regopt);
+    let locator = repo == null ? "" : repo;
+    if (reg == null) {
+        put_out("The registry is remote; add this line to index/"); put_out(name); put_out(" there:\n");
+        put_out(cat4(ver, " ", locator[0] == 0 ? "<repository>" : locator, cat4(" ", commit, " ", hash))); put_out("\n");
+        return 0;
+    }
+    if (locator[0] == 0) { die("[package] repository is missing: the registry needs to know where the package lives (for example repository = \"github.com/you/kc-hal\")"); }
+    mkdir_p(cat2(reg, "/index"));
+    let idx = cat3(reg, "/index/", name);
+    var text = read_text(idx);
+    if (text == null) { text = ""; }
+    if (str_contains(text, cat3("\n", ver, " ")) || starts_with(text, cat2(ver, " "))) { die(cat4("version ", ver, " of ", cat2(name, " is already in the registry (versions are immutable: bump the version)"))); }
+    if (text[0] != 0 && text[slen(text) - 1] != '\n') { text = cat2(text, "\n"); }
+    text = cat2(text, cat4(ver, " ", locator, cat4(" ", commit, " ", cat2(hash, "\n"))));
+    if (!write_file_text(idx, text)) { die(cat2("cannot write ", idx)); }
+    var names = read_text(cat2(reg, "/names.txt"));
+    if (names == null) { names = ""; }
+    if (!(starts_with(names, cat2(name, "\n")) || str_contains(names, cat3("\n", name, "\n")))) {
+        write_file_text(cat2(reg, "/names.txt"), cat3(names, name, "\n"));
+    }
+    status_line("Published", cat4(name, " v", ver, cat2(" to ", reg)));
+    if (!push) { put_out("Remember to push the tag: git push origin "); put_out(tag); put_out("\n"); }
+    return 0;
+}
+
+fn search_cmd(argc: int, argv: **u8) -> int {
+    let term = argc > 2 ? argv[2] : "";
+    let names = reg_text("names.txt");
+    if (names == null) {
+        if (reg_base() == null) { put_err("kcs: error: no registry: set KCS_REGISTRY or [registry] url in kcs.toml\n"); }
+        else { put_err(cat3("kcs: error: cannot read names.txt from the registry (", reg_base(), ")\n")); }
+        return 1;
+    }
+    var found = 0;
+    var i = 0;
+    while (names[i] != 0) {
+        var j = i;
+        while (names[j] != 0 && names[j] != '\n') { j++; }
+        if (j > i) {
+            let nm = sub_str(names, i, j);
+            if (term[0] == 0 || str_contains(nm, term)) {
+                let it = reg_text(cat2("index/", nm));
+                var info = "";
+                if (it != null && reg_pick(it, "")) { info = cat4("v", rg_ver, "  ", rg_loc); }
+                put_out(nm);
+                var pad = slen(nm);
+                while (pad < 20) { put_out(" "); pad++; }
+                put_out(info); put_out("\n");
+                found++;
+            }
+        }
+        if (names[j] == 0) { break; }
+        i = j + 1;
+    }
+    if (found == 0) { put_out("No packages match.\n"); }
+    return 0;
+}
+
+fn yank_cmd(argc: int, argv: **u8) -> int {
+    var spec: *u8 = null;
+    var undo = false;
+    var regopt: *u8 = null;
+    var i = 2;
+    while (i < argc) {
+        if (streq(argv[i], "--undo")) { undo = true; }
+        else if (streq(argv[i], "--registry") && i + 1 < argc) { i++; regopt = argv[i]; }
+        else if (spec == null) { spec = argv[i]; }
+        i++;
+    }
+    if (spec == null || find_char(spec, '@') < 0) { return usage_error("usage: kcs yank name@version [--undo] [--registry <directory>]", "a yanked version is never chosen for new projects; projects that locked it keep working"); }
+    let at = find_char(spec, '@');
+    let name = sub_str(spec, 0, at);
+    let ver = spec + at + 1;
+    if (!find_project_quiet()) { root_mf = null; }
+    let reg = reg_local_or_die(regopt);
+    if (reg == null) { die("a remote registry cannot be edited from here: add the line `yanked <version>` to its index file"); }
+    let idx = cat3(reg, "/index/", name);
+    let text = read_text(idx);
+    if (text == null || !(starts_with(text, cat2(ver, " ")) || str_contains(text, cat3("\n", ver, " ")))) { put_err(cat4("kcs: error: ", name, " has no version ", cat2(ver, " in the registry\n"))); return 1; }
+    let marker = cat2("yanked ", ver);
+    if (undo) {
+        let lines = tl_split(text);
+        let n = tl_n;
+        let out = alloc(n * 8 + 8) as *int;
+        var m = 0;
+        for (k in 0..n) { if (!streq(lines[k] as *u8, marker)) { out[m] = lines[k]; m++; } }
+        write_file_text(idx, tl_join(out, m));
+        status_line("Unyanked", cat3(name, " v", ver));
+        return 0;
+    }
+    if (str_contains(cat3("\n", text, "\n"), cat3("\n", marker, "\n"))) { put_out(cat3(name, " v", cat2(ver, " is already yanked\n"))); return 0; }
+    var t2 = text;
+    if (t2[slen(t2) - 1] != '\n') { t2 = cat2(t2, "\n"); }
+    write_file_text(idx, cat3(t2, marker, "\n"));
+    status_line("Yanked", cat3(name, " v", ver));
+    return 0;
+}
+
+fn find_project_quiet() -> bool { return find_project(); }

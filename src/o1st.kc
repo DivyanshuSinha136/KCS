@@ -1,0 +1,597 @@
+// o1st.kc -- -O1: lowering of statements and the per-function driver.   Author: Divyanshu Sinha (MIT License)
+import "o1lw.kc";
+
+var lb_brk: int[128];
+var lb_cont: int[128];
+var lb_n: int;
+var o1_verbose: int;
+var o1_done: int;
+var o1_total: int;
+
+var lt_fr: int[64];          // frame offsets of the active try handlers
+var lt_n: int;
+var lb_try: int[128];        // handler depth at loop entry
+fn lb_push(brk: int, cont: int) {
+    if (lb_n >= 128) { o1_bail("loops nested too deeply"); }
+    lb_brk[lb_n] = brk; lb_cont[lb_n] = cont; lb_try[lb_n] = lt_n; lb_n++;
+}
+/// uninstall the handlers entered since depth `to`
+fn lw_pop_handlers(to: int) {
+    var q = lt_n - 1;
+    while (q >= to) { emit_ir(I_TRYOUT, -1, -1, -1, -1, lt_fr[q], 0, 0, 0, -1); q--; }
+}
+
+fn lw_try(n: *Node) {
+    if (lt_n >= 60) { o1_bail("try blocks nested too deeply"); }
+    let off = fr_alloc(72, 8);
+    let lcatch = new_label();
+    let lend = new_label();
+    emit_ir(I_TRYIN, -1, -1, -1, -1, off, lcatch, 0, 0, -1);
+    lt_fr[lt_n] = off; lt_n++;
+    lw_block(n->a);
+    lt_n--;
+    emit_ir(I_TRYOUT, -1, -1, -1, -1, off, 0, 0, 0, -1);
+    e_jmp(lend);
+    e_label(lcatch);
+    let mark = sc_n;
+    var ev = -1;
+    if (n->name != null) { ev = nv(0); v_loc[ev] = 1; }
+    emit_ir(I_TRYCATCH, ev, -1, -1, -1, off, 0, 0, 0, -1);
+    if (ev >= 0) { sc_add(n->name, ty_int, 0, ev, 0); }
+    lw_block(n->b);
+    sc_n = mark;
+    e_label(lend);
+}
+
+/// record every name whose address is taken (`&name`)
+fn scan_addr(n: *Node) {
+    if (n == null) { return; }
+    if (n->kind == N_UNARY && n->op == '&' && n->a != null && n->a->kind == N_ID) { map_put(at_set, n->a->name, n as *u8); }
+    if ((n->kind == N_ASSIGN || n->kind == N_INCDEC) && n->a != null && n->a->kind == N_ID) { map_put(as_set, n->a->name, n as *u8); }
+    scan_addr(n->a); scan_addr(n->b); scan_addr(n->c); scan_addr(n->d);
+    if (n->next != null) { scan_addr(n->next); }
+}
+
+fn lw_block(b: *Node) {
+    let mark_sc = sc_n;
+    let mark_fr = fr_cur;
+    var s = b->a;
+    while (s != null) { lw_stmt(s); s = s->next; }
+    sc_n = mark_sc;
+    fr_cur = mark_fr;
+}
+
+fn zero_frame(off: int, size: int) {
+    emit_ir(I_ZERO, -1, -1, -1, -1, off, size, 0, 0, -1);
+}
+
+/// initialise a frame object at rbp+off of type t from an initializer node (arrays of scalars, scalars)
+fn lw_local_init(t: *Type, off: int, init: *Node) {
+    if (t->kind == T_ARR) {
+        if (init->kind == N_STR && t->base->kind == T_INT && t->base->size == 1) {
+            if (init->slen + 1 > t->len) { o1_bail("string does not fit"); }
+            zero_frame(off, t->size);
+            for (i in 0..init->slen + 1) {
+                if (init->name[i] != 0) { let v = e_movi(-1, init->name[i] as int); ad_reset(); ad_fl = 2; ad_o = off + i; e_store(v, 1); }
+            }
+            return;
+        }
+        if (init->kind != N_ARRLIT) { o1_bail("array initializer"); }
+        zero_frame(off, t->size);
+        if (init->op == 1) {
+            for (i in 0..init->ival) { lw_local_init(t->base, off + i * t->base->size, init->a); }
+            return;
+        }
+        if (init->ival > t->len) { o1_bail("too many elements"); }
+        var e = init->a;
+        var i = 0;
+        while (e != null) { lw_local_init(t->base, off + i * t->base->size, e); e = e->next; i++; }
+        return;
+    }
+    if (t->kind == T_STRUCT) { o1_bail("struct initializer"); }
+    let vt = lw_type(init);
+    var v = lw(init, -1);
+    v = conv_assign(v, vt, t, -1);
+    ad_reset(); ad_fl = 2; ad_o = off;
+    if (t->kind == T_FLT) { e_fstore(v, st_size(t) == 5 ? 4 : 8); } else { e_store(v, st_size(t)); }
+}
+
+fn lw_let(n: *Node) {
+    var t = n->ty;
+    if (t == null) {
+        if (n->a->kind == N_ARRLIT) { o1_bail("array declaration"); }
+        t = lw_type(n->a);
+        if (t->kind == T_STRUCT || t->kind == T_VOID) { o1_bail("struct or void variable"); }
+    }
+    if (t->kind == T_VOID) { o1_bail("void variable"); }
+    let si = declare_local(n->name, t);
+    if (sc_kind[si] == 0) {
+        let v = sc_v[si];
+        // the variable is not visible in its own initializer: lower the initializer before it enters scope
+        sc_n--;
+        if (n->a != null && n->flag == 0 && lw_inl_depth == 0 && t->kind == T_INT && t->size == 8 && map_get(as_set, n->name) == null && lw_const_tree(n->a)) {
+            // `let n = <constant>` that is never assigned: the name is the constant itself, so bounds and strides fold
+            let it0 = lw_type(n->a);
+            let r0 = lw(n->a, -1);
+            let c0 = conv_assign(r0, it0, t, -1);
+            if (is_k(c0)) { sc_v[si] = c0; sc_n++; return; }
+            e_mov(v, c0);
+            sc_n++;
+            return;
+        }
+        if (n->a == null) { if (t->kind == T_FLT) { emit_ir(I_FMOVI, v, -1, -1, -1, 0, 0, 0, 0, -1); } else { e_movi(v, 0); } }
+        else {
+            let it = lw_type(n->a);
+            let r = lw(n->a, (it->kind == t->kind && !(t->kind == T_BOOL && it->kind != T_BOOL)) ? v : -1);
+            let c = conv_assign(r, it, t, v);
+            if (c != v) { e_mov(v, c); }
+        }
+        sc_n++;
+        return;
+    }
+    let off = sc_off[si];
+    sc_n--;
+    if (n->a == null) { zero_frame(off, t->size); }
+    else { lw_local_init(t, off, n->a); }
+    sc_n++;
+}
+
+fn lw_stmt(n: *Node) {
+    let k = n->kind;
+    if (k == N_BLOCK) { lw_block(n); return; }
+    if (k == N_EMPTY) { return; }
+    if (k == N_EXPR) {
+        let e = n->a;
+        if (e->kind == N_INCDEC) { lw_incdec(e, -1, 1); return; }
+        if (e->kind == N_ASSIGN) { lw_assign(e, -1, 1); return; }
+        if (e->kind == N_MATCH) { lw_match(e); return; }
+        if (e->kind == N_CALL) { lw_call(e, -1); return; }
+        lw(e, -1);
+        return;
+    }
+    if (k == N_LET) { lw_let(n); return; }
+    if (k == N_IF) { lw_if(n); return; }
+    if (k == N_WHILE) {
+        let lbody = new_label(); let lcond = new_label(); let lend = new_label();
+        o1_loop_enter(n);
+        e_jmp(lcond);
+        e_label(lbody);
+        lb_push(lend, lcond);
+        lw_block(n->b);
+        lb_n--;
+        e_label(lcond);
+        lw_jt(n->a, lbody);
+        e_label(lend);
+        o1_loop_leave(n);
+        return;
+    }
+    if (k == N_DOWHILE) {
+        let lbody = new_label(); let lcond = new_label(); let lend = new_label();
+        e_label(lbody);
+        lb_push(lend, lcond);
+        lw_block(n->b);
+        lb_n--;
+        e_label(lcond);
+        lw_jt(n->a, lbody);
+        e_label(lend);
+        return;
+    }
+    if (k == N_FOR) {
+        let mark_sc = sc_n;
+        let mark_fr = fr_cur;
+        var s = n->a;
+        while (s != null) { lw_stmt(s); s = s->next; }
+        let lbody = new_label(); let lcont = new_label(); let lcond = new_label(); let lend = new_label();
+        o1_loop_enter(n);
+        e_jmp(lcond);
+        e_label(lbody);
+        lb_push(lend, lcont);
+        lw_block(n->d);
+        lb_n--;
+        e_label(lcont);
+        if (n->c != null) { lw_stmt(n->c); }
+        e_label(lcond);
+        if (n->b != null) { lw_jt(n->b, lbody); } else { e_jmp(lbody); }
+        e_label(lend);
+        o1_loop_leave(n);
+        sc_n = mark_sc;
+        fr_cur = mark_fr;
+        return;
+    }
+    if (k == N_FORIN) {
+        if (ts_try_jam(n)) { return; }
+        if (map_get(at_set, n->name) != null) { o1_bail("address of a loop variable"); }
+        let mark_sc = sc_n;
+        let t1 = lw_type(n->a);
+        let t2 = lw_type(n->b);
+        if (!is_intlike(t1) || !is_intlike(t2)) { o1_bail("range bounds"); }
+        let lo = lw(n->a, -1);
+        let iv = nv(0);
+        v_loc[iv] = 1;
+        e_mov(iv, lo);
+        if (is_k(lo)) { v_hint[iv] = -1; }
+        var hv = lw(n->b, -1);
+        if (v_loc[hv] != 0) { hv = e_mov(-1, hv); }
+        sc_add(n->name, ty_int, 0, iv, 0);
+        if (opt_vec != 0) { o1_vec_pre(n, iv, hv); }
+        let lbody = new_label(); let lcont = new_label(); let lcond = new_label(); let lend = new_label();
+        o1_loop_enter(n);
+        e_jmp(lcond);
+        e_label(lbody);
+        lb_push(lend, lcont);
+        lw_block(n->c);
+        lb_n--;
+        e_label(lcont);
+        e_bini(ALU_ADD, iv, iv, 1);
+        e_label(lcond);
+        e_br(CC_L, iv, hv, lbody);
+        e_label(lend);
+        o1_loop_leave(n);
+        sc_n = mark_sc;
+        return;
+    }
+    if (k == N_RETURN) { lw_return(n); return; }
+    if (k == N_BREAK) {
+        if (lb_n == 0) { o1_bail("break outside a loop"); }
+        lw_pop_handlers(lb_try[lb_n - 1]);
+        e_jmp(lb_brk[lb_n - 1]);
+        return;
+    }
+    if (k == N_CONTINUE) {
+        if (lb_n == 0 || lb_cont[lb_n - 1] < 0) { o1_bail("continue outside a loop"); }
+        lw_pop_handlers(lb_try[lb_n - 1]);
+        e_jmp(lb_cont[lb_n - 1]);
+        return;
+    }
+    if (k == N_SWITCH) { lw_switch(n); return; }
+    if (k == N_TRY) { lw_try(n); return; }
+    if (k == N_THROW) {
+        let t = lw_type(n->a);
+        if (!is_intlike(t) && t->kind != T_PTR) { o1_bail("throw value"); }
+        let v = lw(n->a, -1);
+        emit_ir(I_THROW, -1, v, -1, -1, 0, 0, 0, 0, -1);
+        return;
+    }
+    o1_bail("statement kind");
+}
+
+// ---- accumulator tail recursion:  return E + f(args)  becomes  acc += E; params = args; goto top
+var tc_on: int;
+var tc_acc: int;
+var tc_top: int;
+var tc_np: int;
+var tc_pv: int[16];
+var tc_cnt: int;
+
+fn tc_is_self_call(c: *Node) -> bool {
+    return c->kind == N_CALL && c->a->kind == N_ID && c->a->name == lw_fn->name && c->ival == lw_fn->ival && sc_find(c->a->name) < 0 && lw_fn->ival <= 16;
+}
+
+var tc_mode: int;          // -1 undecided, 1 additive accumulator, 2 multiplicative accumulator
+var tc_stash: *Node;       // the operand expression of the last matched tail call
+
+/// side-effect free expression over register locals (safe to evaluate before or after the recursive call)
+fn tc_pure(n: *Node, d: int) -> bool {
+    if (n == null || d > 6) { return false; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return true; }
+    if (k == N_ID) { let si = sc_find(n->name); return si >= 0 && sc_kind[si] == 0; }
+    if (k == N_BIN) { return n->op != '/' && n->op != '%' && tc_pure(n->a, d + 1) && tc_pure(n->b, d + 1); }
+    if (k == N_UNARY) { return (n->op == '-' || n->op == '~') && tc_pure(n->a, d + 1); }
+    return false;
+}
+
+/// 0 no tail call; 1 `return f(..)`; 2 `E + f(..)`; 3 `f(..) + E`; 4 `f(..) - E`; 5 `E * f(..)`; 6 `f(..) * E`
+fn tc_kind(r: *Node) -> int {
+    if (r->a == null) { return 0; }
+    let e = r->a;
+    if (tc_is_self_call(e)) { return 1; }
+    if (e->kind != N_BIN) { return 0; }
+    let add = e->op == '+';
+    let mul = e->op == '*';
+    if (add && tc_is_self_call(e->b)) { return 2; }
+    if (mul && tc_is_self_call(e->b)) { return 5; }
+    if (add && tc_is_self_call(e->a) && tc_pure(e->b, 0)) { return 3; }
+    if (e->op == '-' && tc_is_self_call(e->a) && tc_pure(e->b, 0)) { return 4; }
+    if (mul && tc_is_self_call(e->a) && tc_pure(e->b, 0)) { return 6; }
+    return 0;
+}
+
+fn tc_match(r: *Node) -> bool {
+    let k = tc_kind(r);
+    if (k == 0) { return false; }
+    if (k == 1) { return true; }
+    let m = k <= 4 ? 1 : 2;
+    if (tc_mode < 0) { tc_mode = m; }
+    return tc_mode == m;
+}
+
+fn tc_scan(n: *Node) -> bool {
+    var q = n;
+    while (q != null) {
+        if (q->kind == N_RETURN && tc_match(q)) { return true; }
+        if (tc_scan(q->a) || tc_scan(q->b) || tc_scan(q->c)) { return true; }
+        q = q->next;
+    }
+    return false;
+}
+
+// ---- shrink-wrapping: a leading `if (cond) { return e; }` over the parameters is lowered before the frame exists, so the
+// early-return path pays neither the frame nor the callee-saved register saves (checked again after register allocation in o1_emit)
+var sw_on: int;
+
+fn sw_isparam(f: *Node, nm: *u8) -> bool {
+    var p = f->a;
+    while (p != null) { if (p->name == nm) { return true; } p = p->next; }
+    return false;
+}
+
+fn sw_pure(f: *Node, n: *Node, d: int) -> bool {
+    if (n == null || d > 6) { return false; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return true; }
+    if (k == N_ID) { return sw_isparam(f, n->name); }
+    if (k == N_BIN || k == N_LOGIC) { return sw_pure(f, n->a, d + 1) && sw_pure(f, n->b, d + 1); }
+    if (k == N_UNARY) { return (n->op == '-' || n->op == '!' || n->op == '~') && sw_pure(f, n->a, d + 1); }
+    return false;
+}
+
+fn sw_try(f: *Node, av: *int) {
+    sw_on = 0;
+    if (opt_shrinkwrap == 0 || o1_has_try != 0 || win64 != 0 || f->ival < 1 || f->ival > 6 || f->c == null || f->c->kind != N_BLOCK) { return; }
+    let st = f->c->a;
+    if (st == null || st->kind != N_IF || st->c != null) { return; }
+    var r = st->b;
+    if (r != null && r->kind == N_BLOCK && r->a != null && r->a->next == null) { r = r->a; }
+    if (r == null || r->kind != N_RETURN || r->a == null || f->ty->kind != T_INT || f->ty->size != 8) { return; }
+    if (!sw_pure(f, st->a, 0) || !sw_pure(f, r->a, 0)) { return; }
+    var p = f->a;
+    var i = 0;
+    while (p != null) {
+        if (p->ty->kind != T_INT || p->ty->size != 8 || map_get(at_set, p->name) != null) { return; }
+        p = p->next; i++;
+    }
+    let sv_n = sc_n;
+    let sv_tc = tc_on;
+    tc_on = 0;
+    p = f->a; i = 0;
+    while (p != null) { sc_add(p->name, p->ty, 0, av[i], 0); p = p->next; i++; }
+    lw_if(st);
+    sc_n = sv_n;
+    tc_on = sv_tc;
+    emit_ir(I_PROLOG, -1, -1, -1, -1, 0, 0, 0, 0, -1);
+    sw_on = 1;
+}
+
+fn lw_return(n: *Node) {
+    if (tc_on != 0 && lw_retl < 0 && tc_match(n)) {
+        let e = n->a;
+        let k = tc_kind(n);
+        var call = e;
+        var opnd: *Node = null;
+        if (k == 2 || k == 5) { call = e->b; opnd = e->a; }
+        if (k == 3 || k == 4 || k == 6) { call = e->a; opnd = e->b; }
+        var okt = lw_ret->kind == T_INT && lw_ret->size == 8 && lw_type(call)->kind == T_INT && lw_type(call)->size == 8;
+        if (opnd != null) { let lt = lw_type(opnd); if (lt->kind != T_INT || lt->size != 8) { okt = false; } }
+        if (okt) {
+            if (opnd != null) {
+                let l = lw(opnd, -1);
+                if (k == 2 || k == 3) { e_bin(ALU_ADD, tc_acc, tc_acc, l); }
+                else if (k == 4) { e_bin(ALU_SUB, tc_acc, tc_acc, l); }
+                else { e_mul(tc_acc, tc_acc, l); }
+            }
+            var tmp: int[16];
+            var a = call->b;
+            var p = lw_fn->a;
+            var i = 0;
+            while (a != null) {
+                let at = lw_type(a);
+                var v = lw(a, -1);
+                v = conv_assign(v, at, p->ty, -1);
+                tmp[i] = e_mov(-1, v);
+                a = a->next; p = p->next; i++;
+            }
+            for (q in 0..tc_np) { e_mov(tc_pv[q], tmp[q]); }
+            e_jmp(tc_top);
+            tc_cnt++;
+            return;
+        }
+    }
+    let rt = lw_ret;
+    var v = -1;
+    if (n->a == null) {
+        if (rt->kind != T_VOID) { o1_bail("return without a value"); }
+    } else {
+        if (rt->kind == T_STRUCT || rt->kind == T_VOID) { o1_bail("return type"); }
+        let t = lw_type(n->a);
+        v = lw(n->a, lw_retl >= 0 ? lw_retv : -1);
+        v = conv_assign(v, t, rt, -1);
+        if (tc_on != 0 && lw_retl < 0 && tc_mode > 0) { v = tc_mode == 2 ? e_mul(-1, v, tc_acc) : e_bin(ALU_ADD, -1, v, tc_acc); }
+        if (rt->kind == T_INT && rt->size < 8 && !(t->kind == T_INT && t->size == rt->size && t->sgn == rt->sgn)) { }
+    }
+    if (lw_retl < 0) { lw_pop_handlers(0); }
+    if (lw_retl >= 0) {
+        if (v >= 0 && v != lw_retv) { e_mov(lw_retv, v); }
+        e_jmp(lw_retl);
+        return;
+    }
+    emit_ir(I_RET, -1, v, -1, -1, 0, 0, v < 0 ? 0 : (rt->kind == T_FLT ? (rt->size == 4 ? 3 : 2) : 1), 0, -1);
+}
+
+fn lw_if(n: *Node) {
+    if (o1_try_cmov_if(n)) { return; }
+    let lelse = new_label();
+    lw_jf(n->a, lelse);
+    lw_block(n->b);
+    if (n->c != null) {
+        let lend = new_label();
+        e_jmp(lend);
+        e_label(lelse);
+        if (n->c->kind == N_BLOCK && n->c->a != null && n->c->a->next == null && n->c->a->kind == N_IF) { lw_stmt(n->c->a); } else { lw_block(n->c); }
+        e_label(lend);
+    } else { e_label(lelse); }
+}
+
+fn lw_switch(n: *Node) {
+    let t = lw_type(n->a);
+    if (!is_intlike(t)) { o1_bail("switch value"); }
+    var sv = lw(n->a, -1);
+    if (v_loc[sv] != 0) { sv = e_mov(-1, sv); }
+    let lend = new_label();
+    var labels: int[256];
+    var nc = 0;
+    var deflab = -1;
+    var c = n->b;
+    while (c != null) {
+        if (nc >= 256) { o1_bail("too many cases"); }
+        labels[nc] = new_label();
+        if (c->flag != 0) { deflab = labels[nc]; }
+        else {
+            let v = const_expr(c->a, "case value must be a constant");
+            e_br(CC_E, sv, e_movi(-1, v), labels[nc]);
+        }
+        nc++;
+        c = c->next;
+    }
+    if (deflab >= 0) { e_jmp(deflab); } else { e_jmp(lend); }
+    var prev_cont = -1;
+    if (lb_n > 0) { prev_cont = lb_cont[lb_n - 1]; }
+    lb_push(lend, prev_cont);
+    c = n->b;
+    var i = 0;
+    while (c != null) {
+        e_label(labels[i]);
+        let mark_sc = sc_n;
+        let mark_fr = fr_cur;
+        var s = c->b;
+        while (s != null) { lw_stmt(s); s = s->next; }
+        sc_n = mark_sc;
+        fr_cur = mark_fr;
+        c = c->next; i++;
+    }
+    lb_n--;
+    e_label(lend);
+}
+
+fn lw_match(n: *Node) {
+    let t = lw_type(n->a);
+    if (!is_intlike(t)) { o1_bail("match value"); }
+    var sv = lw(n->a, -1);
+    if (v_loc[sv] != 0) { sv = e_mov(-1, sv); }
+    let lend = new_label();
+    var labels: int[128];
+    var na = 0;
+    var deflab = -1;
+    var arm = n->b;
+    while (arm != null) {
+        if (na >= 128) { o1_bail("too many arms"); }
+        labels[na] = new_label();
+        if (arm->a == null) { deflab = labels[na]; }
+        else {
+            var pt = arm->a;
+            while (pt != null) {
+                let v = const_expr(pt, "a match pattern must be a constant");
+                e_br(CC_E, sv, e_movi(-1, v), labels[na]);
+                pt = pt->next;
+            }
+        }
+        na++;
+        arm = arm->next;
+    }
+    if (deflab >= 0) { e_jmp(deflab); } else { e_jmp(lend); }
+    arm = n->b;
+    var i = 0;
+    while (arm != null) {
+        e_label(labels[i]);
+        if (arm->flag == 1) { lw_block(arm->b); }
+        else {
+            let e = arm->b;
+            if (e->kind == N_ASSIGN) { lw_assign(e, -1, 1); } else if (e->kind == N_INCDEC) { lw_incdec(e, -1, 1); } else { lw(e, -1); }
+        }
+        e_jmp(lend);
+        arm = arm->next; i++;
+    }
+    e_label(lend);
+}
+
+// ---- driver
+fn o1_reset_state() {
+    n_i = 0; n_v = 0; n_lab = 0; n_ca = 0; sc_n = 0; sc_base = 0; lb_n = 0;
+    fr_cur = FR_RESERVED; fr_max = FR_RESERVED; out_max = 0;
+    tc_on = 0; lw_retl = -1; lw_retv = -1; lw_inl_depth = 0; lw_has_call = 0; lt_n = 0; inl_n = 0; inl_total = 0;
+    o1_fail = null;
+}
+
+/// lower the parameters and the body of `f` to IR
+fn lw_function(f: *Node) {
+    lw_fn = f;
+    lw_ret = f->ty;
+    at_set = map_new(256);
+    as_set = map_new(256);
+    scan_addr(f->c);
+    let nstack = classify(f->ival, f->a, 0);
+    if (f->ty->kind == T_STRUCT || f->ty->kind == T_ARR) { o1_bail("aggregate result"); }
+    var pk: int[72];
+    var px: int[72];
+    for (k in 0..f->ival) { pk[k] = cl_kind[k]; px[k] = cl_idx[k]; }
+    var p = f->a;
+    var i = 0;
+    var sidx = 0;
+    var av: int[72];
+    while (p != null) {                                       // all incoming registers are read first (one parallel move)
+        let t = p->ty;
+        if (!type_is_scalar_reg(t)) { o1_bail("aggregate parameter"); }
+        let v = nv(cls_of(t));
+        var m = 0;
+        if (pk[i] == 0) { m = argreg[px[i]]; }
+        else if (pk[i] == 1) { m = px[i]; }
+        else { m = (win64 != 0 ? 48 : 16) + 8 * sidx; sidx++; }
+        emit_ir(I_ARGIN, v, -1, -1, -1, m, 0, pk[i], 0, -1);
+        av[i] = v;
+        p = p->next; i++;
+    }
+    sw_try(f, av);
+    p = f->a;
+    i = 0;
+    while (p != null) {
+        let t = p->ty;
+        let v = av[i];
+        var r = v;
+        if (t->kind == T_FLT && t->size == 4) { r = nv(1); emit_ir(I_FROUND, r, v, -1, -1, 0, 0, 1, 0, -1); }       // s = 1: the value arrived as a single
+        else if (t->kind == T_INT && t->size < 8) { r = e_ext(-1, v, t->size, t->sgn); }
+        else if (t->kind == T_BOOL) { r = e_ext(-1, v, 1, 0); }
+        if (map_get(at_set, p->name) != null || o1_has_try != 0) {
+            let off = fr_alloc(8, 8);
+            ad_reset(); ad_fl = 2; ad_o = off;
+            if (t->kind == T_FLT) { e_fstore(r, st_size(t) == 5 ? 4 : 8); } else { e_store(r, st_size(t)); }
+            sc_add(p->name, t, 1, -1, off);
+        } else {
+            let pv = nv(cls_of(t));
+            v_loc[pv] = 1;
+            e_mov(pv, r);
+            sc_add(p->name, t, 0, pv, 0);
+        }
+        p = p->next; i++;
+    }
+    tc_on = 0; tc_mode = -1;
+    if (f->ty->kind == T_INT && f->ty->size == 8 && f->ival <= 16 && o1_has_try == 0 && tc_scan(f->c)) {
+        var ok = true;
+        var pp = f->a;
+        var pi = 0;
+        while (pp != null) {
+            let si = sc_find(pp->name);
+            if (si < 0 || sc_kind[si] != 0 || pp->ty->kind != T_INT || pp->ty->size != 8) { ok = false; } else { tc_pv[pi] = sc_v[si]; }
+            pp = pp->next; pi++;
+        }
+        if (ok) {
+            tc_on = 1; tc_np = f->ival;
+            tc_acc = nv(0); v_loc[tc_acc] = 1; e_movi(tc_acc, tc_mode == 2 ? 1 : 0);
+            tc_top = new_label(); e_label(tc_top);
+        }
+    }
+    lw_block(f->c);
+    if (f->ty->kind != T_VOID) {
+        if (f->ty->kind == T_FLT) { let z = nv(1); emit_ir(I_FMOVI, z, -1, -1, -1, 0, 0, 0, 0, -1); emit_ir(I_RET, -1, z, -1, -1, 0, 0, f->ty->size == 4 ? 3 : 2, 0, -1); }
+        else { emit_ir(I_RET, -1, e_movi(-1, 0), -1, -1, 0, 0, 1, 0, -1); }
+    } else { emit_ir(I_RET, -1, -1, -1, -1, 0, 0, 0, 0, -1); }
+}

@@ -1,0 +1,317 @@
+// o1ir.kc -- the -O1 optimizer: virtual-register IR, builders and IR-level clean-up.   Author: Divyanshu Sinha (MIT License)
+//
+// -O1 re-generates every function that fits its subset from the AST: expressions are lowered to a linear three-address IR over an
+// unbounded pool of virtual registers (no push/pop temporaries), cleaned up, register-allocated by linear scan (o1ra.kc) and emitted
+// with SIB addressing, LEA, memory operands, cmov, fused compare+branch, SSE2 vectors and optional FMA (o1em.kc).
+// Functions that use anything outside the subset keep the code of the stock generator (gen.kc).
+import "gen.kc";
+
+// ---- opcodes
+const I_NOP = 0;
+const I_LABEL = 1;
+const I_JMP = 2;
+const I_BR = 3;          // if (a cc b|imm) goto k
+const I_RET = 4;
+const I_MOVI = 5;
+const I_MOV = 6;
+const I_BIN = 7;         // d = a <s: ALU_*> b|imm
+const I_MUL = 8;
+const I_SHIFT = 9;       // d = a <s: 4 shl 5 shr 7 sar 0 rol 1 ror> b|imm
+const I_NEG = 10;
+const I_NOT = 11;
+const I_DIV = 12;        // s bit0: remainder, bit1: unsigned
+const I_MULH = 13;       // d = high64(a * imm); s = 1 signed
+const I_EXT = 14;        // d = extension of the low k bytes of a; s = signed
+const I_LEA = 15;
+const I_LOAD = 16;
+const I_STORE = 17;
+const I_SETCC = 18;
+const I_CMOV = 19;       // d = (a cc b|imm) ? x : c
+const I_CALL = 20;
+const I_ARGIN = 21;
+const I_GADDR = 22;      // d = &section[m]  (section in k)
+const I_ZERO = 23;       // zero k bytes of the frame at rbp+m
+const I_FMOVI = 30;
+const I_FMOV = 31;
+const I_FBIN = 32;       // s: 0 add 1 sub 2 mul 3 div
+const I_FMA = 33;        // d = f(a*b, c): s 0 a*b+c, 1 a*b-c, 2 -(a*b)+c, 3 -(a*b)-c
+const I_FSQRT = 34;
+const I_FNEG = 35;
+const I_FABS = 36;
+const I_FBR = 37;        // s: 0 < 1 > 2 <= 3 >= 4 == 5 !=
+const I_FSET = 38;
+const I_CVTIF = 39;
+const I_CVTFI = 40;
+const I_FROUND = 41;     // round through single precision
+const I_FLOAD = 42;
+const I_FSTORE = 43;
+const I_FBITS = 44;      // d(gpr) = bits of a(xmm)
+const I_VLOAD = 50;
+const I_VSTORE = 51;
+const I_VBIN = 52;       // s = packed operation code (see o1em.kc), k = element size
+const I_VSPLAT = 53;     // d(xmm) = a(gpr or xmm) broadcast; k = element size, f&1: a is xmm
+const I_VRED = 54;       // d(gpr) = horizontal reduction of a: s = ALU kind, k = element size
+const I_VZERO = 55;
+const I_TRYIN = 56;      // m = frame offset of the handler record, k = catch label
+const I_TRYOUT = 57;     // m = frame offset: uninstall the handler
+const I_TRYCATCH = 58;   // m = frame offset; d = the thrown value (or -1)
+const I_THROW = 59;      // a = value
+const I_BINM = 60;       // d = b op [mem]: the address fields are those of a load, k = ALU kind
+const I_RMW = 61;        // [mem] op= b (address fields of a store), k = ALU kind
+const I_VCMP = 64;       // d = mask of (a > b) [s 0] or (a == b) [s 1] per k-byte lane
+const I_VBLEND = 65;     // d = mask(x) ? b : a, bytewise
+const I_VZUP = 63;       // vzeroupper (after 256-bit AVX2 vector code)
+const I_PROLOG = 66;     // frame set-up point (shrink-wrapping: code before it runs frameless)
+const I_RMWI = 62;       // [mem] op= imm (c), k = ALU kind
+
+const MAXI = 65536;
+const MAXV = 16384;
+var i_op: int[65536];
+var i_d: int[65536];
+var i_a: int[65536];
+var i_b: int[65536];
+var i_x: int[65536];
+var i_m: int[65536];
+var i_k: int[65536];
+var i_s: int[65536];
+var i_f: int[65536];
+var i_c: int[65536];
+var n_i: int;
+
+var v_cls: int[16384];        // 0 general register, 1 xmm
+var v_k: int[16384];          // 1: a single-definition constant (kept as an immediate, never allocated)
+var v_kval: int[16384];
+var v_ndef: int[16384];
+var v_loc: int[16384];        // 1: a named local variable
+var v_start: int[16384];
+var v_end: int[16384];
+var v_reg: int[16384];        // physical register, -1 = spilled
+var v_slot: int[16384];
+var v_w: int[16384];
+var v_hint: int[16384];
+var v_cross: int[16384];
+var v_use1: int[16384];
+var n_v: int;
+
+var ca_v: int[4096];          // call argument vregs / placement
+var ca_kind: int[4096];
+var ca_idx: int[4096];
+var ca_f32: int[4096];
+var n_ca: int;
+
+var n_lab: int;
+var lw_loop_d: int[256];      // loop nesting depth of every instruction (for spill weights)
+var o1_fail: *u8;
+
+fn o1_bail(msg: *u8) { o1_fail = msg; throw 1; }
+
+fn nv(cls: int) -> int {
+    if (n_v >= MAXV) { o1_bail("too many virtual registers"); }
+    let v = n_v;
+    n_v++;
+    v_cls[v] = cls; v_k[v] = 0; v_kval[v] = 0; v_ndef[v] = 0; v_loc[v] = 0; v_reg[v] = -1; v_slot[v] = 0; v_w[v] = 0; v_hint[v] = -1; v_cross[v] = 0; v_use1[v] = 0; v_vec[v] = 0;
+    return v;
+}
+
+fn new_label() -> int { n_lab++; return n_lab - 1; }
+
+fn emit_ir(op: int, d: int, a: int, b: int, x: int, m: int, k: int, s: int, f: int, c: int) -> int {
+    if (n_i >= MAXI) { o1_bail("function too large for -O1"); }
+    let i = n_i;
+    i_op[i] = op; i_d[i] = d; i_a[i] = a; i_b[i] = b; i_x[i] = x; i_m[i] = m; i_k[i] = k; i_s[i] = s; i_f[i] = f; i_c[i] = c;
+    n_i++;
+    if (d >= 0) { v_ndef[d]++; }
+    return i;
+}
+
+fn fits32(v: int) -> bool { return v >= -2147483648 && v <= 2147483647; }
+
+fn e_movi(d: int, v: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    emit_ir(I_MOVI, r, -1, -1, -1, v, 0, 0, 0, -1);
+    if (v_ndef[r] == 1 && v_loc[r] == 0) { v_k[r] = 1; v_kval[r] = v; }
+    return r;
+}
+fn e_mov(d: int, a: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(v_cls[a]); }
+    if (r == a) { return r; }
+    if (v_cls[a] == 1) { emit_ir(I_FMOV, r, a, -1, -1, 0, 0, 0, 0, -1); } else { emit_ir(I_MOV, r, a, -1, -1, 0, 0, 0, 0, -1); }
+    v_hint[r] = a;
+    return r;
+}
+fn is_k(v: int) -> bool { return v >= 0 && v_k[v] != 0 && v_ndef[v] == 1; }
+
+fn alu_fold(kind: int, x: int, y: int) -> int {
+    if (kind == ALU_ADD) { return x + y; }
+    if (kind == ALU_SUB) { return x - y; }
+    if (kind == ALU_AND) { return x & y; }
+    if (kind == ALU_OR) { return x | y; }
+    return x ^ y;
+}
+
+/// d = a <alu> b with constant folding and immediate selection
+fn e_bin(kind: int, d: int, a: int, b: int) -> int {
+    if (is_k(a) && is_k(b)) { return e_movi(d, alu_fold(kind, v_kval[a], v_kval[b])); }
+    var x = a;
+    var y = b;
+    if (is_k(x) && kind != ALU_SUB) { x = b; y = a; }          // constant on the right (commutative operators)
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(y) && fits32(v_kval[y])) {
+        if (v_kval[y] == 0 && (kind == ALU_ADD || kind == ALU_SUB || kind == ALU_OR || kind == ALU_XOR)) { return e_mov(r, x); }
+        emit_ir(I_BIN, r, x, -1, -1, v_kval[y], 0, kind, 1, -1);
+        v_hint[r] = x;
+        return r;
+    }
+    emit_ir(I_BIN, r, x, y, -1, 0, 0, kind, 0, -1);
+    v_hint[r] = x;
+    return r;
+}
+fn e_bini(kind: int, d: int, a: int, imm: int) -> int {
+    let k = e_movi(-1, imm);
+    return e_bin(kind, d, a, k);
+}
+
+fn e_mul(d: int, a: int, b: int) -> int {
+    if (is_k(a) && is_k(b)) { return e_movi(d, v_kval[a] * v_kval[b]); }
+    var x = a;
+    var y = b;
+    if (is_k(x)) { x = b; y = a; }
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(y) && fits32(v_kval[y])) { emit_ir(I_MUL, r, x, -1, -1, v_kval[y], 0, 0, 1, -1); return r; }
+    emit_ir(I_MUL, r, x, y, -1, 0, 0, 0, 0, -1);
+    return r;
+}
+
+/// shift kind: 4 shl, 5 shr (logical), 7 sar
+fn e_shift(kind: int, d: int, a: int, b: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(b)) {
+        let n = v_kval[b] & 63;
+        if (n == 0) { return e_mov(r, a); }
+        if (is_k(a)) {
+            var v = v_kval[a];
+            if (kind == 0) { v = (v << n) | (v >>> (64 - n)); } else if (kind == 4) { v = v << n; } else if (kind == 5) { v = v >>> n; } else { v = v >> n; }
+            return e_movi(r, v);
+        }
+        emit_ir(I_SHIFT, r, a, -1, -1, n, 0, kind, 1, -1);
+        return r;
+    }
+    emit_ir(I_SHIFT, r, a, b, -1, 0, 0, kind, 0, -1);
+    return r;
+}
+fn e_shifti(kind: int, d: int, a: int, n: int) -> int {
+    let k = e_movi(-1, n);
+    return e_shift(kind, d, a, k);
+}
+
+fn e_ext(d: int, a: int, size: int, sgn: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(a)) {
+        var v = v_kval[a];
+        if (size == 1) { v = sgn != 0 ? ((v & 255) ^ 128) - 128 : v & 255; }
+        else if (size == 2) { v = sgn != 0 ? ((v & 65535) ^ 32768) - 32768 : v & 65535; }
+        else if (size == 4) { v = sgn != 0 ? ((v & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000 : v & 0xFFFFFFFF; }
+        return e_movi(r, v);
+    }
+    emit_ir(I_EXT, r, a, -1, -1, 0, size, sgn, 0, -1);
+    return r;
+}
+
+fn e_un(op: int, d: int, a: int) -> int {
+    if (is_k(a)) { return e_movi(d, op == I_NEG ? 0 - v_kval[a] : ~v_kval[a]); }
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    emit_ir(op, r, a, -1, -1, 0, 0, 0, 0, -1);
+    return r;
+}
+
+fn e_label(l: int) { emit_ir(I_LABEL, -1, -1, -1, -1, 0, l, 0, 0, -1); }
+fn e_jmp(l: int) { emit_ir(I_JMP, -1, -1, -1, -1, 0, l, 0, 0, -1); }
+
+/// branch to `l` when (a cc b) holds; b may be a constant vreg
+fn e_br(cc: int, a: int, b: int, l: int) {
+    if (is_k(b) && fits32(v_kval[b])) { emit_ir(I_BR, -1, a, -1, -1, v_kval[b], l, cc, 1, -1); return; }
+    if (is_k(a) && fits32(v_kval[a])) { emit_ir(I_BR, -1, b, -1, -1, v_kval[a], l, swap_cc(cc), 1, -1); return; }
+    emit_ir(I_BR, -1, a, b, -1, 0, l, cc, 0, -1);
+}
+
+/// the condition code to use when the operands of a comparison are exchanged
+fn swap_cc(cc: int) -> int {
+    if (cc == CC_L) { return CC_G; }
+    if (cc == CC_G) { return CC_L; }
+    if (cc == CC_LE) { return CC_GE; }
+    if (cc == CC_GE) { return CC_LE; }
+    if (cc == CC_B) { return CC_A; }
+    if (cc == CC_A) { return CC_B; }
+    if (cc == CC_BE) { return CC_AE; }
+    if (cc == CC_AE) { return CC_BE; }
+    return cc;
+}
+
+fn e_setcc(d: int, cc: int, a: int, b: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(b) && fits32(v_kval[b])) { emit_ir(I_SETCC, r, a, -1, -1, v_kval[b], 0, cc, 1, -1); return r; }
+    if (is_k(a) && fits32(v_kval[a])) { emit_ir(I_SETCC, r, b, -1, -1, v_kval[a], 0, swap_cc(cc), 1, -1); return r; }
+    emit_ir(I_SETCC, r, a, b, -1, 0, 0, cc, 0, -1);
+    return r;
+}
+
+/// d = (a cc b) ? t : f
+fn e_cmov(d: int, cc: int, a: int, b: int, t: int, f: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (is_k(b) && fits32(v_kval[b])) { emit_ir(I_CMOV, r, a, -1, t, v_kval[b], 0, cc, 1, f); return r; }
+    emit_ir(I_CMOV, r, a, b, t, 0, 0, cc, 0, f);
+    return r;
+}
+
+fn e_fbin(kind: int, d: int, a: int, b: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(1); }
+    emit_ir(I_FBIN, r, a, b, -1, 0, 0, kind, 0, -1);
+    v_hint[r] = a;
+    return r;
+}
+
+// ---- memory operands. An address is base + idx*scale + disp; base: a vreg, or -1 with af = 2 (rbp) / 4 (section offset in `disp`)
+var ad_v: int;           // base vreg, -1 when none
+var ad_i: int;           // index vreg, -1 when none
+var ad_s: int;           // scale 1/2/4/8
+var ad_o: int;           // displacement (section offset when ad_fl = 4)
+var ad_fl: int;          // 0 vreg based, 2 frame (rbp) based, 4 section based
+var ad_sec: int;
+
+fn e_load(d: int, size: int, sgn: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    emit_ir(I_LOAD, r, ad_v, -1, ad_fl == 4 ? ad_sec : ad_i, ad_o, size, ad_s, ad_fl, sgn);
+    return r;
+}
+fn e_fload(d: int, size: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(1); }
+    emit_ir(I_FLOAD, r, ad_v, -1, ad_fl == 4 ? ad_sec : ad_i, ad_o, size, ad_s, ad_fl, 0);
+    return r;
+}
+fn e_store(src: int, size: int) {
+    emit_ir(I_STORE, -1, ad_v, src, ad_fl == 4 ? ad_sec : ad_i, ad_o, size, ad_s, ad_fl, 0);
+}
+fn e_fstore(src: int, size: int) {
+    emit_ir(I_FSTORE, -1, ad_v, src, ad_fl == 4 ? ad_sec : ad_i, ad_o, size, ad_s, ad_fl, 0);
+}
+/// d = address held in the ad_* registers
+fn e_lea(d: int) -> int {
+    var r = d;
+    if (r < 0) { r = nv(0); }
+    if (ad_fl == 0 && ad_i < 0 && ad_o == 0) { return e_mov(r, ad_v); }
+    if (ad_fl == 4) { emit_ir(I_GADDR, r, -1, -1, -1, ad_o, ad_sec, 0, 0, -1); return r; }
+    emit_ir(I_LEA, r, ad_v, -1, ad_i, ad_o, 0, ad_s, ad_fl, -1);
+    return r;
+}

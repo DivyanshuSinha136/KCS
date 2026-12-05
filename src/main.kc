@@ -1,0 +1,764 @@
+// main.kc -- the kcs driver: a GCC-style command line.   Author: Divyanshu Sinha (MIT License)
+import "macho.kc";
+import "builtins_src.kc";
+import "o1.kc";
+import "diag.kc";
+import "cli.kc";
+import "pkg.kc";
+import "sha.kc";
+import "proc.kc";
+import "dep.kc";
+import "depcmd.kc";
+import "net.kc";
+import "http.kc";
+
+var gc_opt: int = 1;                // -fno-gc-functions turns the removal of unreachable functions off
+var kcs_version: *u8 = "2.6.0";
+
+// targets and modes
+const TG_LINUX = 0;
+const TG_WINDOWS = 1;
+const TG_MACOS = 2;
+const TG_FLAT = 3;
+const TG_RV32 = 4;                 // RISC-V 32-bit bare metal (microcontrollers)
+const TG_RV64 = 5;                 // RISC-V 64-bit Linux (single-board computers)
+const TG_RV64BARE = 6;             // RISC-V 64-bit bare metal
+const TG_A64 = 7;                  // AArch64 Linux (Raspberry Pi and other single-board computers)
+const TG_A64BARE = 8;              // AArch64 bare metal (EL1)
+const MD_EXE = 0;
+const MD_SHARED = 1;
+const MD_OBJ = 2;
+
+var av: int[4096];                 // the argument vector after @response-file expansion
+var nav: int;
+var inputs: int[256];
+var n_inputs: int;
+var def_kind: int[128];            // -D (0) / -U (1), in command-line order
+var def_name: int[128];
+var def_val: int[128];
+var n_defs: int;
+var dep_target: *u8;
+var dep_file: *u8;
+
+fn push_arg(s: *u8) {
+    if (nav >= 4096) { die("too many command-line arguments"); }
+    av[nav] = s as int;
+    nav++;
+}
+
+/// @file: split on white space, honouring '...' and "..." ; nested @files are expanded too
+fn expand_response(path: *u8, depth: int) {
+    if (depth > 8) { die("response files nested too deeply"); }
+    let f = read_file(path);
+    if (f == null) {
+        let m = buf_new();
+        put_str(m, path); put_str(m, ": cannot read response file"); put8(m, 0);
+        die(m->p);
+    }
+    var i = 0;
+    while (i < f->len) {
+        while (i < f->len && (f->p[i] == ' ' || f->p[i] == '\n' || f->p[i] == '\t' || f->p[i] == '\r')) { i++; }
+        if (i >= f->len) { break; }
+        let b = buf_new();
+        var q = 0;
+        while (i < f->len && (q != 0 || !(f->p[i] == ' ' || f->p[i] == '\n' || f->p[i] == '\t' || f->p[i] == '\r'))) {
+            let c = f->p[i];
+            if (q != 0 && c == q) { q = 0; }
+            else if (q == 0 && (c == '"' || c == '\'')) { q = c; }
+            else if (c == '\\' && i + 1 < f->len) { i++; put8(b, f->p[i]); }
+            else { put8(b, c); }
+            i++;
+        }
+        put8(b, 0);
+        if (b->p[0] == '@' && b->p[1] != 0) { expand_response(b->p + 1, depth + 1); } else { push_arg(b->p); }
+    }
+}
+
+// ------------------------------------------------------------------ help and version
+fn triple(tg: int) -> *u8 {
+    if (tg == TG_WINDOWS) { return "x86_64-w64-mingw32"; }
+    if (tg == TG_MACOS) { return "x86_64-apple-darwin"; }
+    if (tg == TG_FLAT) { return "x86_64-unknown-elf"; }
+    if (tg == TG_RV32) { return "riscv32-unknown-elf"; }
+    if (tg == TG_RV64) { return "riscv64-linux-gnu"; }
+    if (tg == TG_RV64BARE) { return "riscv64-unknown-elf"; }
+    if (tg == TG_A64) { return "aarch64-linux-gnu"; }
+    if (tg == TG_A64BARE) { return "aarch64-unknown-elf"; }
+    return "x86_64-linux-gnu";
+}
+
+fn host_target() -> int {
+#ifdef __WINDOWS__
+    return TG_WINDOWS;
+#else
+#ifdef __MACOS__
+    return TG_MACOS;
+#else
+    return TG_LINUX;
+#endif
+#endif
+}
+
+fn print_version() {
+    put_out("kcs (KingCobra Compiler Suite) "); put_out(kcs_version); put_out("\n");
+    put_out("Written in KingCobra and compiled by itself (no libc, no assembler, no linker).\n");
+    put_out("Copyright (c) Divyanshu Sinha. MIT License.\n");
+    put_out("Host target: "); put_out(triple(host_target())); put_out("\n");
+}
+
+fn print_help() {
+    put_out("Usage: kcs [options] file...\n\n");
+    put_out("Output kind (default: a static executable for the host target):\n");
+    put_out("  -o <file>               Place the output into <file>\n");
+    put_out("  -c                      Compile to a relocatable object (ELF .o, Linux target only)\n");
+    put_out("  -shared                 Produce a shared library: .so (Linux), .dll (Windows), .dylib (macOS)\n");
+    put_out("  --target=<t>            linux | windows | macos | flat, or a triple: x86_64-linux-gnu,\n");
+    put_out("                          x86_64-w64-mingw32, x86_64-apple-darwin, x86_64-unknown-elf\n");
+    put_out("  -E                      Preprocess only; print the token stream to standard output\n");
+    put_out("  -fsyntax-only           Parse and type-check; write nothing\n");
+    put_out("  (the extension of -o picks the kind when nothing else does: .exe .dll .so .o .dylib .bin)\n");
+    put_out("  Short forms: --win --dll --macho --dylib --so --obj --flat --exe\n\n");
+    put_out("Preprocessor and imports:\n");
+    put_out("  -D<name>[=<value>]      Define a macro      -U<name>   Undefine a macro\n");
+    put_out("  -I <dir>                Add a directory to the import / #include search path\n");
+    put_out("  -M  -MM                 Print a Makefile dependency rule and stop\n");
+    put_out("  -MD -MMD                Also write the dependency rule to <output>.d while compiling\n");
+    put_out("  -MF <file> -MT <name> -MP   Name the dependency file / its target / add phony targets\n\n");
+    put_out("Optimization and debugging:\n");
+    put_out("  -O0                     No optimization (no folding, immediates or jump elision)\n");
+    put_out("  -O2 -O3 -Os             Optimize with the single-pass generator (the default)\n");
+    put_out("  -O1                     New optimizer: virtual registers + linear-scan allocation, SIB/LEA/memory operands, cmov,\n");
+    put_out("                          fused compare+branch, algebraic folding, recursion unrolling, loop-invariant promotion, SSE2 loops\n");
+    put_out("  -mavx2                  -O1: vectorise with 256-bit AVX2 (x4 unrolled) instead of SSE2 (needs an AVX2 CPU; -march=native asks /proc/cpuinfo)\n");
+    put_out("  -mfma                   -O1: fuse a*b+c in float code into FMA3 instructions (needs an FMA3 CPU; -march=native asks /proc/cpuinfo)\n");
+    put_out("  -fno-tree-vectorize     -O1: no SSE2 vector loops           -fo1-report   -O1: report what happened to each function\n");
+    put_out("  -fno-gc-functions       Keep functions main cannot reach (executables drop them by default; shared libraries and objects never do)   -fgc-report  say what was dropped\n");
+    put_out("  -g                      Add a symbol table to static executables (nm, objdump -d, gdb)\n");
+    put_out("  -s                      No symbol table (the default)\n\n");
+    put_out("Warnings and diagnostics:\n");
+    put_out("  -Wall                   -Wunused-variable and -Wunused-function\n");
+    put_out("  -Wextra                 -Wall plus -Wunused-parameter\n");
+    put_out("  -Wshadow                Warn when a declaration hides another variable\n");
+    put_out("  -W<name> -Wno-<name>    Enable / disable one warning (unused-variable unused-function unused-parameter shadow)\n");
+    put_out("  -Werror                 Turn warnings into errors; nothing is written when there are errors\n");
+    put_out("  -w                      Suppress all warnings\n");
+    put_out("  -fdiagnostics-color=[auto|always|never]   (NO_COLOR is honoured)\n\n");
+    put_out("Bare metal (--target=flat):\n");
+    put_out("  --base <addr>           Load address (default 0x10000)\n");
+    put_out("  --stack <addr>          Initial stack pointer (default 0x80000)\n");
+    put_out("  --entry <name>          Entry function (default kmain)\n\n");
+    put_out("RISC-V (--target=riscv32 | riscv64-elf bare metal, --target=riscv64 Linux; -march=rv32im[a] / rv64im[a]):\n");
+    put_out("  --base <addr>           Image / flash address (default 0x80000000, the QEMU virt machine)\n");
+    put_out("  --ram <addr> --ram-size <n>   Keep .data/.bss in RAM: the boot code copies .data from ROM and clears .bss\n");
+    put_out("  --stack <addr>          Initial stack pointer (default: --ram + --ram-size, or base + 2 MiB)\n");
+    put_out("  --entry <name>          Entry function (default main)      -o x.bin | x.hex | x.elf  or  --format=bin|hex|elf\n");
+    put_out("  Functions named isr_* / trap_handler are interrupt handlers (all registers saved, mret); trap_handler is installed in mtvec\n\n");
+    put_out("Built-in functions (print, println, str, len, typeof, int, float, assert, abs, min, max, alloc, free, ...):\n");
+    put_out("  They come from builtins.kc, which is part of kcs and is added when the program uses one of them.\n");
+    put_out("  -ffreestanding -nostdlib -fno-builtin   Never add it (the flat target never does); import \"builtins.kc\"; adds it explicitly\n\n");
+    put_out("Other:\n");
+    put_out("  -l<name> -L<dir>        Add a dependency library to a shared library (-lm -> libm.so.6)\n");
+    put_out("  --gui                   Windows: no console window\n");
+    put_out("  @<file>                 Read more options from <file>\n");
+    put_out("  -v                      Verbose: show the target, inputs and output\n");
+    put_out("  --version  -dumpversion  -dumpmachine  --help\n\n");
+    put_out("Exit status: 0 success, 1 errors (including warnings under -Werror).\n");
+    put_out("Documentation: see the README and the kcs(1) manual page.\n");
+}
+
+// ------------------------------------------------------------------ "did you mean ...?"
+var known_opts: *u8 = "-fno-gc-functions -fgc-functions -fgc-report -ffreestanding -fno-builtin -nostdlib --release --quiet --cache --no-cache -q -ftime-report --emit-deps= --color= --help --version -dumpversion -dumpmachine -v -o -c -E -shared --shared --obj --so --win --exe-win --dll --macho --mac --dylib --flat --ram --ram-size --format= -march= --exe --gui --base --stack --entry --target -I -D -U -O0 -O1 -O2 -O3 -Os -mfma -mno-fma -mavx2 -mno-avx2 -ftensor-opt -fno-tensor-opt -fshrink-wrap -fno-shrink-wrap -finline-recursive -fno-inline-recursive -march=native -fno-tree-vectorize -ftree-vectorize -fo1-report -g -s -w -Wall -Wextra -Wshadow -Werror -fsyntax-only -fdiagnostics-color=auto -fdiagnostics-color=always -fdiagnostics-color=never -fdiagnostics-format=json -fdiagnostics-format=text -fno-diagnostics-hints -fdiagnostics-hints -M -MM -MD -MMD -MF -MT -MP -l -L -static -pie -pipe -m64";
+
+fn edit_dist(a: *u8, la: int, b: *u8, lb: int) -> int {
+    if (la > 40 || lb > 40) { return 99; }
+    var prev: int[48];
+    var cur: int[48];
+    for (j in 0..lb + 1) { prev[j] = j; }
+    for (i in 1..la + 1) {
+        cur[0] = i;
+        for (j in 1..lb + 1) {
+            var cost = 1;
+            if (a[i - 1] == b[j - 1]) { cost = 0; }
+            var v = prev[j - 1] + cost;
+            if (prev[j] + 1 < v) { v = prev[j] + 1; }
+            if (cur[j - 1] + 1 < v) { v = cur[j - 1] + 1; }
+            cur[j] = v;
+        }
+        for (j in 0..lb + 1) { prev[j] = cur[j]; }
+    }
+    return prev[lb];
+}
+
+fn unknown_option(opt: *u8) {
+    let b = buf_new();
+    put_str(b, "unrecognized command-line option '"); put_str(b, opt); put_str(b, "'");
+    // nearest known option (compare up to '=' for options with values)
+    var olen = slen(opt);
+    var best: *u8 = null;
+    var bestlen = 0;
+    var bestd = 99;
+    var i = 0;
+    let k = known_opts;
+    while (k[i] != 0) {
+        var j = i;
+        while (k[j] != 0 && k[j] != ' ') { j++; }
+        let d = edit_dist(opt, olen, k + i, j - i);
+        if (d < bestd) { bestd = d; best = k + i; bestlen = j - i; }
+        while (k[j] == ' ') { j++; }
+        i = j;
+    }
+    if (best != null && bestd <= 2 && bestd * 3 <= olen + 2) {
+        put_str(b, "; did you mean '"); put_bytes(b, best, bestlen); put_str(b, "'?");
+    }
+    put8(b, 0);
+    die(b->p);
+}
+
+// ------------------------------------------------------------------ helpers
+var arg_pos: int;
+
+/// value of an option that may be attached (-ofile) or separate (-o file)
+fn opt_value(i: int, a: *u8, plen: int) -> *u8 {
+    if (a[plen] != 0) { return a + plen; }
+    if (i + 1 >= nav) {
+        let m = buf_new();
+        put_str(m, "missing argument after '"); put_str(m, a); put_str(m, "'"); put8(m, 0);
+        die(m->p);
+    }
+    arg_pos = i + 1;
+    return av[i + 1] as *u8;
+}
+
+fn parse_num(s: *u8) -> int {
+    var v = 0;
+    var i = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) { v = v * 16 + hex_val(s[i] as int); i++; }
+        return v;
+    }
+    while (s[i] != 0) { v = v * 10 + (s[i] - '0'); i++; }
+    return v;
+}
+
+fn kind_name(kind: int) -> *u8 {
+    if (kind == OUT_EXE) { return "static Linux executable"; }
+    if (kind == OUT_OBJ) { return "ELF relocatable object"; }
+    if (kind == OUT_SO) { return "ELF shared library"; }
+    if (kind == OUT_FLAT) { return "flat binary"; }
+    if (kind == OUT_PEEXE) { return "Windows PE executable"; }
+    if (kind == OUT_PEDLL) { return "Windows DLL"; }
+    if (kind == OUT_MACHO) { return "macOS Mach-O executable"; }
+    return "macOS dylib";
+}
+
+fn target_from_name(s: *u8) -> int {
+    if (streq(s, "linux") || starts_with(s, "x86_64-linux") || starts_with(s, "x86_64-pc-linux")) { return TG_LINUX; }
+    if (streq(s, "windows") || streq(s, "win64") || streq(s, "mingw") || starts_with(s, "x86_64-w64") || starts_with(s, "x86_64-pc-windows") || starts_with(s, "x86_64-pc-mingw")) { return TG_WINDOWS; }
+    if (streq(s, "macos") || streq(s, "darwin") || starts_with(s, "x86_64-apple")) { return TG_MACOS; }
+    if (streq(s, "flat") || streq(s, "bare") || starts_with(s, "x86_64-unknown-elf") || starts_with(s, "x86_64-none")) { return TG_FLAT; }
+    if (streq(s, "riscv32") || streq(s, "rv32") || starts_with(s, "riscv32-")) { return TG_RV32; }
+    if (streq(s, "riscv64") || streq(s, "rv64") || starts_with(s, "riscv64-linux") || starts_with(s, "riscv64-unknown-linux")) { return TG_RV64; }
+    if (streq(s, "riscv64-elf") || streq(s, "riscv64-flat") || streq(s, "riscv64-bare") || streq(s, "rv64-bare") || starts_with(s, "riscv64-unknown-elf") || starts_with(s, "riscv64-none")) { return TG_RV64BARE; }
+    if (streq(s, "aarch64") || streq(s, "arm64") || starts_with(s, "aarch64-linux") || starts_with(s, "aarch64-unknown-linux") || starts_with(s, "arm64-linux")) { return TG_A64; }
+    if (streq(s, "aarch64-elf") || streq(s, "aarch64-bare") || streq(s, "aarch64-flat") || starts_with(s, "aarch64-unknown-elf") || starts_with(s, "aarch64-none")) { return TG_A64BARE; }
+    let m = buf_new();
+    put_str(m, "unknown target '"); put_str(m, s); put_str(m, "' (use linux, windows, macos, flat, riscv32, riscv64, riscv64-elf, aarch64, aarch64-elf or a triple such as x86_64-linux-gnu)"); put8(m, 0);
+    die(m->p);
+    return 0;
+}
+
+fn lib_soname(name: *u8, tg: int) -> *u8 {
+    let b = buf_new();
+    if (tg == TG_MACOS) { put_str(b, "/usr/lib/lib"); put_str(b, name); put_str(b, ".dylib"); put8(b, 0); return b->p; }
+    if (streq(name, "m")) { return "libm.so.6"; }
+    if (streq(name, "c")) { return "libc.so.6"; }
+    if (streq(name, "dl")) { return "libdl.so.2"; }
+    if (streq(name, "pthread")) { return "libpthread.so.0"; }
+    put_str(b, "lib"); put_str(b, name); put_str(b, ".so"); put8(b, 0);
+    return b->p;
+}
+
+/// replace the extension of `path` (or add it); `dir` = keep the directory part
+fn with_ext(path: *u8, ext: *u8) -> *u8 {
+    var base = slen(path);
+    var i = base;
+    while (i > 0 && path[i - 1] != '/' && path[i - 1] != '\\') {
+        i--;
+        if (path[i] == '.') { base = i; break; }
+    }
+    let b = buf_new();
+    put_bytes(b, path, base); put_str(b, ext); put8(b, 0);
+    return b->p;
+}
+
+fn basename_of(path: *u8) -> *u8 {
+    var i = slen(path);
+    while (i > 0 && path[i - 1] != '/' && path[i - 1] != '\\') { i--; }
+    return path + i;
+}
+
+fn warning_flag(name: *u8, on: int) -> bool {
+    if (streq(name, "all")) { w_unused_var = on; w_unused_fn = on; return true; }
+    if (streq(name, "extra")) { w_unused_var = on; w_unused_fn = on; w_unused_param = on; return true; }
+    if (streq(name, "unused-variable") || streq(name, "unused")) { w_unused_var = on; if (streq(name, "unused")) { w_unused_fn = on; w_unused_param = on; } return true; }
+    if (streq(name, "unused-function")) { w_unused_fn = on; return true; }
+    if (streq(name, "unused-parameter")) { w_unused_param = on; return true; }
+    if (streq(name, "shadow")) { w_shadow = on; return true; }
+    return false;
+}
+
+// ------------------------------------------------------------------ -E and -M
+fn print_token(t: *Tok) {
+    if (t->kind == TK_ID || t->kind == TK_KW || t->kind == TK_FLT) { put_out(t->s); }
+    else if (t->kind == TK_INT) { put_out_int(t->ival); }
+    else if (t->kind == TK_STR) {
+        put_out("\"");
+        for (i in 0..t->slen) {
+            let c = t->s[i];
+            if (c == '\n') { put_out("\\n"); } else if (c == '\t') { put_out("\\t"); } else if (c == '"') { put_out("\\\""); }
+            else if (c == '\\') { put_out("\\\\"); } else if (c < 32) { put_out("\\x"); var h: u8[3]; h[0] = "0123456789abcdef"[c >> 4]; h[1] = "0123456789abcdef"[c & 15]; h[2] = 0; put_out(&h[0]); }
+            else { var one: u8[2]; one[0] = c; one[1] = 0; put_out(&one[0]); }
+        }
+        put_out("\"");
+    } else if (t->kind == TK_OP) {
+        var code = t->op;
+        while (code != 0) { var one: u8[2]; one[0] = (code & 255) as u8; one[1] = 0; put_out(&one[0]); code = code >>> 8; }
+    }
+}
+
+fn preprocess_only() {
+    for (k in 0..n_inputs) {
+        let path = inputs[k] as *u8;
+        let src = read_file(path);
+        if (src == null) { die_at(path, 0, 0, "cannot read file"); }
+        src_register(path, src->p);
+        var cnt = 0;
+        let toks = lex(src->p, path, &cnt);
+        var line = 1;
+        var first = true;
+        for (i in 0..cnt) {
+            let t = &toks[i];
+            if (t->kind == TK_EOF) { break; }
+            if (t->line != line) { put_out("\n"); line = t->line; first = true; }
+            if (!first) { put_out(" "); }
+            first = false;
+            print_token(t);
+        }
+        put_out("\n");
+    }
+}
+
+fn dep_rule(target: *u8, phony: bool) -> *Buf {
+    let b = buf_new();
+    put_str(b, target); put8(b, ':');
+    var col = slen(target) + 1;
+    for (i in 0..n_deps) {
+        let d = dep_files[i] as *u8;
+        if (col + slen(d) > 72) { put_str(b, " \\\n "); col = 1; }
+        put8(b, ' '); put_str(b, d);
+        col = col + slen(d) + 1;
+    }
+    put8(b, '\n');
+    if (phony) {
+        for (i in 1..n_deps) { put_str(b, (dep_files[i] as *u8)); put_str(b, ":\n"); }
+    }
+    return b;
+}
+
+// ------------------------------------------------------------------ main
+fn driver(envp: **u8) -> int {
+    var output: *u8 = null;
+    var tg = host_target();
+    var md = MD_EXE;
+    var explicit_kind = 0;
+    var verbose = 0;
+    var only_pp = 0;
+    var syntax_only = 0;
+    var dep_mode = 0;          // 0 none, 1 -M (print), 2 -MD (write)
+    var dep_phony = 0;
+    var color = 0;             // 0 auto, 1 always, 2 never
+    var want_version = 0;
+    var want_help = 0;
+    var gui = 0;
+    var no_color_env = 0;
+    flat_base = 0x10000;
+    flat_entry = "kmain";
+    flat_stack = 0x80000;
+    var base_given = 0;
+    var stack_given = 0;
+    var entry_given = 0;
+    var ram_size = 0;
+    var fmt_given = -1;
+    var march_given = 0;
+    // environment
+    if (envp != null) {
+        var e = 0;
+        while (envp[e] != null) {
+            if (starts_with(envp[e], "NO_COLOR=")) { no_color_env = 1; }
+            if (streq(envp[e], "TERM=dumb")) { no_color_env = 1; }
+            e++;
+        }
+    }
+    // KCS_FLAGS: default options in front of the command line (like CFLAGS)
+    let kf = env_get("KCS_FLAGS");
+    if (kf != null && kf[0] != 0) {
+        var q = 0;
+        while (kf[q] != 0) {
+            while (kf[q] == ' ') { q++; }
+            var r = q;
+            while (kf[r] != 0 && kf[r] != ' ') { r++; }
+            if (r > q) { let fb = buf_new(); put_bytes(fb, kf + q, r - q); put8(fb, 0); push_arg(fb->p); }
+            q = r;
+        }
+    }
+    for (k in 0..cli_n_rest) {
+        let a = cli_rest[k] as *u8;
+        if (a[0] == '@' && a[1] != 0) { expand_response(a + 1, 0); } else { push_arg(a); }
+    }
+    var libs_req: int[32];
+    var n_libs_req = 0;
+    var i = 0;
+    while (i < nav) {
+        let a = av[i] as *u8;
+        arg_pos = i;
+        if (a[0] != '-' || a[1] == 0) {
+            if (n_inputs >= 256) { die("too many input files"); }
+            if (ends_with(a, ".o") || ends_with(a, ".a") || ends_with(a, ".so") || ends_with(a, ".obj")) {
+                let m = buf_new();
+                put_str(m, a); put_str(m, ": linking is not supported (kcs compiles KingCobra sources; link objects with your system linker)"); put8(m, 0);
+                die(m->p);
+            }
+            inputs[n_inputs] = a as int; n_inputs++;
+        }
+        else if (streq(a, "--")) { i++; while (i < nav) { inputs[n_inputs] = av[i]; n_inputs++; i++; } break; }
+        else if (streq(a, "--help") || streq(a, "-help") || streq(a, "-h")) { want_help = 1; }
+        else if (streq(a, "--version") || streq(a, "-version")) { want_version = 1; }
+        else if (streq(a, "-dumpversion")) { put_out(kcs_version); put_out("\n"); return 0; }
+        else if (streq(a, "-dumpmachine")) { put_out(triple(tg)); put_out("\n"); return 0; }
+        else if (streq(a, "-v")) { verbose = 1; }
+        else if (streq(a, "-q") || streq(a, "--quiet")) { cli_quiet = 1; }
+        else if (streq(a, "--cache")) { cli_cache = 1; }
+        else if (streq(a, "--no-cache")) { cli_cache = 0; }
+        else if (streq(a, "-ftime-report")) { cli_timing = 1; }
+        else if (starts_with(a, "--emit-deps=")) { cli_emit_deps = a + 12; }
+        else if (streq(a, "--release")) { die("--release belongs to the commands kcs build, run, check and test (for example: kcs build --release)"); }
+        else if (starts_with(a, "--color=")) { if (streq(a + 8, "always")) { color = 1; } else if (streq(a + 8, "never")) { color = 2; } else { color = 0; } }
+        else if (starts_with(a, "-o")) { output = opt_value(i, a, 2); i = arg_pos; }
+        else if (streq(a, "-c") || streq(a, "--obj")) { md = MD_OBJ; }
+        else if (streq(a, "-S")) { die("-S is not supported: kcs writes machine code directly (use -c and `objdump -d`)"); }
+        else if (streq(a, "-E")) { only_pp = 1; }
+        else if (streq(a, "-fsyntax-only")) { syntax_only = 1; }
+        else if (streq(a, "-shared") || streq(a, "--shared")) { md = MD_SHARED; }
+        else if (streq(a, "--so")) { tg = TG_LINUX; md = MD_SHARED; explicit_kind = 1; }
+        else if (streq(a, "--win") || streq(a, "--exe-win")) { tg = TG_WINDOWS; md = MD_EXE; explicit_kind = 1; }
+        else if (streq(a, "--dll")) { tg = TG_WINDOWS; md = MD_SHARED; explicit_kind = 1; }
+        else if (streq(a, "--macho") || streq(a, "--mac")) { tg = TG_MACOS; md = MD_EXE; explicit_kind = 1; }
+        else if (streq(a, "--dylib")) { tg = TG_MACOS; md = MD_SHARED; explicit_kind = 1; }
+        else if (streq(a, "--flat")) { tg = TG_FLAT; md = MD_EXE; explicit_kind = 1; }
+        else if (streq(a, "--exe")) { tg = TG_LINUX; md = MD_EXE; explicit_kind = 1; }
+        else if (streq(a, "--gui")) { gui = 1; }
+        else if (streq(a, "--target") || streq(a, "-target")) { if (i + 1 >= nav) { die("missing argument after '--target'"); } i++; tg = target_from_name(av[i] as *u8); explicit_kind = 1; }
+        else if (starts_with(a, "--target=")) { tg = target_from_name(a + 9); explicit_kind = 1; }
+        else if (streq(a, "--base")) { if (i + 1 >= nav) { die("missing argument after '--base'"); } i++; flat_base = parse_num(av[i] as *u8); base_given = 1; }
+        else if (streq(a, "--stack")) { if (i + 1 >= nav) { die("missing argument after '--stack'"); } i++; flat_stack = parse_num(av[i] as *u8); stack_given = 1; }
+        else if (streq(a, "--entry")) { if (i + 1 >= nav) { die("missing argument after '--entry'"); } i++; flat_entry = av[i] as *u8; entry_given = 1; }
+        else if (streq(a, "--ram")) { if (i + 1 >= nav) { die("missing argument after '--ram'"); } i++; ram_base = parse_num(av[i] as *u8); }
+        else if (streq(a, "--ram-size")) { if (i + 1 >= nav) { die("missing argument after '--ram-size'"); } i++; ram_size = parse_num(av[i] as *u8); }
+        else if (starts_with(a, "--format=")) {
+            if (streq(a + 9, "bin")) { fmt_given = 0; } else if (streq(a + 9, "hex") || streq(a + 9, "ihex")) { fmt_given = 1; } else if (streq(a + 9, "elf")) { fmt_given = 2; }
+            else { die("--format= takes bin, hex or elf"); }
+        }
+        else if (streq(a, "-mfma")) { opt_fma = 1; }
+        else if (streq(a, "-mno-fma")) { opt_fma = 0; }
+        else if (streq(a, "-mavx2")) { opt_avx2 = 1; }
+        else if (streq(a, "-ftensor-opt")) { opt_tensor = 1; }
+        else if (streq(a, "-fno-tensor-opt")) { opt_tensor = 0; }
+        else if (streq(a, "-fno-gc-functions")) { gc_opt = 0; }
+        else if (streq(a, "-fgc-functions")) { gc_opt = 1; }
+        else if (streq(a, "-fgc-report")) { gc_report = 1; }
+        else if (streq(a, "-fshrink-wrap")) { opt_shrinkwrap = 1; }
+        else if (streq(a, "-fno-shrink-wrap")) { opt_shrinkwrap = 0; }
+        else if (streq(a, "-finline-recursive")) { inl_self = 2; }
+        else if (streq(a, "-fno-inline-recursive")) { inl_self = 1; }
+        else if (streq(a, "-mno-avx2")) { opt_avx2 = 0; }
+        else if (streq(a, "-march=native")) { opt_fma = host_has_fma(); opt_avx2 = host_has_avx2(); }
+        else if (starts_with(a, "-march=rv32") || starts_with(a, "-march=rv64")) {
+            let ma = a + 7;
+            var mk = 0;
+            mk = 4;
+            rv_ext_a = 0;
+            rv_ext_f = 0;
+            while (ma[mk] != 0 && ma[mk] != '_') {
+                if (ma[mk] == 'a' || ma[mk] == 'g') { rv_ext_a = 1; }
+                if (ma[mk] == 'g' || (ma[mk] == 'f' && ma[2] == '3') || (ma[mk] == 'd' && ma[2] == '6')) { rv_ext_f = 1; }
+                mk++;
+            }
+            march_given = 1;
+            if (starts_with(ma, "rv32") && explicit_kind == 0) { tg = TG_RV32; explicit_kind = 1; }
+        }
+        else if (starts_with(a, "-mabi=") || starts_with(a, "-mcmodel=") || streq(a, "-mno-relax") || streq(a, "-mrelax")) { }
+        else if (starts_with(a, "-I")) { let v = opt_value(i, a, 2); i = arg_pos; if (n_inc < 64) { inc_dirs[n_inc] = v as int; n_inc++; } }
+        else if (starts_with(a, "-D")) {
+            let v = opt_value(i, a, 2); i = arg_pos;
+            var j = 0;
+            while (v[j] != 0 && v[j] != '=') { j++; }
+            if (n_defs < 128) { def_kind[n_defs] = 0; def_name[n_defs] = intern_n(v, j) as int; def_val[n_defs] = (v[j] == '=' ? v + j + 1 : "1") as int; n_defs++; }
+        }
+        else if (starts_with(a, "-U")) { let v = opt_value(i, a, 2); i = arg_pos; if (n_defs < 128) { def_kind[n_defs] = 1; def_name[n_defs] = intern(v) as int; n_defs++; } }
+        else if (streq(a, "-O0") || streq(a, "-Og")) { opt_on = 0; opt_o1 = 0; }
+        else if (streq(a, "-O1")) { opt_on = 1; opt_o1 = 1; }
+        else if (streq(a, "-O") || streq(a, "-O2") || streq(a, "-O3") || streq(a, "-Os") || streq(a, "-Ofast")) { opt_on = 1; opt_o1 = 0; }
+        else if (streq(a, "-fno-tree-vectorize")) { opt_vec = 0; }
+        else if (streq(a, "-ftree-vectorize")) { opt_vec = 1; }
+        else if (streq(a, "-fo1-report")) { o1_report = 1; }
+        else if (starts_with(a, "-fo1-limit=")) { o1_limit = atoi_(a + 11); }
+        else if (starts_with(a, "-fo1-only=")) { o1_only = atoi_(a + 10); }
+        else if (streq(a, "-g") || streq(a, "-g1") || streq(a, "-g2") || streq(a, "-g3") || streq(a, "-ggdb")) { opt_symbols = 1; }
+        else if (streq(a, "-g0") || streq(a, "-s")) { opt_symbols = 0; }
+        else if (streq(a, "-w")) { diag_nowarn = 1; }
+        else if (streq(a, "-Werror")) { diag_werror = 1; }
+        else if (streq(a, "-Wno-error")) { diag_werror = 0; }
+        else if (starts_with(a, "-Wno-")) { if (!warning_flag(a + 5, 0)) { /* unknown -Wno-x: ignored, as gcc does */ } }
+        else if (starts_with(a, "-W")) { if (!warning_flag(a + 2, 1)) { unknown_option(a); } }
+        else if (streq(a, "-pedantic") || streq(a, "-pedantic-errors")) { }
+        else if (streq(a, "-fdiagnostics-format=json")) { diag_format = 1; }
+        else if (streq(a, "-fdiagnostics-format=text")) { diag_format = 0; }
+        else if (streq(a, "-fno-diagnostics-hints")) { diag_hints = 0; }
+        else if (streq(a, "-fdiagnostics-hints")) { diag_hints = 1; }
+        else if (streq(a, "-fdiagnostics-color=always") || streq(a, "-fdiagnostics-color")) { color = 1; }
+        else if (streq(a, "-fdiagnostics-color=never") || streq(a, "-fno-diagnostics-color")) { color = 2; }
+        else if (streq(a, "-fdiagnostics-color=auto")) { color = 0; }
+        else if (streq(a, "-M")) { dep_mode = 1; }
+        else if (streq(a, "-MM")) { dep_mode = 1; }
+        else if (streq(a, "-MD") || streq(a, "-MMD")) { dep_mode = 2; }
+        else if (streq(a, "-MP")) { dep_phony = 1; }
+        else if (starts_with(a, "-MF")) { dep_file = opt_value(i, a, 3); i = arg_pos; }
+        else if (starts_with(a, "-MT")) { dep_target = opt_value(i, a, 3); i = arg_pos; }
+        else if (starts_with(a, "-l")) { let v = opt_value(i, a, 2); i = arg_pos; if (n_libs_req < 32) { libs_req[n_libs_req] = v as int; n_libs_req++; } }
+        else if (starts_with(a, "-L")) { opt_value(i, a, 2); i = arg_pos; }
+        else if (streq(a, "-m32")) { die("use --target=riscv32 for a 32-bit target (kcs generates x86-64 and RISC-V)"); }
+        else if (streq(a, "-m64") || streq(a, "-static") || streq(a, "-pie") || streq(a, "-no-pie") || streq(a, "-pipe") || streq(a, "-pthread") ||
+                 streq(a, "-fPIC") || streq(a, "-fpic") || streq(a, "-fPIE") || streq(a, "-fpie") || streq(a, "-fno-pic") || streq(a, "-fno-pie") ||
+                 streq(a, "-nostartfiles") || streq(a, "-fno-stack-protector")) { }
+        else if (streq(a, "-ffreestanding") || streq(a, "-fno-builtin") || streq(a, "-nostdlib")) { no_builtins = 1; }
+        else { unknown_option(a); }
+        i++;
+    }
+    if (want_help != 0) { print_help(); return 0; }
+    if (want_version != 0) { print_version(); return 0; }
+    // diagnostics colour
+    if (color == 1) { diag_color = 1; }
+    else if (color == 0 && no_color_env == 0 && is_tty(2)) { diag_color = 1; }
+    if (verbose != 0) { put_err("kcs version "); put_err(kcs_version); put_err(" (host "); put_err(triple(host_target())); put_err(")\n"); }
+    if (n_inputs == 0) { die("no input files"); }
+    let rv = tg == TG_RV32 || tg == TG_RV64 || tg == TG_RV64BARE || tg == TG_A64 || tg == TG_A64BARE;
+    if (rv) {
+        isa = tg == TG_RV32 ? ISA_RV32 : ((tg == TG_A64 || tg == TG_A64BARE) ? ISA_A64 : ISA_RV64);
+        wsz = tg == TG_RV32 ? 4 : 8;
+        if (isa == ISA_A64) { rv_ext_a = 1; rv_ext_f = 1; }
+        if (tg == TG_RV32) { no_builtins = 1; }          // the runtime needs 64-bit integers: riscv32 uses lib/mcu.kc
+        if (tg == TG_RV64 && march_given == 0) { rv_ext_a = 1; rv_ext_f = 1; }       // Linux boards: rv64gc
+        opt_o1 = 0;                                  // the -O1 optimizer is x86-64 only: RISC-V uses the one-pass generator
+        opt_fma = 0; opt_avx2 = 0; opt_tensor = 0;
+        if (md != MD_EXE) { die("shared libraries and object files are not produced for RISC-V targets yet (build an executable or a flat image)"); }
+        if ((tg == TG_RV64 || tg == TG_A64) && ram_base != 0) { die("--ram applies to bare-metal targets (riscv32, riscv64-elf, aarch64-elf)"); }
+        if (base_given == 0) { flat_base = (isa == ISA_A64) ? 0x40000000 : 0x80000000; }
+        if (entry_given == 0) { flat_entry = "main"; }
+        if (stack_given == 0) {
+            if (ram_base != 0) {
+                if (ram_size == 0) { die("--ram needs --ram-size (or give the stack top with --stack)"); }
+                flat_stack = ram_base + ram_size;
+            } else { flat_stack = flat_base + 0x200000; }
+        }
+        if (fmt_given >= 0) { flat_fmt = fmt_given; }
+        else if (output != null && ends_with(output, ".hex")) { flat_fmt = 1; }
+        else if (output != null && ends_with(output, ".elf")) { flat_fmt = 2; }
+    }
+    // the output extension picks the kind when no flag did
+    if (!rv && explicit_kind == 0 && md == MD_EXE && output != null) {
+        if (ends_with(output, ".exe")) { tg = TG_WINDOWS; }
+        else if (ends_with(output, ".dll")) { tg = TG_WINDOWS; md = MD_SHARED; }
+        else if (ends_with(output, ".dylib")) { tg = TG_MACOS; md = MD_SHARED; }
+        else if (ends_with(output, ".macho")) { tg = TG_MACOS; }
+        else if (ends_with(output, ".so")) { tg = TG_LINUX; md = MD_SHARED; }
+        else if (ends_with(output, ".o")) { tg = TG_LINUX; md = MD_OBJ; }
+        else if (ends_with(output, ".bin")) { tg = TG_FLAT; }
+    }
+    var kind = OUT_EXE;
+    if (md == MD_OBJ) {
+        if (tg != TG_LINUX) { die("object files (-c) are only produced for the Linux target"); }
+        kind = OUT_OBJ;
+    } else if (md == MD_SHARED) {
+        if (tg == TG_LINUX) { kind = OUT_SO; } else if (tg == TG_WINDOWS) { kind = OUT_PEDLL; } else if (tg == TG_MACOS) { kind = OUT_DYLIB; }
+        else { die("a flat binary cannot be a shared library"); }
+    } else {
+        if (tg == TG_WINDOWS) { kind = OUT_PEEXE; } else if (tg == TG_MACOS) { kind = OUT_MACHO; } else if (tg == TG_FLAT || tg == TG_RV32 || tg == TG_RV64BARE || tg == TG_A64BARE) { kind = OUT_FLAT; }
+    }
+    if (cli_run != 0 && !(tg == host_target() && (kind == OUT_EXE || kind == OUT_PEEXE || kind == OUT_MACHO) && isa == 0)) {
+        die(cat3("kcs run can only run programs for this machine: drop --target (host: ", triple(host_target()), ")"));
+    }
+    for (k in 0..n_libs_req) {
+        if (n_extra_libs < 32) { extra_libs[n_extra_libs] = lib_soname(libs_req[k] as *u8, tg) as int; n_extra_libs++; }
+    }
+    var out_pending = 0;
+    if (output == null && cli_cmd == CMD_RUN) { out_pending = 1; output = "a.out"; }
+    else if (output == null && cli_cmd == CMD_BUILD) {
+        output = cat2(with_ext(basename_of(inputs[0] as *u8), ""), kind_ext(kind));
+        cli_adhoc_out = 1;
+    }
+    if (output == null) {
+        let first = inputs[0] as *u8;
+        if (kind == OUT_OBJ) { output = with_ext(basename_of(first), ".o"); }
+        else if (kind == OUT_SO) { output = "a.so"; }
+        else if (kind == OUT_FLAT) { output = flat_fmt == 1 ? "a.hex" : (flat_fmt == 2 ? "a.elf" : "a.bin"); }
+        else if (kind == OUT_PEEXE) { output = "a.exe"; }
+        else if (kind == OUT_PEDLL) { output = "a.dll"; }
+        else if (kind == OUT_MACHO) { output = "a.out"; }
+        else if (kind == OUT_DYLIB) { output = "a.dylib"; }
+        else { output = "a.out"; }
+    }
+    if (verbose != 0) {
+        put_err("kcs: target "); put_err(triple(tg)); put_err(", output: "); put_err(kind_name(kind)); put_err(", optimization ");
+        put_err(opt_on != 0 ? "on" : "off (-O0)"); put_err("\n");
+    }
+    parser_init();
+    pp_define("__KCS__", "1");
+    if (tg == TG_LINUX) { pp_define("__LINUX__", "1"); }
+    if (tg == TG_WINDOWS) { pp_define("__WINDOWS__", "1"); }
+    if (tg == TG_MACOS) { pp_define("__MACOS__", "1"); }
+    if (tg == TG_FLAT) { pp_define("__FLAT__", "1"); }
+    if (rv) {
+        if (isa != ISA_A64 && rv_ext_a != 0) { pp_define("__RISCV_ATOMIC__", "1"); }
+        if (isa != ISA_A64 && rv_ext_f != 0) { pp_define("__RISCV_FLOAT__", "1"); }
+        if (isa == ISA_A64) { pp_define("__AARCH64__", "1"); } else { pp_define("__RISCV__", "1"); pp_define("__RISCV_XLEN__", wsz == 4 ? "32" : "64"); }
+        if (tg == TG_RV64 || tg == TG_A64) { pp_define("__LINUX__", "1"); } else { pp_define("__BAREMETAL__", "1"); pp_define("__FLAT__", "1"); }
+    }
+    for (k in 0..n_defs) {
+        if (def_kind[k] == 0) { pp_define(def_name[k] as *u8, def_val[k] as *u8); }
+        else if (pp_map != null) { map_put(pp_map, def_name[k] as *u8, null); }
+    }
+    for (k in 0..n_inputs) {                         // Windows paths: backslashes -> '/'
+        let s = inputs[k] as *u8;
+        var bi = 0;
+        while (s[bi] != 0) { if (s[bi] == '\\') { s[bi] = '/'; } bi++; }
+    }
+    if (only_pp != 0) { preprocess_only(); return 0; }
+    gen_init();
+    if (kind == OUT_PEEXE || kind == OUT_PEDLL) { set_abi(1); }
+    module_init(kind);
+    for (k in 0..n_inputs) {
+        if (verbose != 0) { put_err("kcs: parsing "); put_err(inputs[k] as *u8); put_err("\n"); }
+        parse_file(path_join(".", inputs[k] as *u8));
+    }
+    t_parsed = now_us();
+    emit_deps();
+    var cpath: *u8 = null;
+    if (cli_cache != 0 && syntax_only == 0 && only_pp == 0 && dep_mode == 0) {
+        let cdir = cache_dir();
+        mkdir_p(cdir);
+        cpath = cat4(cdir, "/", cache_key(), tmp_ext());
+        if (file_exists(cpath)) {
+            cli_cached_hit = 1;
+            if (out_pending != 0) { output = cpath; }
+            else if (!streq(cpath, output)) { if (!copy_file(cpath, output)) { die("cannot write the output file"); } }
+            cli_out_path = output;
+            if (file_stat(output) == 0) { status_line("Fresh", cat4(output, " (cached, ", fmt_size(fs_size), ")")); }
+            return 0;
+        }
+        if (out_pending != 0) { output = cpath; }
+    } else if (out_pending != 0) {
+        let tmpd = tmp_dir();
+        output = cat3(tmpd, "/kcs-run-", cat2(int_str(sys_getpid()), cat2("-", with_ext(basename_of(inputs[0] as *u8), tmp_ext()))));
+        cli_temp = 1;
+    }
+    if (dep_mode == 1) {                              // -M: just print the rule
+        let tgt = dep_target != null ? dep_target : with_ext(basename_of(inputs[0] as *u8), kind == OUT_OBJ ? ".o" : "");
+        let r = dep_rule(dep_target != null ? dep_target : output, dep_phony != 0);
+        put_out(r->p);
+        return 0;
+    }
+    gc_funcs = (gc_opt != 0 && syntax_only == 0 && (kind == OUT_EXE || kind == OUT_PEEXE || kind == OUT_MACHO)) ? 1 : 0;     // executables only, never shared libraries, objects or flat images
+    if (tg == TG_FLAT) { no_builtins = 1; }
+    if (builtins_needed()) {
+        if (verbose != 0) { put_err("kcs: adding the built-in runtime (builtins.kc)\n"); }
+        load_builtins();
+    }
+    if (cli_cmd != 0 && cli_quiet == 0) {
+        let optl = opt_o1 != 0 ? "-O1" : (opt_on != 0 ? "-O2" : "-O0");
+        let what = cli_project != 0 ? cat4(cli_name, " v", cli_version, cat3(" (", cli_profile, ")")) : (n_inputs == 1 ? (inputs[0] as *u8) : cat2(int_str(n_inputs), " files"));
+        status_line(syntax_only != 0 ? "Checking" : "Compiling", cat3(what, " [", cat4(triple(tg), ", ", optl, "]")));
+    }
+    register_decls();
+    var start = 0;
+    if (syntax_only == 0) {
+        if (kind == OUT_EXE && isa == ISA_A64) { start = emit_a64_linux_start(); }
+        else if (kind == OUT_EXE && isa != 0) { start = emit_rv_linux_start(); }
+        else if (kind == OUT_EXE || kind == OUT_MACHO) { start = emit_start(); }
+        if (kind == OUT_FLAT) { start = isa == ISA_A64 ? emit_a64_flat_start() : (isa != 0 ? emit_rv_flat_start() : emit_flat_start()); }
+        if (kind == OUT_PEEXE) { start = emit_win_start(); }
+    }
+    gen_all();
+    t_generated = now_us();
+    if (err_count > 0) { return cli_exit_err; }       // -Werror: nothing is written
+    if (syntax_only != 0) {
+        if (cli_cmd != 0) { status_line("Finished", cat2("no errors", warn_count > 0 ? cat3(", ", int_str(warn_count), warn_count == 1 ? " warning" : " warnings") : "")); }
+        if (cli_timing != 0) { time_report(); }
+        return 0;
+    }
+    if (kind == OUT_EXE) { write_exe(output, start); }
+    else if (kind == OUT_OBJ) { write_obj(output); }
+    else if (kind == OUT_FLAT) { if (isa != 0) { write_flat_rv(output, start); } else { write_flat(output, start); } }
+    else if (kind == OUT_SO) { write_so(output); }
+    else if (kind == OUT_PEEXE) { write_pe(output, start, 0, gui != 0 ? 2 : 3); }
+    else if (kind == OUT_PEDLL) { write_pe(output, 0, 1, 3); }
+    else if (kind == OUT_MACHO) { write_macho(output, start, 0); }
+    else { write_macho(output, 0, 1); }
+    t_written = now_us();
+    cli_out_path = output;
+    if (cpath != null && !streq(cpath, output)) { copy_file(output, cpath); cache_prune(cache_dir()); }
+    if (cli_cmd != 0 && cli_cmd != CMD_TEST) {
+        status_line("Finished", cat4(output, " (", fmt_size(out_bytes), cat3(", ", fmt_us(t_written - t_start), cat2(warn_count > 0 ? cat3(", ", int_str(warn_count), warn_count == 1 ? " warning" : " warnings") : "", ")")))); 
+    }
+    if (cli_timing != 0) { time_report(); }
+    if (dep_mode == 2) {
+        let df = dep_file != null ? dep_file : with_ext(output, ".d");
+        let r = dep_rule(dep_target != null ? dep_target : output, dep_phony != 0);
+        if (!write_file(df, r, 420)) { die("cannot write the dependency file"); }
+    }
+    if (verbose != 0) { put_err("kcs: wrote "); put_err(output); put_err(" ("); put_err_int(out_bytes); put_err(" bytes)\n"); }
+    return 0;
+}
+
+fn atoi_(s: *u8) -> int {
+    var v = 0;
+    var i = 0;
+    while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+    return v;
+}
+
+fn kind_ext(kind: int) -> *u8 {
+    if (kind == OUT_OBJ) { return ".o"; }
+    if (kind == OUT_SO) { return ".so"; }
+    if (kind == OUT_PEEXE) { return ".exe"; }
+    if (kind == OUT_PEDLL) { return ".dll"; }
+    if (kind == OUT_DYLIB) { return ".dylib"; }
+    if (kind == OUT_FLAT) { return flat_fmt == 1 ? ".hex" : (flat_fmt == 2 ? ".elf" : ".bin"); }
+    return "";
+}
+
+fn main(argc: int, argv: **u8, envp: **u8) -> int {
+    g_envp = envp; g_argv = argv;
+    t_start = now_us();
+    let rc0 = cli_dispatch(argc, argv);
+    if (rc0 >= 0) { return rc0; }
+    var rc = driver(envp);
+    if (rc == 0 && cli_run != 0 && cli_out_path != null) {
+        var path = cli_out_path;
+        if (!str_has_slash(path)) { path = cat2("./", path); }
+        status_line("Running", cli_out_path);
+        rc = run_program(path, null);
+        if (cli_temp != 0) { unlink_file(cli_out_path); }
+    }
+    return rc;
+}

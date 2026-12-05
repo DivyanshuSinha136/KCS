@@ -1,0 +1,481 @@
+// rv.kc -- RISC-V (RV32IM / RV64IM) back end of kcs: the same primitives x64.kc offers, encoded for RISC-V.
+// Author: Divyanshu Sinha (MIT License)
+//
+// gen.kc is written against an accumulator machine with x86-style register names (RAX, RCX, RDX, ...). On RISC-V those
+// names are only labels: `rvr()` maps each to a real register, so the code generator itself stays shared.
+//   RAX -> t0   RCX -> a3   RDX -> a2   RSI -> a1   RDI -> a0   R8 -> a4   R9 -> a5   R10 -> t1   R11 -> t2
+//   RBP -> s0 (frame pointer)   RSP -> sp        t3 / t4 / t5 / t6 are private scratch registers of this file
+// Calling convention: a0..a5 carry the first six arguments (the RISC-V one), further arguments travel in 8-byte stack
+// slots (rbp+16, rbp+24, ...), the result comes back in a0. The frame is [s0] = saved s0, [s0+8] = saved ra.
+// There are no flags on RISC-V: `cmp`/`test` only remember their two operands, `jcc`/`setcc` turn them into a branch
+// or a set-less-than. Code between a compare and its jump is an internal error (checked).
+import "rt.kc";
+
+const ISA_X64 = 0;
+const ISA_RV32 = 1;
+const ISA_RV64 = 2;
+
+const RV_ZERO = 0;
+const RV_RA = 1;
+const RV_SP = 2;
+const RV_S0 = 8;
+const RV_A0 = 10;
+const RV_A7 = 17;
+const RV_T0 = 5;
+const RV_T1 = 6;
+const RV_T3 = 28;
+const RV_T4 = 29;
+
+var isa: int = 0;                  // ISA_X64 / ISA_RV32 / ISA_RV64 (set once by the driver)
+var wsz: int = 8;                  // size of a machine word in bytes: pointers, `int`, `usize`
+var rv_ext_a: int = 0;             // -march contains `a` (atomic instructions)
+var rv_ext_m: int = 1;             // -march contains `m` (always required)
+var rv_ext_f: int = 0;             // -march contains `f` (rv32: single-precision `float`) / `d` (rv64: double precision `float`)
+var rv_map: int[16] = [5, 13, 12, 9, 2, 8, 11, 10, 14, 15, 6, 7, 18, 19, 20, 21];
+var rv_imm: int;
+var fl_a: int;                     // operands of the last compare (real register numbers)
+var fl_b: int;
+var fl_at: int = -1;               // where the compare ended: the jump must follow immediately
+
+fn rvr(r: int) -> int { return rv_map[r]; }
+fn rv_w(w: int) { put32(tx, w & 0xFFFFFFFF); }
+fn rv_R(op: int, rd: int, f3: int, rs1: int, rs2: int, f7: int) { rv_w(op | (rd << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (f7 << 25)); }
+fn rv_I(op: int, rd: int, f3: int, rs1: int, imm: int) { rv_w(op | (rd << 7) | (f3 << 12) | (rs1 << 15) | ((imm & 0xFFF) << 20)); }
+fn rv_S(f3: int, rs1: int, rs2: int, imm: int) {
+    rv_w(0x23 | ((imm & 0x1F) << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (((imm >> 5) & 0x7F) << 25));
+}
+fn rv_B(f3: int, rs1: int, rs2: int, imm: int) {
+    rv_w(0x63 | (((imm >> 11) & 1) << 7) | (((imm >> 1) & 15) << 8) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (((imm >> 5) & 63) << 25) | (((imm >> 12) & 1) << 31));
+}
+fn rv_U(op: int, rd: int, imm20: int) { rv_w(op | (rd << 7) | ((imm20 & 0xFFFFF) << 12)); }
+fn rv_Jw(rd: int, imm: int) -> int {
+    return 0x6F | (rd << 7) | (((imm >> 12) & 255) << 12) | (((imm >> 11) & 1) << 20) | (((imm >> 1) & 1023) << 21) | (((imm >> 20) & 1) << 31);
+}
+fn rv_addi(rd: int, rs: int, imm: int) { rv_I(0x13, rd, 0, rs, imm); }
+fn rv_mv(rd: int, rs: int) { rv_I(0x13, rd, 0, rs, 0); }
+fn rv_add(rd: int, a: int, b: int) { rv_R(0x33, rd, 0, a, b, 0); }
+fn rv_sub(rd: int, a: int, b: int) { rv_R(0x33, rd, 0, a, b, 32); }
+fn rv_xlen_shift_mask() -> int { return isa == ISA_RV64 ? 63 : 31; }
+
+fn rv_sext12(v: int) -> int { return ((v & 0xFFF) ^ 0x800) - 0x800; }
+
+/// rd = imm (any 64-bit value on RV64, any 32-bit value on RV32)
+fn rv_li(rd: int, imm: int) {
+    var v = imm;
+    if (isa == ISA_RV32) { v = ((imm & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000; }
+    if (v >= -2048 && v <= 2047) { rv_addi(rd, RV_ZERO, v); return; }
+    if (v >= -2147483648 && v <= 2147483647) {
+        let lo = rv_sext12(v);
+        let hi = ((v - lo) >> 12) & 0xFFFFF;
+        rv_U(0x37, rd, hi);
+        if (lo != 0) { if (isa == ISA_RV64) { rv_I(0x1B, rd, 0, rd, lo); } else { rv_addi(rd, rd, lo); } }
+        return;
+    }
+    let lo2 = rv_sext12(v);
+    let hi2 = (v - lo2) >> 12;                  // modular arithmetic: a wrapped value gives the same register bits
+    rv_li(rd, hi2);
+    rv_I(0x13, rd, 1, rd, 12);                  // slli rd, rd, 12
+    if (lo2 != 0) { rv_addi(rd, rd, lo2); }
+}
+
+/// register + 12-bit immediate for [base + disp]; a larger displacement goes through t3
+fn rv_base(base: int, disp: int) -> int {
+    if (disp >= -2048 && disp <= 2047) { rv_imm = disp; return rvr(base); }
+    rv_li(RV_T3, disp);
+    rv_add(RV_T3, RV_T3, rvr(base));
+    rv_imm = 0;
+    return RV_T3;
+}
+
+/// floating point needs the F extension on rv32 (`float` is single precision there) and D on rv64
+fn rv_needfp() {
+    if (rv_ext_f == 0) { die(isa == ISA_RV64 ? "floating point needs the D extension: add 'd' to -march (e.g. -march=rv64imafd)" : "floating point needs the F extension: add 'f' to -march (e.g. -march=rv32imf); `float` is single precision on riscv32"); }
+}
+fn rv_nofloat() { rv_needfp(); }
+
+// ------------------------------------------------------------------ moves, memory
+fn rvp_mov_rr(dst: int, src: int) { if (dst != src) { rv_mv(rvr(dst), rvr(src)); } }
+fn rvp_mov_ri(dst: int, imm: int) { rv_li(rvr(dst), imm); }
+
+fn rvp_load(reg: int, base: int, disp: int, size: int, sgn: int) {
+    if (size == 5) { rv_nofloat(); }
+    let b = rv_base(base, disp);
+    var f3 = 2;
+    if (size == 1) { f3 = sgn != 0 ? 0 : 4; }
+    else if (size == 2) { f3 = sgn != 0 ? 1 : 5; }
+    else if (size == 4) { f3 = (sgn == 0 && isa == ISA_RV64) ? 6 : 2; }
+    else { f3 = isa == ISA_RV64 ? 3 : 2; }
+    rv_I(0x03, rvr(reg), f3, b, rv_imm);
+}
+
+fn rvp_store(base: int, disp: int, reg: int, size: int) {
+    if (size == 5) { rv_nofloat(); }
+    let b = rv_base(base, disp);
+    var f3 = 2;
+    if (size == 1) { f3 = 0; } else if (size == 2) { f3 = 1; } else if (size == 4) { f3 = 2; } else { f3 = isa == ISA_RV64 ? 3 : 2; }
+    rv_S(f3, b, rvr(reg), rv_imm);
+}
+
+fn rvp_lea(reg: int, base: int, disp: int) {
+    if (disp >= -2048 && disp <= 2047) { rv_addi(rvr(reg), rvr(base), disp); return; }
+    rv_li(RV_T3, disp);
+    rv_add(rvr(reg), rvr(base), RV_T3);
+}
+
+/// auipc reg, 0 ; addi reg, reg, 0   -- returns the offset of the pair (a PC-relative relocation fills it in)
+fn rvp_lea_rip(reg: int) -> int {
+    let at = tx->len;
+    rv_U(0x17, rvr(reg), 0);
+    rv_addi(rvr(reg), rvr(reg), 0);
+    return at;
+}
+
+fn rvp_extend(reg: int, size: int, sgn: int) {
+    let r = rvr(reg);
+    let xl = isa == ISA_RV64 ? 64 : 32;
+    if (size == 1) {
+        if (sgn != 0) { rv_I(0x13, r, 1, r, xl - 8); rv_I(0x13, r, 5, r, (xl - 8) | 0x400); } else { rv_I(0x13, r, 7, r, 255); }
+    } else if (size == 2) {
+        if (sgn != 0) { rv_I(0x13, r, 1, r, xl - 16); rv_I(0x13, r, 5, r, (xl - 16) | 0x400); }
+        else { rv_I(0x13, r, 1, r, xl - 16); rv_I(0x13, r, 5, r, xl - 16); }
+    } else if (size == 4 && isa == ISA_RV64) {
+        if (sgn != 0) { rv_I(0x1B, r, 0, r, 0); } else { rv_I(0x13, r, 1, r, 32); rv_I(0x13, r, 5, r, 32); }
+    }
+}
+
+// ------------------------------------------------------------------ arithmetic
+fn rvp_alu_rr(op: int, dst: int, src: int) {
+    let d = rvr(dst);
+    let s = rvr(src);
+    if (op == 7) { fl_a = d; fl_b = s; fl_at = tx->len; return; }                 // cmp
+    if (op == 0) { rv_add(d, d, s); }
+    else if (op == 5) { rv_sub(d, d, s); }
+    else if (op == 4) { rv_R(0x33, d, 7, d, s, 0); }                               // and
+    else if (op == 1) { rv_R(0x33, d, 6, d, s, 0); }                               // or
+    else { rv_R(0x33, d, 4, d, s, 0); }                                            // xor
+}
+
+fn rvp_alu_ri(op: int, dst: int, imm: int) {
+    let d = rvr(dst);
+    if (op == 7) {
+        if (imm == 0) { fl_b = RV_ZERO; } else { rv_li(RV_T4, imm); fl_b = RV_T4; }
+        fl_a = d; fl_at = tx->len;
+        return;
+    }
+    var v = imm;
+    if (op == 5) { v = 0 - imm; }
+    if (v >= -2048 && v <= 2047 && (op == 0 || op == 5)) { rv_addi(d, d, v); return; }
+    if (imm >= -2048 && imm <= 2047) {
+        if (op == 4) { rv_I(0x13, d, 7, d, imm); return; }
+        if (op == 1) { rv_I(0x13, d, 6, d, imm); return; }
+        if (op == 6) { rv_I(0x13, d, 4, d, imm); return; }
+    }
+    rv_li(RV_T3, imm);
+    if (op == 0) { rv_add(d, d, RV_T3); }
+    else if (op == 5) { rv_sub(d, d, RV_T3); }
+    else if (op == 4) { rv_R(0x33, d, 7, d, RV_T3, 0); }
+    else if (op == 1) { rv_R(0x33, d, 6, d, RV_T3, 0); }
+    else { rv_R(0x33, d, 4, d, RV_T3, 0); }
+}
+
+fn rvp_imul_rr(dst: int, src: int) { rv_R(0x33, rvr(dst), 0, rvr(dst), rvr(src), 1); }
+fn rvp_imul_ri(r: int, imm: int) { rv_li(RV_T3, imm); rv_R(0x33, rvr(r), 0, rvr(r), RV_T3, 1); }
+
+/// rax = rax / r, rdx = rax % r  (signed: div/rem, unsigned: divu/remu). Division by zero gives -1 / the dividend (no trap).
+fn rvp_div(r: int, uns: int) {
+    let q = uns != 0 ? 5 : 4;
+    let m = uns != 0 ? 7 : 6;
+    rv_R(0x33, RV_T3, m, rvr(0), rvr(r), 1);
+    rv_R(0x33, rvr(0), q, rvr(0), rvr(r), 1);
+    rv_mv(rvr(2), RV_T3);
+}
+
+fn rvp_neg(r: int) { rv_sub(rvr(r), RV_ZERO, rvr(r)); }
+fn rvp_not(r: int) { rv_I(0x13, rvr(r), 4, rvr(r), -1); }
+fn rvp_shift_cl(r: int, kind: int) {                    // kind 0 = shl, 1 = shr (logical), 2 = sar
+    let d = rvr(r);
+    if (kind == 0) { rv_R(0x33, d, 1, d, rvr(1), 0); }
+    else if (kind == 1) { rv_R(0x33, d, 5, d, rvr(1), 0); }
+    else { rv_R(0x33, d, 5, d, rvr(1), 32); }
+}
+fn rvp_shift_i(r: int, n: int, kind: int) {
+    let d = rvr(r);
+    let sh = n & rv_xlen_shift_mask();
+    if (kind == 0) { rv_I(0x13, d, 1, d, sh); }
+    else if (kind == 1) { rv_I(0x13, d, 5, d, sh); }
+    else { rv_I(0x13, d, 5, d, sh | 0x400); }
+}
+
+// ------------------------------------------------------------------ flags are emulated
+fn rvp_test(a: int, b: int) {
+    if (a == b) { fl_a = rvr(a); fl_b = RV_ZERO; fl_at = tx->len; return; }
+    rv_R(0x33, RV_T3, 7, rvr(a), rvr(b), 0);
+    fl_a = RV_T3; fl_b = RV_ZERO; fl_at = tx->len;
+}
+
+fn rv_flags_check() {
+    if (fl_at != tx->len) { die("internal: code was emitted between a comparison and its conditional jump (riscv)"); }
+}
+
+/// condition code (x86 numbering, see x64.kc) -> branch funct3 and whether the operands are swapped
+fn rv_cc_f3(cc: int) -> int {
+    if (cc == 4) { return 0; }       // E   beq
+    if (cc == 5) { return 1; }       // NE  bne
+    if (cc == 12 || cc == 15) { return 4; }   // L, G  blt
+    if (cc == 13 || cc == 14) { return 5; }   // GE, LE bge
+    if (cc == 2 || cc == 7) { return 6; }     // B, A  bltu
+    if (cc == 3 || cc == 6) { return 7; }     // AE, BE bgeu
+    die("internal: unsupported condition code (riscv)");
+    return 0;
+}
+fn rv_cc_swap(cc: int) -> bool { return cc == 15 || cc == 14 || cc == 7 || cc == 6; }   // G LE A BE compare (b, a)
+
+fn rvp_setcc(cc: int) {
+    rv_flags_check();
+    let a = fl_a;
+    let b = fl_b;
+    let d = rvr(0);
+    if (cc == 4) { rv_sub(RV_T3, a, b); rv_I(0x13, d, 3, RV_T3, 1); return; }                // sltiu d, t3, 1
+    if (cc == 5) { rv_sub(RV_T3, a, b); rv_R(0x33, d, 3, RV_ZERO, RV_T3, 0); return; }       // sltu d, zero, t3
+    let sgn = (cc == 12 || cc == 13 || cc == 14 || cc == 15);
+    let f3 = sgn ? 2 : 3;
+    if (rv_cc_swap(cc)) { rv_R(0x33, d, f3, b, a, 0); } else { rv_R(0x33, d, f3, a, b, 0); }
+    if (cc == 13 || cc == 14 || cc == 3 || cc == 6) { rv_I(0x13, d, 4, d, 1); }                // xori d, d, 1
+}
+
+/// rax = (rax != 0)  /  rax = (rax == 0)
+fn rvp_setnz() { rv_R(0x33, rvr(0), 3, RV_ZERO, rvr(0), 0); }
+fn rvp_setz() { rv_I(0x13, rvr(0), 3, rvr(0), 1); }
+
+// ------------------------------------------------------------------ stack, calls, jumps
+fn rvp_push(r: int) { rv_addi(RV_SP, RV_SP, -8); rv_S(isa == ISA_RV64 ? 3 : 2, RV_SP, rvr(r), 0); }
+fn rvp_pop(r: int) { rv_I(0x03, rvr(r), isa == ISA_RV64 ? 3 : 2, RV_SP, 0); rv_addi(RV_SP, RV_SP, 8); }
+fn rvp_push_mem(base: int, disp: int) {
+    let b = rv_base(base, disp);
+    rv_I(0x03, RV_T4, isa == ISA_RV64 ? 3 : 2, b, rv_imm);
+    rv_addi(RV_SP, RV_SP, -8);
+    rv_S(isa == ISA_RV64 ? 3 : 2, RV_SP, RV_T4, 0);
+}
+
+/// function entry: [sp-16] = saved s0 / ra, s0 = frame pointer, sp -= frame (patched later); returns the patch position
+fn rvp_prologue() -> int {
+    let st = isa == ISA_RV64 ? 3 : 2;
+    rv_addi(RV_SP, RV_SP, -16);
+    rv_S(st, RV_SP, RV_RA, 8);
+    rv_S(st, RV_SP, RV_S0, 0);
+    rv_mv(RV_S0, RV_SP);
+    let at = tx->len;
+    rv_U(0x37, RV_T3, 0);
+    rv_addi(RV_T3, RV_T3, 0);
+    rv_sub(RV_SP, RV_SP, RV_T3);
+    return at;
+}
+fn rvp_patch_frame(at: int, size: int) {
+    let hi = ((size + 0x800) >> 12) & 0xFFFFF;
+    let lo = size - (((size + 0x800) >> 12) << 12);
+    patch32(tx, at, 0x37 | (RV_T3 << 7) | (hi << 12));
+    patch32(tx, at + 4, 0x13 | (RV_T3 << 7) | (RV_T3 << 15) | ((lo & 0xFFF) << 20));
+}
+/// result a0 <- rax, then sp = s0, restore ra / s0
+fn rvp_leave() {
+    let ld = isa == ISA_RV64 ? 3 : 2;
+    rv_mv(RV_A0, rvr(0));
+    rv_mv(RV_SP, RV_S0);
+    rv_I(0x03, RV_RA, ld, RV_SP, 8);
+    rv_I(0x03, RV_S0, ld, RV_SP, 0);
+    rv_addi(RV_SP, RV_SP, 16);
+}
+fn rvp_ret() { rv_I(0x67, RV_ZERO, 0, RV_RA, 0); }
+
+/// auipc ra, 0 ; jalr ra, 0(ra) ; mv rax, a0 -- returns the offset of the auipc
+fn rvp_call_rel() -> int {
+    let at = tx->len;
+    rv_U(0x17, RV_RA, 0);
+    rv_I(0x67, RV_RA, 0, RV_RA, 0);
+    rv_mv(rvr(0), RV_A0);
+    return at;
+}
+fn rvp_call_r11() { rv_I(0x67, RV_RA, 0, rvr(11), 0); rv_mv(rvr(0), RV_A0); }
+
+fn rv_get32(b: *Buf, at: int) -> int {
+    return b->p[at] | (b->p[at + 1] << 8) | (b->p[at + 2] << 16) | (b->p[at + 3] << 24);
+}
+/// fill an `auipc`/`jalr`/`addi` pair at `at` with the PC-relative distance `rel`
+fn rv_patch_pcrel(b: *Buf, at: int, rel: int) {
+    let hi = (rel + 0x800) >> 12;
+    let lo = rel - (hi << 12);
+    patch32(b, at, (rv_get32(b, at) & 0xFFF) | ((hi & 0xFFFFF) << 12));
+    patch32(b, at + 4, (rv_get32(b, at + 4) & 0xFFFFF) | ((lo & 0xFFF) << 20));
+}
+fn rvp_patch_call(at: int, target: int) { rv_patch_pcrel(tx, at, target - at); }
+
+fn rvp_jmp(l: int) { fix_add_rv(l); rv_w(rv_Jw(RV_ZERO, 0)); }
+/// conditional jump: an inverted short branch hops over a `jal` so the reach is the whole function (+-1 MB)
+fn rvp_jcc(cc: int, l: int) {
+    rv_flags_check();
+    let f3 = rv_cc_f3(cc);
+    if (rv_cc_swap(cc)) { rv_B(f3 ^ 1, fl_b, fl_a, 8); } else { rv_B(f3 ^ 1, fl_a, fl_b, 8); }
+    fix_add_rv(l);
+    rv_w(rv_Jw(RV_ZERO, 0));
+}
+fn rvp_label_patch(at: int, target: int) {
+    let off = target - at;
+    if ((rv_get32(tx, at) & 127) == 0x17) { rv_patch_pcrel(tx, at, off); return; }       // an auipc/addi pair made by lea_label
+    if (off < -1048576 || off > 1048574) { die("function too large for a RISC-V jump (more than 1 MB)"); }
+    patch32(tx, at, rv_Jw(RV_ZERO, off));
+}
+
+fn rvp_rep_movsb() {                                        // a3 bytes from (a1) to (a0)
+    rv_B(0, rvr(1), RV_ZERO, 28);
+    rv_I(0x03, RV_T3, 4, rvr(6), 0);
+    rv_S(0, rvr(7), RV_T3, 0);
+    rv_addi(rvr(6), rvr(6), 1);
+    rv_addi(rvr(7), rvr(7), 1);
+    rv_addi(rvr(1), rvr(1), -1);
+    rv_w(rv_Jw(RV_ZERO, -24));
+}
+fn rvp_rep_stosb() {                                        // a3 bytes at (a0) = low byte of t0
+    rv_B(0, rvr(1), RV_ZERO, 20);
+    rv_S(0, rvr(7), rvr(0), 0);
+    rv_addi(rvr(7), rvr(7), 1);
+    rv_addi(rvr(1), rvr(1), -1);
+    rv_w(rv_Jw(RV_ZERO, -16));
+}
+
+fn rvp_mem_op(op: int, base: int, disp: int, imm: int) {      // [base+disp] (word) = [base+disp] +/- imm
+    let ld = isa == ISA_RV64 ? 3 : 2;
+    let b = rv_base(base, disp);
+    let bi = rv_imm;
+    rv_I(0x03, RV_T4, ld, b, bi);
+    if (imm >= -2048 && imm <= 2047 && (op == 0 || op == 5)) { rv_addi(RV_T4, RV_T4, op == 0 ? imm : 0 - imm); }
+    else { rv_li(RV_T3, imm); if (op == 5) { rv_sub(RV_T4, RV_T4, RV_T3); } else { rv_add(RV_T4, RV_T4, RV_T3); } }
+    let b2 = rv_base(base, disp);                           // t3 may have been reused above
+    rv_S(ld, b2, RV_T4, rv_imm);
+}
+
+fn rvp_syscall() {                                          // Linux: a7 = number (rax), a0..a5 = arguments, r10 -> a3
+    rv_mv(RV_A7, rvr(0));
+    rv_mv(rvr(1), rvr(10));
+    rv_w(0x00000073);
+    rv_mv(rvr(0), RV_A0);
+}
+
+fn rv_csr(f3: int, rd: int, csr: int, rs1: int) { rv_w(0x73 | (rd << 7) | (f3 << 12) | (rs1 << 15) | ((csr & 0xFFF) << 20)); }
+
+// atomics (A extension): amo*.w / amo*.d
+fn rv_amo(f5: int, rd: int, addr: int, src: int) {
+    rv_w(0x2F | (rd << 7) | ((isa == ISA_RV64 ? 3 : 2) << 12) | (addr << 15) | (src << 20) | (f5 << 27) | (3 << 25));
+}
+fn rv_lr(rd: int, addr: int) { rv_w(0x2F | (rd << 7) | ((isa == ISA_RV64 ? 3 : 2) << 12) | (addr << 15) | (2 << 27) | (3 << 25)); }
+fn rv_sc(rd: int, addr: int, src: int) { rv_w(0x2F | (rd << 7) | ((isa == ISA_RV64 ? 3 : 2) << 12) | (addr << 15) | (src << 20) | (3 << 27) | (3 << 25)); }
+
+// ------------------------------------------------------------------ interrupt service routines
+// A function named `isr_*` or `trap_handler` saves every caller-saved register, runs, restores them and ends with `mret`.
+var rv_isr_regs: int[16] = [1, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31];
+fn rvp_isr_save() {
+    let st = isa == ISA_RV64 ? 3 : 2;
+    rv_addi(RV_SP, RV_SP, -128);
+    for (i in 0..16) { rv_S(st, RV_SP, rv_isr_regs[i], i * 8); }
+}
+fn rvp_isr_restore() {
+    let ld = isa == ISA_RV64 ? 3 : 2;
+    for (i in 0..16) { rv_I(0x03, rv_isr_regs[i], ld, RV_SP, i * 8); }
+    rv_addi(RV_SP, RV_SP, 128);
+    rv_w(0x30200073);                                            // mret
+}
+
+/// reg = address of label l  (auipc/addi, patched by labels_resolve)
+fn rvp_lea_label(reg: int, l: int) {
+    fix_add_rv(l);
+    rv_U(0x17, rvr(reg), 0);
+    rv_addi(rvr(reg), rvr(reg), 0);
+}
+/// jump to the code address stored at [base + disp]
+fn rvp_jmp_mem(base: int, disp: int) {
+    rvp_load(11, base, disp, 8, 0);                           // r11 = t2
+    rv_I(0x67, RV_ZERO, 0, rvr(11), 0);
+}
+
+// ------------------------------------------------------------------ floating point (F on rv32, D on rv64)
+// A float value always lives in an integer register as a bit pattern (like on x86-64 in rax): a double on rv64, a single on rv32.
+// xmm0..7 map to fa0..fa7 (the RISC-V argument / result registers), xmm8..15 to ft0..ft7.
+fn rvf(x: int) -> int { return x < 8 ? 10 + x : x - 8; }
+fn rv_fmt() -> int { return isa == ISA_RV64 ? 1 : 0; }
+fn rv_fop(f7: int, rd: int, f3: int, rs1: int, rs2: int) { rv_R(0x53, rd, f3, rs1, rs2, f7); }
+fn rv_Sop(op: int, f3: int, rs1: int, rs2: int, imm: int) {
+    rv_w(op | ((imm & 0x1F) << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (((imm >> 5) & 0x7F) << 25));
+}
+fn rvp_movq_xr(x: int, r: int) { rv_needfp(); rv_fop(isa == ISA_RV64 ? 0x79 : 0x78, rvf(x), 0, rvr(r), 0); }
+fn rvp_movq_rx(r: int, x: int) { rv_needfp(); rv_fop(isa == ISA_RV64 ? 0x71 : 0x70, rvr(r), 0, rvf(x), 0); }
+fn rvp_load_x(x: int, base: int, disp: int) { rv_needfp(); let b = rv_base(base, disp); rv_I(0x07, rvf(x), isa == ISA_RV64 ? 3 : 2, b, rv_imm); }
+fn rvp_store_x(base: int, disp: int, x: int) { rv_needfp(); let b = rv_base(base, disp); rv_Sop(0x27, isa == ISA_RV64 ? 3 : 2, b, rvf(x), rv_imm); }
+fn rvp_store_ss(base: int, disp: int, x: int) { rv_needfp(); let b = rv_base(base, disp); rv_Sop(0x27, 2, b, rvf(x), rv_imm); }
+fn rvp_sse(prefix: int, op: int, dst: int, src: int) {          // dst = dst <op> src (x86 opcode numbers: 58 add, 5C sub, 59 mul, 5E div, 51 sqrt)
+    rv_needfp();
+    let fm = rv_fmt();
+    if (op == 0x51) { rv_fop((0x0B << 2) | fm, rvf(dst), 0, rvf(src), 0); return; }
+    var f5 = 0;
+    if (op == 0x5C) { f5 = 1; } else if (op == 0x59) { f5 = 2; } else if (op == 0x5E) { f5 = 3; }
+    rv_fop((f5 << 2) | fm, rvf(dst), 0, rvf(dst), rvf(src));
+}
+fn rvp_cvtsi2sd(x: int, r: int) { rv_needfp(); if (isa == ISA_RV64) { rv_fop(0x69, rvf(x), 0, rvr(r), 2); } else { rv_fop(0x68, rvf(x), 0, rvr(r), 0); } }
+fn rvp_cvttsd2si(r: int, x: int) { rv_needfp(); if (isa == ISA_RV64) { rv_fop(0x61, rvr(r), 1, rvf(x), 2); } else { rv_fop(0x60, rvr(r), 1, rvf(x), 0); } }
+fn rvp_cvtsd2ss(dst: int, src: int) {                           // double -> single (rv32: a float already is single)
+    rv_needfp();
+    if (isa == ISA_RV64) { rv_fop(0x20, rvf(dst), 0, rvf(src), 1); } else if (dst != src) { rv_fop(0x20, rvf(dst), 0, rvf(src), rvf(src)); }
+}
+fn rvp_cvtss2sd(dst: int, src: int) {
+    rv_needfp();
+    if (isa == ISA_RV64) { rv_fop(0x21, rvf(dst), 0, rvf(src), 0); } else if (dst != src) { rv_fop(0x20, rvf(dst), 0, rvf(src), rvf(src)); }
+}
+fn rvp_f32_load(reg: int, base: int, disp: int) {               // a 4-byte float in memory -> the register representation
+    if (isa == ISA_RV32) { rvp_load(reg, base, disp, 4, 0); return; }
+    rv_needfp();
+    let b = rv_base(base, disp);
+    rv_I(0x07, rvf(0), 2, b, rv_imm);                           // flw
+    rv_fop(0x21, rvf(0), 0, rvf(0), 0);                         // fcvt.d.s
+    rv_fop(0x71, rvr(reg), 0, rvf(0), 0);                       // fmv.x.d
+}
+fn rvp_f32_store(base: int, disp: int, reg: int) {
+    if (isa == ISA_RV32) { rvp_store(base, disp, reg, 4); return; }
+    rv_needfp();
+    rv_fop(0x79, rvf(0), 0, rvr(reg), 0);                       // fmv.d.x
+    rv_fop(0x20, rvf(0), 0, rvf(0), 1);                         // fcvt.s.d
+    let b = rv_base(base, disp);
+    rv_Sop(0x27, 2, b, rvf(0), rv_imm);                         // fsw
+}
+/// clear (kind 0: fabs) or flip (kind 1: negate) the sign bit of the value in r
+fn rvp_flip_sign(r: int, kind: int) {
+    rv_needfp();
+    let d = rvr(r);
+    let xl = isa == ISA_RV64 ? 64 : 32;
+    if (kind == 0) { rv_I(0x13, d, 1, d, 1); rv_I(0x13, d, 5, d, 1); return; }
+    rv_addi(RV_T3, RV_ZERO, 1);
+    rv_I(0x13, RV_T3, 1, RV_T3, xl - 1);
+    rv_R(0x33, d, 4, d, RV_T3, 0);
+}
+/// rax = xmm0 <op> xmm1 for < > <= >= == != (an ordered comparison with a NaN is false; != is true)
+fn rvp_fcmp(op: int) {
+    rv_needfp();
+    let fm = rv_fmt();
+    let d = rvr(0);
+    let f0 = rvf(0);
+    let f1 = rvf(1);
+    if (op == '<') { rv_fop(0x50 | fm, d, 1, f0, f1); }                       // flt a, b
+    else if (op == '>') { rv_fop(0x50 | fm, d, 1, f1, f0); }
+    else if (op == OP_LE) { rv_fop(0x50 | fm, d, 0, f0, f1); }                // fle
+    else if (op == OP_GE) { rv_fop(0x50 | fm, d, 0, f1, f0); }
+    else if (op == OP_EQEQ) { rv_fop(0x50 | fm, d, 2, f0, f1); }              // feq
+    else { rv_fop(0x50 | fm, d, 2, f0, f1); rv_I(0x13, d, 4, d, 1); }         // !feq
+}
+
+/// e_flags of the ELF header: the floating-point ABI (hard single / hard double)
+fn rv_elf_flags() -> int {
+    if (isa == 0 || isa == ISA_A64 || rv_ext_f == 0) { return 0; }
+    return isa == ISA_RV64 ? 4 : 2;
+}
+
+fn elf_machine() -> int {
+    if (isa == ISA_A64) { return 183; }
+    return isa == 0 ? 62 : 243;
+}

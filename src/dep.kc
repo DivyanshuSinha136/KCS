@@ -1,0 +1,608 @@
+// dep.kc -- dependencies: [dependencies] / [patch] in kcs.toml, kcs.lock, git and registry sources, vendor/
+//
+//   a requirement is one of
+//       name = "github.com/you/kc-i2c@1.2.0"          git:       a tag v1.2.0 or 1.2.0 (or a branch, or a 40-digit commit) of that repository
+//       name = "i2c@1.2.0"   name = "1.2.0"            registry:  looked up in the registry index (KCS_REGISTRY / [registry] url)
+//       name = { path = "../i2c" }                      path:      a local directory (development; never published)
+//       [dependencies.name] with git / path / package / version keys is the same thing written as a table
+//
+//   where a package's files come from, first match wins:   [patch] (a local path)  >  vendor/  >  the cache (~/.kcs/src)  >  the network
+//   every git/registry package is pinned in kcs.lock by commit and by the content hash of its files (sha.kc); a mismatch is an error
+//   two requirements for the same repository: the highest version wins
+
+const DK_GIT = 0;
+const DK_REG = 1;
+const DK_PATH = 2;
+
+struct Dep { name: *u8, kind: int, key: *u8, ver: *u8, path: *u8, rkind: int, rkey: *u8, rver: *u8 }
+struct Ent { kind: int, key: *u8, ver: *u8, loc: *u8, commit: *u8, hash: *u8, dir: *u8, src: int, deps: *int, ndeps: int, sel: int, patched: int }
+struct Mf { n: int, k: *int, v: *int, dir: *u8 }
+
+var ents: int[256];
+var n_ents: int;
+var ns_name: int[128];
+var ns_dir: int[128];
+var ns_ent: int[128];
+var n_ns: int;
+var dep_active: bool;                                        // a project with dependencies was set up
+var dep_done: bool;
+var dep_locked: bool;                                        // --locked: kcs.lock must not change
+var dep_offline: bool;
+var dep_fresh: bool;                                         // re-resolve versions from scratch (kcs fetch / add / remove / update / patch); otherwise kcs.lock decides
+var dep_dev: bool;                                           // also resolve [dev-dependencies]
+var dep_changed: int;                                        // the lock needs to be rewritten
+var root_mf: *Mf;
+var root_deps: *int;                                         // the root requirements, resolved (dep_visit fills rkind/rkey/rver)
+var root_ndeps: int;
+
+// the lock file: one line per package    kind key version locator commit hash
+var lk_kind: int[256];
+var lk_key: int[256];
+var lk_ver: int[256];
+var lk_loc: int[256];
+var lk_commit: int[256];
+var lk_hash: int[256];
+var lk_n: int;
+
+fn root_dir() -> *u8 {
+    if (cli_root[0] == 0) { return "."; }
+    return sub_str(cli_root, 0, slen(cli_root) - 1);
+}
+
+fn lock_path() -> *u8 { return cat2(cli_root, "kcs.lock"); }
+
+fn dep_cache_dir() -> *u8 { return cat2(path_parent(pkg_home()), "/src"); }
+fn vendor_dir() -> *u8 { return cat2(cli_root, "vendor"); }
+
+// ------------------------------------------------------------------ manifests
+/// parse the kcs.toml of a directory into a private list of keys and values (the global cfg_* state is saved and restored)
+fn mf_load(dir: *u8) -> *Mf {
+    let path = cat2(dir, "/kcs.toml");
+    if (!file_exists(path)) { return null; }
+    let text = read_file(path);
+    if (text == null) { return null; }
+    let sn = cfg_n;
+    let sf = cfg_file;
+    let ss = cfg_src;
+    let sk = alloc(sn * 8 + 8) as *int;
+    let sv = alloc(sn * 8 + 8) as *int;
+    let sl = alloc(sn * 8 + 8) as *int;
+    for (i in 0..sn) { sk[i] = cfg_k[i]; sv[i] = cfg_v[i]; sl[i] = cfg_line[i]; }
+    cfg_n = 0;
+    cfg_file = path;
+    cfg_src = text->p;
+    src_register(path, text->p);
+    cfg_parse(text->p);
+    let m = alloc(sizeof(Mf)) as *Mf;
+    m->n = cfg_n;
+    m->k = alloc(cfg_n * 8 + 8) as *int;
+    m->v = alloc(cfg_n * 8 + 8) as *int;
+    m->dir = dir;
+    for (i in 0..cfg_n) { m->k[i] = cfg_k[i]; m->v[i] = cfg_v[i]; }
+    cfg_n = sn;
+    cfg_file = sf;
+    cfg_src = ss;
+    for (i in 0..sn) { cfg_k[i] = sk[i]; cfg_v[i] = sv[i]; cfg_line[i] = sl[i]; }
+    return m;
+}
+
+fn mf_get(m: *Mf, key: *u8) -> *u8 {
+    var r: *u8 = null;
+    for (i in 0..m->n) { if (streq(m->k[i] as *u8, key)) { r = m->v[i] as *u8; } }
+    return r;
+}
+
+fn dep_new(name: *u8) -> *Dep {
+    let d = alloc(sizeof(Dep)) as *Dep;
+    d->name = name; d->kind = -1; d->key = ""; d->ver = ""; d->path = "";
+    return d;
+}
+
+/// "locator@version", "name@version", "version" or "locator"  ->  the requirement
+fn dep_from_spec(d: *Dep, spec: *u8) {
+    var at = -1;
+    var i = 0;
+    while (spec[i] != 0) { if (spec[i] == '@') { at = i; } i++; }
+    var left = spec;
+    var ver = "";
+    if (at >= 0) { left = sub_str(spec, 0, at); ver = spec + at + 1; }
+    if (at < 0 && is_digit_c(spec[0])) { left = ""; ver = spec; }          // just a version: the registry package called like the dependency
+    if (left[0] == 0) { d->kind = DK_REG; d->key = d->name; d->ver = ver; return; }
+    if (is_git_url(left) || find_char(left, '/') >= 0 || find_char(left, '.') >= 0) { d->kind = DK_GIT; d->key = left; d->ver = ver; return; }
+    d->kind = DK_REG; d->key = left; d->ver = ver;
+}
+
+/// the requirements of one section ("dependencies", "dev-dependencies") of a manifest, as a list; the count goes to dep_count
+var dep_count: int;
+fn mf_deps(m: *Mf, section: *u8) -> *int {
+    let prefix = cat2(section, ".");
+    let pl = slen(prefix);
+    let out = alloc(m->n * 8 + 8) as *int;
+    dep_count = 0;
+    for (i in 0..m->n) {
+        let k = m->k[i] as *u8;
+        if (!starts_with(k, prefix)) { continue; }
+        let rest = k + pl;
+        let dot = find_char(rest, '.');
+        let name = dot < 0 ? rest : sub_str(rest, 0, dot);
+        // the same name may come as several keys of a table
+        var d: *Dep = null;
+        for (j in 0..dep_count) { if (streq((out[j] as *Dep)->name, name)) { d = out[j] as *Dep; } }
+        if (d == null) { d = dep_new(name); out[dep_count] = d as int; dep_count++; }
+        let v = m->v[i] as *u8;
+        if (dot < 0) { dep_from_spec(d, v); }
+        else {
+            let field = rest + dot + 1;
+            if (streq(field, "path")) { d->kind = DK_PATH; d->path = v; }
+            else if (streq(field, "git")) { d->kind = DK_GIT; d->key = v; }
+            else if (streq(field, "package")) { if (d->kind < 0) { d->kind = DK_REG; } d->key = v; }
+            else if (streq(field, "version") || streq(field, "tag") || streq(field, "branch") || streq(field, "rev")) { d->ver = v; }
+        }
+    }
+    for (j in 0..dep_count) {
+        let d = out[j] as *Dep;
+        if (d->kind < 0) { d->kind = DK_REG; }
+        if (d->kind == DK_REG && d->key[0] == 0) { d->key = d->name; }
+        if (!pkg_name_ok(d->name)) { die(cat3("the dependency name '", d->name, "' may only use a-z, 0-9, '_' and '-'")); }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ [patch]
+/// the local path that replaces a dependency (by its name or its repository), or null
+fn dep_patch_for(d: *Dep) -> *u8 {
+    if (root_mf == null) { return null; }
+    for (i in 0..root_mf->n) {
+        let k = root_mf->k[i] as *u8;
+        if (!starts_with(k, "patch.")) { continue; }
+        var key = k + 6;
+        if (ends_with(key, ".path")) { key = sub_str(key, 0, slen(key) - 5); }
+        if (streq(key, d->name) || streq(key, d->key)) { return root_mf->v[i] as *u8; }
+    }
+    return null;
+}
+
+// ------------------------------------------------------------------ the lock file
+fn lock_load() {
+    lk_n = 0;
+    let f = read_file(lock_path());
+    if (f == null) { return; }
+    let t = f->p;
+    var i = 0;
+    while (t[i] != 0) {
+        var j = i;
+        while (t[j] != 0 && t[j] != '\n') { j++; }
+        if (t[i] != '#' && j > i) {
+            let line = sub_str(t, i, j);
+            // six fields separated by single spaces
+            var fld: int[6];
+            var nf = 0;
+            var a = 0;
+            var p = 0;
+            while (true) {
+                if (line[p] == ' ' || line[p] == 0 || line[p] == '\r') {
+                    if (p > a && nf < 6) { fld[nf] = sub_str(line, a, p) as int; nf++; }
+                    if (line[p] == 0 || line[p] == '\r') { break; }
+                    a = p + 1;
+                }
+                p++;
+            }
+            if (nf == 6 && lk_n < 256) {
+                lk_kind[lk_n] = fld[0]; lk_key[lk_n] = fld[1]; lk_ver[lk_n] = fld[2]; lk_loc[lk_n] = fld[3]; lk_commit[lk_n] = fld[4]; lk_hash[lk_n] = fld[5];
+                lk_n++;
+            } else { die(cat2(lock_path(), ": a line of kcs.lock is damaged (expected: kind key version locator commit hash)")); }
+        }
+        if (t[j] == 0) { break; }
+        i = j + 1;
+    }
+}
+
+/// the highest locked version of a repository (or registry package); -1 when it is not locked
+fn lock_best(kind: *u8, key: *u8) -> int {
+    var best = -1;
+    for (i in 0..lk_n) {
+        if (streq(lk_kind[i] as *u8, kind) && streq(lk_key[i] as *u8, key) && (best < 0 || ver_cmp(lk_ver[i] as *u8, lk_ver[best] as *u8) > 0)) { best = i; }
+    }
+    return best;
+}
+
+/// the lock entry for a requirement; ver may be "" (any locked version of it)
+fn lock_find(kind: *u8, key: *u8, ver: *u8) -> int {
+    for (i in 0..lk_n) {
+        if (streq(lk_kind[i] as *u8, kind) && streq(lk_key[i] as *u8, key) && (ver[0] == 0 || streq(lk_ver[i] as *u8, ver))) { return i; }
+    }
+    return -1;
+}
+
+fn lock_text() -> *u8 {
+    // the selected git/registry packages, sorted by key then version
+    let sel = alloc(n_ents * 8 + 8) as *int;
+    var ns = 0;
+    for (i in 0..n_ents) {
+        let e = ents[i] as *Ent;
+        if (e->sel != 0 && e->kind != DK_PATH) { sel[ns] = e as int; ns++; }
+    }
+    for (i in 1..ns) {
+        let v = sel[i];
+        var j = i - 1;
+        while (j >= 0 && ent_cmp(sel[j] as *Ent, v as *Ent) > 0) { sel[j + 1] = sel[j]; j--; }
+        sel[j + 1] = v;
+    }
+    let b = buf_new();
+    put_str(b, "# kcs.lock -- written by kcs; commit it, do not edit it.\n# kind key version locator commit hash\n");
+    for (i in 0..ns) {
+        let e = sel[i] as *Ent;
+        put_str(b, e->kind == DK_REG ? "reg " : "git ");
+        put_str(b, e->key); put8(b, ' '); put_str(b, e->ver); put8(b, ' '); put_str(b, e->loc); put8(b, ' ');
+        put_str(b, e->commit[0] == 0 ? "-" : e->commit); put8(b, ' '); put_str(b, e->hash); put8(b, '\n');
+    }
+    put8(b, 0);
+    return b->p;
+}
+
+fn ent_cmp(a: *Ent, b: *Ent) -> int {
+    let c = str_cmp(a->key, b->key);
+    if (c != 0) { return c; }
+    return ver_cmp(a->ver, b->ver);
+}
+
+// ------------------------------------------------------------------ registry
+fn reg_base() -> *u8 {
+    let e = env_get("KCS_REGISTRY");
+    if (e != null && e[0] != 0) { return e; }
+    if (root_mf != null) {
+        let u = mf_get(root_mf, "registry.url");
+        if (u != null && u[0] != 0) { return u; }
+    }
+    return null;
+}
+
+fn reg_is_local(base: *u8) -> bool { return !(starts_with(base, "http://") || starts_with(base, "https://")); }
+
+fn reg_local_dir(base: *u8) -> *u8 {
+    if (starts_with(base, "file://")) { return base + 7; }
+    return base;
+}
+
+/// the text of a file of the registry (index/<name>, names.txt), null when it does not exist
+fn reg_text(rel: *u8) -> *u8 {
+    let base = reg_base();
+    if (base == null) { return null; }
+    let tmp = proc_tmp();
+    let ok = fetch_to(cat3(base, "/", rel), tmp);
+    var text: *u8 = null;
+    if (ok) { let b = read_file(tmp); if (b != null) { text = sub_str(b->p, 0, b->len); } }
+    unlink_file(tmp);
+    return text;
+}
+
+var rg_ver: *u8;
+var rg_loc: *u8;
+var rg_commit: *u8;
+var rg_hash: *u8;
+var rg_yanked: bool;
+
+/// pick a version of a registry package from its index text:  "" or "latest" = the highest that is not yanked
+fn reg_pick(text: *u8, want: *u8) -> bool {
+    rg_ver = null; rg_yanked = false;
+    let any = want[0] == 0 || streq(want, "latest");
+    var i = 0;
+    // pass 1: the yanked versions
+    var yanked = "";
+    while (text[i] != 0) {
+        var j = i;
+        while (text[j] != 0 && text[j] != '\n') { j++; }
+        if (starts_with(text + i, "yanked ")) { yanked = cat3(yanked, " ", sub_str(text, i + 7, j)); }
+        if (text[j] == 0) { break; }
+        i = j + 1;
+    }
+    yanked = cat2(yanked, " ");
+    i = 0;
+    while (text[i] != 0) {
+        var j = i;
+        while (text[j] != 0 && text[j] != '\n') { j++; }
+        if (j > i && text[i] != '#' && !starts_with(text + i, "yanked ")) {
+            let line = sub_str(text, i, j);
+            var f: int[4];
+            var nf = 0;
+            var a = 0;
+            var p = 0;
+            while (true) {
+                if (line[p] == ' ' || line[p] == 0 || line[p] == '\r') {
+                    if (p > a && nf < 4) { f[nf] = sub_str(line, a, p) as int; nf++; }
+                    if (line[p] == 0 || line[p] == '\r') { break; }
+                    a = p + 1;
+                }
+                p++;
+            }
+            if (nf == 4) {
+                let v = f[0] as *u8;
+                let is_y = str_contains(yanked, cat3(" ", v, " "));
+                if (any) {
+                    if (!is_y && (rg_ver == null || ver_cmp(v, rg_ver) > 0)) { rg_ver = v; rg_loc = f[1] as *u8; rg_commit = f[2] as *u8; rg_hash = f[3] as *u8; }
+                } else if (streq(v, want)) {
+                    rg_ver = v; rg_loc = f[1] as *u8; rg_commit = f[2] as *u8; rg_hash = f[3] as *u8; rg_yanked = is_y;
+                }
+            }
+        }
+        if (text[j] == 0) { break; }
+        i = j + 1;
+    }
+    return rg_ver != null;
+}
+
+// ------------------------------------------------------------------ finding and fetching one package
+fn dep_marker(dir: *u8) -> *u8 { return cat2(dir, "/.kcs-verified"); }
+
+var mk_hash: *u8;
+var mk_commit: *u8;
+/// the hash and commit a cached package was verified with (the marker file holds "hash commit"); false when there is no marker
+fn marker_read(dir: *u8) -> bool {
+    mk_hash = null; mk_commit = null;
+    let m = read_file(dep_marker(dir));
+    if (m == null || m->len == 0) { return false; }
+    let t = sub_str(m->p, 0, m->len);
+    let sp = find_char(t, ' ');
+    if (sp < 0) { mk_hash = t; mk_commit = "-"; return true; }
+    mk_hash = sub_str(t, 0, sp);
+    mk_commit = t + sp + 1;
+    return true;
+}
+
+fn marker_write(dir: *u8, hash: *u8, commit: *u8) {
+    let b = buf_new();
+    put_str(b, hash); put8(b, ' '); put_str(b, commit[0] == 0 ? "-" : commit);
+    write_file(dep_marker(dir), b, 420);
+}
+
+/// does dir hold the package with this content hash?  (the cache keeps a marker so that a verified copy is not hashed again)
+fn dep_dir_ok(dir: *u8, expect: *u8, trust_marker: bool) -> bool {
+    if (!is_dir(dir)) { return false; }
+    if (expect == null) { return true; }
+    if (trust_marker && marker_read(dir) && streq(mk_hash, expect)) { return true; }
+    let h = tree_hash(dir);
+    if (h == null || !streq(h, expect)) { return false; }
+    if (trust_marker) { marker_write(dir, expect, "-"); }
+    return true;
+}
+
+fn ent_new(kind: int, key: *u8, ver: *u8) -> *Ent {
+    let e = alloc(sizeof(Ent)) as *Ent;
+    e->kind = kind; e->key = key; e->ver = ver; e->loc = key; e->commit = ""; e->hash = ""; e->dir = ""; e->src = 0; e->deps = null; e->ndeps = 0; e->sel = 0;
+    if (n_ents < 256) { ents[n_ents] = e as int; n_ents++; } else { die("too many dependencies (the limit is 256 packages)"); }
+    return e;
+}
+
+fn ent_find(kind: int, key: *u8, ver: *u8) -> *Ent {
+    for (i in 0..n_ents) {
+        let e = ents[i] as *Ent;
+        if (e->kind == kind && streq(e->key, key) && streq(e->ver, ver)) { return e; }
+    }
+    return null;
+}
+
+fn dep_what(e: *Ent) -> *u8 { return cat3(e->loc, "@", e->ver); }
+
+/// make dir hold the package `loc` at `ver`: use vendor/ or the cache when they match the pinned hash, otherwise fetch it
+fn dep_obtain(e: *Ent, expect_hash: *u8, expect_commit: *u8) {
+    let san = san_name(e->loc);
+    let vdir = cat4(vendor_dir(), "/", san, cat2("/", san_name(e->ver)));
+    if (is_dir(vdir)) {
+        if (expect_hash != null && !dep_dir_ok(vdir, expect_hash, false)) {
+            die(cat4("vendor copy of ", dep_what(e), " differs from the hash in kcs.lock: ", cat2(vdir, "  (edited by hand? `kcs vendor` rewrites it, `kcs verify` checks it)")));
+        }
+        e->dir = vdir; e->src = 1;
+        if (expect_hash != null) { e->hash = expect_hash; if (expect_commit != null) { e->commit = expect_commit; } return; }
+        e->hash = tree_hash(vdir);
+        return;
+    }
+    let cdir = cat4(dep_cache_dir(), "/", san, cat2("/", san_name(e->ver)));
+    if (dep_dir_ok(cdir, expect_hash, true)) {
+        e->dir = cdir; e->src = 0;
+        if (expect_hash != null) { e->hash = expect_hash; if (expect_commit != null) { e->commit = expect_commit; } return; }
+        if (marker_read(cdir)) { e->hash = mk_hash; e->commit = mk_commit[0] == '-' ? "" : mk_commit; return; }
+        let h = tree_hash(cdir);
+        e->hash = h == null ? "" : h;
+        return;
+    }
+    if (is_dir(cdir) && expect_hash != null) {                // a cached copy that does not match its pin is corrupt: fetch it again
+        status_line("Refetching", cat2(dep_what(e), " (the cached copy differs from its hash)"));
+    }
+    if (dep_offline) { die(cat3(dep_what(e), " is not in the cache or in vendor/ and KCS_OFFLINE is set", "")); }
+    status_line("Fetching", dep_what(e));
+    let commit = git_fetch(e->loc, e->ver, cdir);
+    let h = tree_hash(cdir);
+    if (h == null) { rm_rf(cdir, 0); die(cat2("cannot read the files of ", dep_what(e))); }
+    if (expect_hash != null && !streq(h, expect_hash)) {
+        rm_rf(cdir, 0);
+        die(cat4("the files of ", dep_what(e), " differ from the hash pinned in kcs.lock (or in the registry).\n    pinned: ", cat4(expect_hash, "\n    found:  ", h, "\n    The package changed upstream, or the pin is wrong; refusing to use it.")));
+    }
+    if (expect_commit != null && expect_commit[0] != 0 && !streq(commit, expect_commit)) {
+        rm_rf(cdir, 0);
+        die(cat4("the tag of ", dep_what(e), " now points at a different commit than the one in kcs.lock/registry:\n    pinned: ", cat3(expect_commit, "\n    found:  ", commit)));
+    }
+    marker_write(cdir, h, commit);
+    e->dir = cdir; e->src = 0; e->hash = h; e->commit = commit;
+}
+
+var dep_depth: int;
+
+/// resolve one requirement: patch / registry lookup / lock / fetch; register the package and (recursively) the requirements of its own manifest
+fn dep_visit(d: *Dep, from_dir: *u8) {
+    if (dep_depth > 24) { die(cat2("the dependencies nest too deeply (a cycle?) at ", d->name)); }
+    var kind = d->kind;
+    var key = d->key;
+    var ver = d->ver;
+    var path = d->path;
+    let patch = dep_patch_for(d);
+    var patched = 0;
+    if (patch != null) { kind = DK_PATH; path = patch; patched = 1; if (root_mf != null) { from_dir = root_dir(); } }
+    if (kind == DK_PATH) {
+        let abs = path_join(from_dir, path);
+        if (!is_dir(abs)) { die(cat4("dependency '", d->name, "': the path does not exist: ", abs)); }
+        d->rkind = DK_PATH; d->rkey = abs; d->rver = "";
+        if (ent_find(DK_PATH, abs, "") != null) { return; }
+        let e = ent_new(DK_PATH, abs, "");
+        e->dir = abs; e->src = patched != 0 ? 3 : 2; e->loc = abs; e->patched = patched;
+        dep_read_children(e);
+        return;
+    }
+    var expect_hash: *u8 = null;
+    var expect_commit: *u8 = null;
+    var loc = key;
+    if (!dep_fresh && ver[0] != 0 && !streq(ver, "latest")) {   // kcs.lock decides: a newer locked version of the same repository already won (the highest version wins), so the older one need not be fetched
+        let bi = lock_best(kind == DK_REG ? "reg" : "git", key);
+        if (bi >= 0 && ver_cmp(lk_ver[bi] as *u8, ver) > 0) { ver = lk_ver[bi] as *u8; }
+    }
+    if (kind == DK_REG) {
+        // locked?  then no registry lookup is needed
+        var li = lock_find("reg", key, ver[0] == 0 || streq(ver, "latest") ? "" : ver);
+        if (li >= 0) { ver = lk_ver[li] as *u8; loc = lk_loc[li] as *u8; expect_hash = lk_hash[li] as *u8; expect_commit = lk_commit[li] as *u8; }
+        else {
+            if (reg_base() == null) { die(cat3("dependency '", d->name, "' comes from the registry, but none is configured: set KCS_REGISTRY or [registry] url in kcs.toml")); }
+            if (dep_offline) { die(cat3("dependency '", d->name, "' is not in kcs.lock and KCS_OFFLINE is set")); }
+            let text = reg_text(cat2("index/", key));
+            if (text == null) { die(cat4("the registry has no package called '", key, "' (", cat2(reg_base(), ")"))); }
+            if (!reg_pick(text, ver)) { die(cat4("the registry has no version '", ver[0] == 0 ? "latest" : ver, "' of ", cat2(key, " (or all of them are yanked)"))); }
+            if (rg_yanked) { die(cat4("version ", rg_ver, " of ", cat2(key, " was yanked from the registry; choose another version"))); }
+            ver = rg_ver; loc = rg_loc; expect_hash = rg_hash; expect_commit = rg_commit;
+            dep_changed = 1;
+        }
+    } else {
+        if (ver[0] == 0) { die(cat3("dependency '", d->name, "' needs a version: write it as \"github.com/you/repo@1.2.0\" (a tag, a branch or a commit)")); }
+        let li = lock_find("git", key, ver);
+        if (li >= 0) { expect_hash = lk_hash[li] as *u8; expect_commit = lk_commit[li] as *u8; }
+        else { dep_changed = 1; }
+    }
+    if (expect_commit != null && streq(expect_commit, "-")) { expect_commit = null; }        // unknown commit
+    d->rkind = kind; d->rkey = key; d->rver = ver;
+    if (ent_find(kind, key, ver) != null) { return; }
+    let e = ent_new(kind, key, ver);
+    e->loc = loc;
+    dep_obtain(e, expect_hash, expect_commit);
+    dep_read_children(e);
+}
+
+fn dep_read_children(e: *Ent) {
+    let m = mf_load(e->dir);
+    if (m == null) { return; }
+    let ds = mf_deps(m, "dependencies");
+    let n = dep_count;
+    e->deps = ds; e->ndeps = n;
+    dep_depth++;
+    for (i in 0..n) { dep_visit(ds[i] as *Dep, e->dir); }
+    dep_depth--;
+}
+
+/// the highest discovered version of a repository
+fn ent_best(kind: int, key: *u8) -> *Ent {
+    var best: *Ent = null;
+    for (i in 0..n_ents) {
+        let e = ents[i] as *Ent;
+        if (e->kind == kind && streq(e->key, key) && (best == null || ver_cmp(e->ver, best->ver) > 0)) { best = e; }
+    }
+    return best;
+}
+
+fn ns_bind(name: *u8, e: *Ent) {
+    for (i in 0..n_ns) {
+        if (streq(ns_name[i] as *u8, name)) {
+            let o = ns_ent[i] as *Ent;
+            if (o == e) { return; }
+            if (o->kind == e->kind && streq(o->key, e->key)) { return; }
+            die(cat4("two different packages are both called '", name, "': ", cat4(o->loc, " and ", e->loc, "  (rename one of the dependencies)")));
+        }
+    }
+    if (n_ns >= 128) { die("too many dependencies"); }
+    ns_name[n_ns] = name as int; ns_dir[n_ns] = e->dir as int; ns_ent[n_ns] = e as int; n_ns++;
+}
+
+/// phase 2: walk the requirements from the root, always taking the highest version of a repository
+fn dep_select(ds: *int, n: int) {
+    for (i in 0..n) {
+        let d = ds[i] as *Dep;
+        let e = ent_best(d->rkind, d->rkey);
+        if (e == null) { continue; }
+        ns_bind(d->name, e);
+        if (e->sel == 0) {
+            e->sel = 1;
+            for (k in 0..e->ndeps) { dep_select_one(e->deps[k] as *Dep); }
+        }
+    }
+}
+
+fn dep_select_one(d: *Dep) {
+    let e = ent_best(d->rkind, d->rkey);
+    if (e == null) { return; }
+    ns_bind(d->name, e);
+    if (e->sel == 0) {
+        e->sel = 1;
+        for (k in 0..e->ndeps) { dep_select_one(e->deps[k] as *Dep); }
+    }
+}
+
+/// resolve everything the project needs; fills the import namespace and (unless dep_locked) rewrites kcs.lock
+fn dep_resolve() {
+    if (dep_done) { return; }
+    dep_done = true;
+    n_ents = 0; n_ns = 0; dep_changed = 0; dep_depth = 0;
+    let e1 = env_get("KCS_OFFLINE");
+    if (e1 != null && e1[0] != 0 && e1[0] != '0') { dep_offline = true; }
+    let e2 = env_get("KCS_LOCKED");
+    if (e2 != null && e2[0] != 0 && e2[0] != '0') { dep_locked = true; }
+    root_mf = mf_load(root_dir());
+    if (root_mf == null) { return; }
+    let ds = mf_deps(root_mf, "dependencies");
+    var n = dep_count;
+    var all = ds;
+    if (dep_dev) {
+        let dv = mf_deps(root_mf, "dev-dependencies");
+        let nd = dep_count;
+        if (nd > 0) {
+            let both = alloc((n + nd) * 8 + 8) as *int;
+            for (i in 0..n) { both[i] = ds[i]; }
+            for (i in 0..nd) { both[n + i] = dv[i]; }
+            all = both; n = n + nd;
+        }
+    }
+    if (n == 0) { return; }
+    dep_active = true;
+    root_deps = all; root_ndeps = n;
+    lock_load();
+    let before = lock_text_of_file();
+    for (i in 0..n) { dep_visit(all[i] as *Dep, root_dir()); }
+    dep_select(all, n);
+    // a package in the lock that nothing needs any more, or a new one, changes the file
+    let text = lock_text();
+    if (!streq(text, before)) {
+        if (dep_locked) { die("kcs.lock would change but --locked (KCS_LOCKED) is set: run `kcs fetch` and commit the new kcs.lock"); }
+        write_file_text(lock_path(), text);
+        status_line("Locking", "kcs.lock updated");
+    }
+}
+
+fn lock_text_of_file() -> *u8 {
+    let f = read_file(lock_path());
+    if (f == null) { return ""; }
+    return sub_str(f->p, 0, f->len);
+}
+
+fn write_file_text(path: *u8, text: *u8) -> bool {
+    let b = buf_new();
+    put_str(b, text);
+    return write_file(path, b, 420);
+}
+
+/// called when a project is loaded: resolve its dependencies (no-op for a project without any)
+fn dep_setup(want_dev: bool) {
+    if (dep_done) { return; }
+    dep_dev = want_dev;
+    dep_resolve();
+}
+
+// ------------------------------------------------------------------ used by the import search
+/// the directory of the project dependency called `name`, or null
+fn dep_dir_of(name: *u8) -> *u8 {
+    for (i in 0..n_ns) { if (streq(ns_name[i] as *u8, name)) { return ns_dir[i] as *u8; } }
+    return null;
+}

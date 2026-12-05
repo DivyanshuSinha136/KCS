@@ -1,0 +1,218 @@
+// proc.kc -- running other programs (git, curl): one portable runner, and the git helpers the package manager uses
+//
+//   Linux: fork + execve (the program is looked up in PATH).  Windows: CreateProcess with a quoted command line.
+//   Nothing goes through a shell, so a package name or URL can never be interpreted as a command.
+
+var proc_seq: int;
+var proc_log: *u8;                                           // what the last proc_out'ed command printed (stdout and stderr)
+
+/// run args[0..n) (args[0] is the program); stdout and stderr go to the file `redirect` (or the terminal when it is null). Returns the exit status, 127 when it cannot be started.
+fn proc_run(args: *int, n: int, redirect: *u8) -> int {
+#ifdef __WINDOWS__
+    let b = buf_new();
+    for (i in 0..n) { if (i > 0) { put8(b, ' '); } put_str(b, win_quote(args[i] as *u8)); }
+    put8(b, 0);
+    let h = win_spawn(b->p, redirect);
+    if (h == 0) { return 127; }
+    return win_finish(h);
+#else
+    var exe = args[0] as *u8;
+    if (find_char(exe, '/') < 0) {
+        let w = which(exe);
+        if (w == null) { return 127; }
+        exe = w;
+    }
+    let argvp = alloc(8 * (n + 2)) as *int;
+    for (i in 0..n) { argvp[i] = args[i]; }
+    argvp[n] = 0;
+    let pid = os_fork();
+    if (pid < 0) { return 127; }
+    if (pid == 0) {
+        if (redirect != null) {
+            let fd = syscall(SYS_OPEN, redirect, OS_O_WCT, 420);
+            if (fd >= 0) { os_dup2(fd, 1); os_dup2(fd, 2); }
+        }
+        os_execve(exe, argvp, g_envp);
+        syscall(SYS_EXIT, 127);
+    }
+    var st: int[2];
+    os_wait4(pid, &st[0], 0);
+    let s = st[0];
+    if ((s & 127) == 0) { return (s >> 8) & 255; }
+    return 128 + (s & 127);
+#endif
+}
+
+/// the directory part of a path ("a/b/c" -> "a/b"; "c" -> ".")
+fn path_parent(p: *u8) -> *u8 {
+    var i = slen(p);
+    while (i > 0 && p[i - 1] != '/' && p[i - 1] != 92) { i--; }
+    if (i == 0) { return "."; }
+    if (i == 1) { return "/"; }
+    return sub_str(p, 0, i - 1);
+}
+
+fn proc_tmp() -> *u8 {
+    proc_seq++;
+    return cat4(tmp_dir(), "/kcs-proc-", int_str(sys_getpid()), cat2("-", int_str(proc_seq)));
+}
+
+/// run a command and return what it printed (trailing white space removed); null when it failed (proc_log then holds its output)
+fn proc_out(args: *int, n: int) -> *u8 {
+    let f = proc_tmp();
+    let rc = proc_run(args, n, f);
+    var text = "";
+    let b = read_file(f);
+    if (b != null) {
+        var len = b->len;
+        while (len > 0 && (b->p[len - 1] == '\n' || b->p[len - 1] == '\r' || b->p[len - 1] == ' ')) { len--; }
+        text = sub_str(b->p, 0, len);
+    }
+    unlink_file(f);
+    proc_log = text;
+    if (rc != 0) { return null; }
+    return text;
+}
+
+// ------------------------------------------------------------------ git
+/// is this a URL or a path git can clone as it is (instead of a host/path name like github.com/you/repo)?
+fn is_git_url(s: *u8) -> bool {
+    if (str_contains(s, "://")) { return true; }
+    if (starts_with(s, "/") || starts_with(s, "./") || starts_with(s, "../") || starts_with(s, "git@")) { return true; }
+    if (s[0] != 0 && s[1] == ':' && (s[2] == '/' || s[2] == 92)) { return true; }      // C:\... or C:/...
+    return false;
+}
+
+fn git_url(loc: *u8) -> *u8 {
+    if (is_git_url(loc)) { return loc; }
+    return cat2("https://", loc);
+}
+
+/// a name that is safe as a directory name for a locator or version
+fn san_name(s: *u8) -> *u8 {
+    let r = str_dup(s);
+    var i = 0;
+    while (r[i] != 0) {
+        let c = r[i];
+        if (c == '/' || c == 92 || c == ':' || c == '@' || c == ' ' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') { r[i] = '_'; }
+        i++;
+    }
+    return r;
+}
+
+fn is_hex40(s: *u8) -> bool {
+    if (slen(s) != 40) { return false; }
+    for (i in 0..40) {
+        let c = s[i];
+        if (!(is_digit_c(c) || (c >= 'a' && c <= 'f'))) { return false; }
+    }
+    return true;
+}
+
+fn proc_fail(what: *u8) {
+    put_err("kcs: error: "); put_err(what); put_err("\n");
+    if (proc_log != null && proc_log[0] != 0) {
+        put_err("    | "); 
+        var i = 0;
+        while (proc_log[i] != 0) { put8err(proc_log[i]); if (proc_log[i] == '\n' && proc_log[i + 1] != 0) { put_err("    | "); } i++; }
+        put_err("\n");
+    }
+    sys_exit(1);
+}
+
+fn put8err(c: int) { var b: u8[2]; b[0] = c as u8; b[1] = 0; put_err(&b[0]); }
+
+/// clone `loc` at the version (a tag v<ver> or <ver>, a branch, or a 40-digit commit) into dest, drop .git, return the commit; dies with git's message when it fails
+fn git_fetch(loc: *u8, ver: *u8, dest: *u8) -> *u8 {
+    let url = git_url(loc);
+    mkdir_p(path_parent(dest));
+    rm_files = 0; rm_bytes = 0;
+    rm_rf(dest, 0);                                          // git wants an empty (or absent) target
+    var av: int[16];
+    var ok = false;
+    if (is_hex40(ver)) {
+        av[0] = "git" as int; av[1] = "-c" as int; av[2] = "core.autocrlf=false" as int; av[3] = "clone" as int; av[4] = "--quiet" as int; av[5] = url as int; av[6] = dest as int;
+        if (proc_out(&av[0], 7) != null) {
+            av[3] = "-C" as int; av[4] = dest as int; av[5] = "-c" as int; av[6] = "advice.detachedHead=false" as int; av[7] = "checkout" as int; av[8] = "--quiet" as int; av[9] = ver as int;
+            ok = proc_out(&av[0], 10) != null;
+        }
+    } else {
+        for (t in 0..2) {
+            if (ok) { break; }
+            let tag = t == 0 ? cat2("v", ver) : ver;
+            rm_rf(dest, 0);
+            av[0] = "git" as int; av[1] = "-c" as int; av[2] = "core.autocrlf=false" as int; av[3] = "-c" as int; av[4] = "advice.detachedHead=false" as int;
+            av[5] = "clone" as int; av[6] = "--quiet" as int; av[7] = "--depth" as int; av[8] = "1" as int; av[9] = "--branch" as int; av[10] = tag as int; av[11] = url as int; av[12] = dest as int;
+            ok = proc_out(&av[0], 13) != null;
+        }
+    }
+    if (!ok) {
+        let log = proc_log;
+        rm_rf(dest, 0);
+        proc_log = log;
+        proc_fail(cat4("cannot fetch ", loc, " at version ", cat2(ver, "  (is there a tag v<version> or <version>, and is the URL reachable?)")));
+    }
+    av[0] = "git" as int; av[1] = "-C" as int; av[2] = dest as int; av[3] = "rev-parse" as int; av[4] = "HEAD" as int;
+    let commit = proc_out(&av[0], 5);
+    if (commit == null) { rm_rf(dest, 0); proc_fail("cannot read the commit of the fetched package"); }
+    rm_rf(cat2(dest, "/.git"), 0);
+    return commit;
+}
+
+/// the highest tag that looks like a version in the repository (without a leading v); null when there is none
+fn git_latest_tag(loc: *u8) -> *u8 {
+    var av: int[8];
+    av[0] = "git" as int; av[1] = "ls-remote" as int; av[2] = "--tags" as int; av[3] = git_url(loc) as int;
+    let out = proc_out(&av[0], 4);
+    if (out == null) { proc_fail(cat2("cannot list the versions of ", loc)); }
+    var best: *u8 = null;
+    var i = 0;
+    while (out[i] != 0) {
+        var j = i;
+        while (out[j] != 0 && out[j] != '\n') { j++; }
+        // a line: <sha> TAB refs/tags/<tag>[^{}]
+        let line = sub_str(out, i, j);
+        let p = str_find(line, "refs/tags/");
+        if (p >= 0) {
+            var t = line + p + 10;
+            if (t[0] == 'v' && is_digit_c(t[1])) { t = t + 1; }
+            var e = slen(t);
+            if (e >= 3 && t[e - 3] == '^' && t[e - 2] == '{') { e = e - 3; }
+            let tag = sub_str(t, 0, e);
+            if (is_digit_c(tag[0]) && pkg_ver_ok(tag) && (best == null || ver_cmp(tag, best) > 0)) { best = tag; }
+        }
+        if (out[j] == 0) { break; }
+        i = j + 1;
+    }
+    return best;
+}
+
+/// index of the first occurrence of needle in s, -1 when there is none
+fn str_find(s: *u8, needle: *u8) -> int {
+    let n = slen(needle);
+    var i = 0;
+    while (s[i] != 0) {
+        if (mem_eq(s + i, needle, n)) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------------ files from a registry (a directory, file:// or http(s))
+/// copy or download `src` (a path, file:// URL or http(s):// URL) to dest; false when that fails
+fn fetch_to(src: *u8, dest: *u8) -> bool {
+    var s = src;
+    if (starts_with(s, "file://")) { s = s + 7; }
+    if (starts_with(s, "http://") || starts_with(s, "https://")) {
+        let uc = env_get("KCS_USE_CURL");
+        if (uc != null && uc[0] != 0 && uc[0] != '0') {            // the curl program instead of the built-in client (proxies)
+            var av: int[10];
+            av[0] = "curl" as int; av[1] = "-fsSL" as int; av[2] = "--max-time" as int; av[3] = "60" as int; av[4] = "-o" as int; av[5] = dest as int; av[6] = s as int;
+            return proc_out(&av[0], 7) != null;
+        }
+        if (http_fetch(s, dest)) { return true; }
+        if (http_status != 404) { put_err(cat3("kcs: warning: cannot get ", s, cat2(": ", cat2(http_err == null ? "failed" : http_err, "\n")))); }
+        return false;
+    }
+    return copy_file(s, dest);
+}

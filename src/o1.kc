@@ -1,0 +1,132 @@
+// o1.kc -- -O1: the per-function driver.   Author: Divyanshu Sinha (MIT License)
+import "o1em.kc";
+
+var opt_o1: int;                   // -O1: regenerate every function that fits the subset through the IR pipeline
+var o1_limit: int = -1;               // -fo1-limit=N: only the first N functions (bisecting a miscompilation)
+var o1_only: int = -1;                // -fo1-only=N: only function number N
+var o1_report: int;                // -fo1-report: say what happened to each function
+
+fn is_pure_op(op: int) -> bool {
+    return op == I_MOVI || op == I_MOV || op == I_BIN || op == I_MUL || op == I_SHIFT || op == I_NEG || op == I_NOT || op == I_EXT ||
+           op == I_LEA || op == I_GADDR || op == I_SETCC || op == I_CMOV || op == I_FMOVI || op == I_FMOV || op == I_FBIN || op == I_FMA ||
+           op == I_FSQRT || op == I_FNEG || op == I_FABS || op == I_FSET || op == I_CVTIF || op == I_CVTFI || op == I_FROUND || op == I_FBITS ||
+           op == I_VBIN || op == I_VSPLAT || op == I_VZERO || op == I_MULH;
+}
+
+var use_cnt: int[16384];
+
+/// remove side-effect-free instructions whose result is never read
+fn o1_dce() {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (v in 0..n_v) { use_cnt[v] = 0; }
+        for (i in 0..n_i) {
+            if (i_op[i] == I_NOP) { continue; }
+            if (i_op[i] == I_CALL) { for (q in 0..i_m[i]) { use_cnt[ca_v[i_k[i] + q]]++; } }
+            ins_uses(i);
+            for (q in 0..n_us) { use_cnt[us[q]]++; }
+        }
+        for (i in 0..n_i) {
+            let d = i_d[i];
+            if (d >= 0 && i_op[i] != I_NOP && is_pure_op(i_op[i]) && use_cnt[d] == 0) {
+                i_op[i] = I_NOP; i_d[i] = -1; v_ndef[d]--;
+                changed = true;
+            }
+        }
+    }
+}
+
+/// returns true when the function was generated through the IR pipeline
+/// constructs added after the -O1 design (goto, labelled break, ranges over collections, closures, slices, ...rest) stay on the stock path
+fn o1_scan(n: *Node) {
+    var q = n;
+    while (q != null) {
+        let k = q->kind;
+        if (k == N_LABEL || k == N_GOTO || k == N_COALESCE || k == N_CLOSURE || k == N_SLICE || k == N_DESTR || k == N_VARPACK) { o1_bail("language feature outside the -O1 subset"); }
+        if (k == N_TRY) { o1_has_try = 1; }
+        if ((k == N_BREAK || k == N_CONTINUE) && q->name != null) { o1_bail("labelled break/continue"); }
+        if (k == N_FORIN && q->flag != 0) { o1_bail("for-in over a collection"); }
+        o1_scan(q->a); o1_scan(q->b); o1_scan(q->c); o1_scan(q->d);
+        q = q->next;
+    }
+}
+
+fn o1_function(f: *Node) -> bool {
+    o1_reset_state();
+    var ok = false;
+    try {
+        var pp = f->a;
+        while (pp != null) { if (pp->flag == 2) { o1_bail("...rest parameter"); } pp = pp->next; }
+        o1_has_try = 0;
+        o1_scan(f->c);
+        lw_function(f);
+        o1_ir_opt();
+        o1_dce();
+        o1_regalloc();
+        ok = true;
+    } catch (e) { ok = false; }
+    if (!ok) {
+        if (o1_report != 0) { put_err("o1: kept stock code for "); put_err(f->name); put_err(" ("); put_err(o1_fail != null ? o1_fail : "unknown"); put_err(")\n"); }
+        return false;
+    }
+    if (!o1_emit(f)) {
+        if (o1_report != 0) { put_err("o1: kept stock code for "); put_err(f->name); put_err(" (frame too large)\n"); }
+        return false;
+    }
+    if (o1_report != 0) { put_err("o1: optimized "); put_err(f->name); put_err(" ("); put_err_int(n_i); put_err(" IR, "); put_err_int(ra_spills); put_err(" spills)\n"); }
+    return true;
+}
+
+fn gen_function(f: *Node) {
+    if (opt_o1 == 0 || opt_on == 0 || isa != 0) { gen_function_stock(f); return; }
+    // 1. the stock generator type-checks the function and reports its warnings; its code is discarded
+    let sv_len = tx->len; let sv_fix = n_fixups; let sv_lab = n_labels; let sv_bind = last_bind;
+    let sv_rel = m_relocs->len; let sv_calls = n_calls; let sv_fa = n_fa;
+    gen_function_stock(f);
+    tx->len = sv_len; n_fixups = sv_fix; n_labels = sv_lab; last_bind = sv_bind;
+    m_relocs->len = sv_rel; n_calls = sv_calls; n_fa = sv_fa;
+    // 2. regenerate through the IR; keep the stock code when the function is outside the -O1 subset
+    o1_total++;
+    var try_it = true;
+    if (o1_limit >= 0 && o1_total > o1_limit) { try_it = false; }
+    if (o1_only >= 0 && o1_total != o1_only + 1) { try_it = false; }
+    if (try_it && o1_function(f)) { o1_done++; return; }
+    tx->len = sv_len; n_fixups = sv_fix; n_labels = sv_lab; last_bind = sv_bind;
+    m_relocs->len = sv_rel; n_calls = sv_calls; n_fa = sv_fa;
+    let sv_nowarn = diag_nowarn;
+    diag_nowarn = 1;
+    gen_function_stock(f);
+    diag_nowarn = sv_nowarn;
+}
+
+/// -march=native: does this (Linux) host advertise FMA3?  Reads /proc/cpuinfo; elsewhere answers 0.
+fn host_has_fma() -> int {
+#ifdef __WINDOWS__
+    return 0;
+#else
+    let b = read_file("/proc/cpuinfo");
+    if (b == null) { return 0; }
+    var i = 0;
+    while (i + 5 < b->len) {
+        if (b->p[i] == ' ' && b->p[i + 1] == 'f' && b->p[i + 2] == 'm' && b->p[i + 3] == 'a' && (b->p[i + 4] == ' ' || b->p[i + 4] == '\n')) { return 1; }
+        i++;
+    }
+    return 0;
+#endif
+}
+
+fn host_has_avx2() -> int {
+#ifdef __WINDOWS__
+    return 0;
+#else
+    let b = read_file("/proc/cpuinfo");
+    if (b == null) { return 0; }
+    var i = 0;
+    while (i + 6 < b->len) {
+        if (b->p[i] == ' ' && b->p[i + 1] == 'a' && b->p[i + 2] == 'v' && b->p[i + 3] == 'x' && b->p[i + 4] == '2' && (b->p[i + 5] == ' ' || b->p[i + 5] == '\n')) { return 1; }
+        i++;
+    }
+    return 0;
+#endif
+}

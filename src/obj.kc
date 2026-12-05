@@ -1,0 +1,124 @@
+// obj.kc -- the format-neutral module kcs generates code into.   Author: Divyanshu Sinha (MIT License)
+//   text / rodata / data are byte buffers, bss is a size; symbols name offsets in them; relocations describe every
+//   place whose final value depends on where the writer puts the sections.
+import "parse.kc";
+import "x64.kc";
+
+const SEC_TEXT = 1;
+const SEC_RODATA = 2;
+const SEC_DATA = 3;
+const SEC_BSS = 4;
+const SEC_DATALMA = 5;       // where the initial image of .data sits in ROM (bare metal with a separate RAM)
+
+const REL_PC32 = 1;          // 32-bit field = S + addend - P            (rip-relative reference to a section offset)
+const REL_ABS64 = 2;         // 64-bit field = S + addend                (pointer stored in data)
+const REL_EXT_CALL = 3;      // `call rel32` to an undefined symbol      (PLT32 in objects)
+const REL_ABS32 = 5;         // 32-bit field = S + addend                (pointer stored in data on 32-bit targets)
+const REL_EXT_GOT = 4;       // 32-bit rip-relative field of `call [rip+slot]` / `mov rax,[rip+slot]` for an import (GOT slot)
+
+const OUT_EXE = 1;
+const OUT_OBJ = 2;
+const OUT_SO = 3;
+const OUT_FLAT = 4;
+const OUT_PEEXE = 5;
+const OUT_PEDLL = 6;
+const OUT_MACHO = 7;
+const OUT_DYLIB = 8;
+
+struct Reloc { sec: int, off: int, kind: int, tsec: int, toff: int, ext: *Sym, addend: int }
+
+fn abs_reloc_kind() -> int { return wsz == 8 ? REL_ABS64 : REL_ABS32; }
+
+var out_kind: int;
+var m_text: *Buf;
+var m_ro: *Buf;
+var m_data: *Buf;
+var m_bss: int;
+var m_relocs: *Buf;
+var m_syms_head: *Sym;
+var m_syms_tail: *Sym;
+var m_nexts: int;
+var entry_sym: *Sym;
+var strmap: *Map;
+
+fn module_init(kind: int) {
+    out_kind = kind;
+    m_text = buf_new();
+    m_ro = buf_new();
+    m_data = buf_new();
+    m_bss = 0;
+    m_relocs = buf_new();
+    strmap = map_new(65536);
+    tx = m_text;
+}
+
+fn add_reloc(sec: int, off: int, kind: int, tsec: int, toff: int, ext: *Sym, addend: int) {
+    buf_grow(m_relocs, sizeof(Reloc));
+    let r = (m_relocs->p + m_relocs->len) as *Reloc;
+    m_relocs->len = m_relocs->len + sizeof(Reloc);
+    r->sec = sec; r->off = off; r->kind = kind; r->tsec = tsec; r->toff = toff; r->ext = ext; r->addend = addend;
+}
+
+fn reloc_count() -> int { return m_relocs->len / sizeof(Reloc); }
+fn reloc_at(i: int) -> *Reloc { return (m_relocs->p + i * sizeof(Reloc)) as *Reloc; }
+
+fn sym_chain(s: *Sym) {
+    if (m_syms_tail == null) { m_syms_head = s; } else { m_syms_tail->next = s; }
+    m_syms_tail = s;
+}
+
+var ext_list: int[1024];          // addresses of the imported Syms, in import order
+
+fn ext_register(s: *Sym) {
+    if (s->id != 0) { return; }
+    if (m_nexts >= 1024) { die("too many imports"); }
+    ext_list[m_nexts] = s as int;
+    m_nexts++;
+    s->id = m_nexts;                                  // 1-based import index
+}
+
+/// Offset of a NUL-terminated string literal in .rodata (identical literals share one copy).
+fn str_literal(s: *u8, n: int) -> int {
+    let key = intern_n(s, n);
+    let have = map_get(strmap, key) as int;
+    if (have != 0) { return have - 1; }
+    let off = m_ro->len;
+    put_bytes(m_ro, s, n);
+    put8(m_ro, 0);
+    map_put(strmap, key, (off + 1) as *u8);
+    return off;
+}
+
+/// Reserve space for a zero-initialised global in .bss; returns its offset.
+fn bss_alloc(size: int, align: int) -> int {
+    var a = align;
+    if (a < 1) { a = 1; }
+    if (size >= 16 && a < 16) { a = 16; }
+    m_bss = align_up(m_bss, a);
+    let off = m_bss;
+    var sz = size;
+    if (sz < 1) { sz = 1; }
+    m_bss = m_bss + sz;
+    return off;
+}
+
+fn data_alloc(size: int, align: int) -> int {
+    var a = align;
+    if (a < 1) { a = 1; }
+    if (size >= 16 && a < 16) { a = 16; }
+    pad_to(m_data, a);
+    let off = m_data->len;
+    put_zero(m_data, size < 1 ? 1 : size);
+    return off;
+}
+
+/// register an import that the compiler itself needs (entry stubs)
+fn ext_make(name: *u8, lib: *u8) -> *Sym {
+    let s = alloc(sizeof(Sym)) as *Sym;
+    s->kind = S_FUNC; s->name = intern(name); s->is_ext = 1; s->lib = lib;
+    ext_register(s);
+    return s;
+}
+
+var extra_libs: int[32];           // -l libraries: sonames / dylib paths added as dependencies of shared libraries
+var n_extra_libs: int;

@@ -1,0 +1,338 @@
+// o1ra.kc -- -O1: liveness analysis and linear-scan register allocation (LSRA).   Author: Divyanshu Sinha (MIT License)
+//
+// Intervals are the hull of every block a virtual register is live in (computed by backward data-flow over the CFG, so loops
+// extend them correctly). Linear scan assigns registers in order of interval start; the interval with the lowest spill weight
+// (uses weighted by 10^loop depth, divided by length) goes to memory when the pool is exhausted. Values live across a call get
+// callee-saved registers only (xmm registers are all caller-saved, so such float values are spilled). rax, rcx, rdx, r11 and two xmm
+// registers are scratch for spill code and fixed-register instructions (div, shifts, calls) and are never allocated.
+import "o1opt.kc";
+
+var gp_pool: int[16];
+var gp_callee: int[16];
+var n_gp: int;
+var fp_pool: int[16];
+var n_fp: int;
+var fs0: int;                 // xmm scratch registers
+var fs1: int;
+var used_callee: int;         // bit mask of callee-saved registers the function uses
+var callee_list: int[8];
+var n_callee_list: int;
+
+fn ra_setup_abi() {
+    n_gp = 0;
+    // caller-saved first (cheap), callee-saved after
+    gp_pool[0] = R8; gp_pool[1] = R9; gp_pool[2] = R10;
+    n_gp = 3;
+    if (win64 == 0) { gp_pool[3] = RSI; gp_pool[4] = RDI; n_gp = 5; }
+    let first_callee = n_gp;
+    gp_pool[n_gp] = RBX; n_gp++;
+    gp_pool[n_gp] = R12; n_gp++; gp_pool[n_gp] = R13; n_gp++; gp_pool[n_gp] = R14; n_gp++; gp_pool[n_gp] = R15; n_gp++;
+    if (win64 != 0) { gp_pool[n_gp] = RSI; n_gp++; gp_pool[n_gp] = RDI; n_gp++; }
+    for (i in 0..n_gp) { gp_callee[i] = i >= first_callee ? 1 : 0; }
+    n_callee_list = 0;
+    for (i in first_callee..n_gp) { callee_list[n_callee_list] = gp_pool[i]; n_callee_list++; }
+    if (win64 != 0) { n_fp = 4; fs0 = 4; fs1 = 5; } else { n_fp = 14; fs0 = 14; fs1 = 15; }
+    for (i in 0..n_fp) { fp_pool[i] = i; }
+}
+
+// ---- operands of an instruction
+var us: int[8];
+var n_us: int;
+
+fn add_use(v: int) { if (v >= 0) { us[n_us] = v; n_us++; } }
+
+/// fill us[] with the virtual registers instruction `i` reads (call arguments are handled separately)
+fn ins_uses(i: int) {
+    n_us = 0;
+    let op = i_op[i];
+    let f = i_f[i];
+    if (op == I_MOV || op == I_NEG || op == I_NOT || op == I_EXT || op == I_FMOV || op == I_FSQRT || op == I_FNEG || op == I_FABS ||
+        op == I_CVTIF || op == I_CVTFI || op == I_FROUND || op == I_FBITS || op == I_MULH || op == I_RET || op == I_VRED || op == I_THROW) { add_use(i_a[i]); return; }
+    if (op == I_BIN || op == I_MUL || op == I_SHIFT || op == I_SETCC || op == I_BR) { add_use(i_a[i]); if ((f & 1) == 0) { add_use(i_b[i]); } return; }
+    if (op == I_DIV || op == I_FBIN || op == I_FBR || op == I_FSET || op == I_VBIN) { add_use(i_a[i]); add_use(i_b[i]); return; }
+    if (op == I_FMA) { add_use(i_a[i]); add_use(i_b[i]); add_use(i_c[i]); return; }
+    if (op == I_CMOV) { add_use(i_a[i]); if ((f & 1) == 0) { add_use(i_b[i]); } add_use(i_x[i]); add_use(i_c[i]); return; }
+    if (op == I_VSPLAT) { add_use(i_a[i]); return; }
+    if (op == I_VCMP) { add_use(i_a[i]); add_use(i_b[i]); return; }
+    if (op == I_VBLEND) { add_use(i_a[i]); add_use(i_b[i]); add_use(i_x[i]); return; }
+    if (op == I_BINM || op == I_RMW || op == I_RMWI) {
+        if ((f & 6) == 0) { add_use(i_a[i]); }
+        if ((f & 4) == 0) { add_use(i_x[i]); }
+        if (op != I_RMWI) { add_use(i_b[i]); }
+        return;
+    }
+    if (op == I_LEA || op == I_LOAD || op == I_FLOAD || op == I_VLOAD || op == I_STORE || op == I_FSTORE || op == I_VSTORE) {
+        if ((f & 6) == 0) { add_use(i_a[i]); }
+        if ((f & 4) == 0) { add_use(i_x[i]); }
+        if (op == I_STORE || op == I_FSTORE || op == I_VSTORE) { add_use(i_b[i]); }
+        return;
+    }
+}
+
+fn is_branch(op: int) -> bool { return op == I_JMP || op == I_BR || op == I_FBR; }
+
+var blk_of: int[65536];
+var blk_s: int[4096];
+var blk_e: int[4096];
+var n_blk: int;
+var lab_at: int[65536];          // IR label -> instruction index of its I_LABEL
+var succ1: int[4096];
+var succ2: int[4096];
+var bs_use: *int;
+var bs_def: *int;
+var bs_in: *int;
+var bs_out: *int;
+var bs_w: int;                   // words per bit set
+var depth_of: int[65536];
+var cpos: int[65536];
+var n_cpos: int;
+var ra_spills: int;
+
+fn ra_blocks() {
+    for (l in 0..n_lab) { lab_at[l] = -1; }
+    for (i in 0..n_i) { if (i_op[i] == I_LABEL) { lab_at[i_k[i]] = i; } }
+    n_blk = 0;
+    var start = 0;
+    for (i in 0..n_i) {
+        let op = i_op[i];
+        if (op == I_LABEL && i > start) {
+            if (n_blk >= 4000) { o1_bail("too many basic blocks"); }
+            blk_s[n_blk] = start; blk_e[n_blk] = i - 1; n_blk++;
+            start = i;
+        }
+        blk_of[i] = n_blk;
+        if (is_branch(op) || op == I_RET) {
+            if (n_blk >= 4000) { o1_bail("too many basic blocks"); }
+            blk_s[n_blk] = start; blk_e[n_blk] = i; n_blk++;
+            start = i + 1;
+        }
+    }
+    if (start < n_i) { blk_s[n_blk] = start; blk_e[n_blk] = n_i - 1; n_blk++; }
+    for (b in 0..n_blk) {
+        let last = blk_e[b];
+        succ1[b] = -1; succ2[b] = -1;
+        let op = i_op[last];
+        if (op == I_JMP) { succ1[b] = blk_of[lab_at[i_k[last]]]; }
+        else if (op == I_BR || op == I_FBR) { succ1[b] = blk_of[lab_at[i_k[last]]]; if (b + 1 < n_blk) { succ2[b] = b + 1; } }
+        else if (op == I_RET) { }
+        else { if (b + 1 < n_blk) { succ1[b] = b + 1; } }
+    }
+}
+
+fn bs_alloc() -> *int { return alloc(n_blk * bs_w * 8) as *int; }
+fn bs_set(s: *int, b: int, v: int) { s[b * bs_w + (v >> 6)] = s[b * bs_w + (v >> 6)] | (1 << (v & 63)); }
+fn bs_get(s: *int, b: int, v: int) -> bool { return ((s[b * bs_w + (v >> 6)] >> (v & 63)) & 1) != 0; }
+
+fn ext_iv(v: int, p: int) {
+    if (v_start[v] < 0 || p < v_start[v]) { v_start[v] = p; }
+    if (p > v_end[v]) { v_end[v] = p; }
+}
+
+fn is_remat(v: int) -> bool { return v_cls[v] == 0 && v_k[v] != 0 && v_ndef[v] == 1; }
+
+fn ra_liveness() {
+    bs_w = (n_v + 63) / 64;
+    bs_use = bs_alloc(); bs_def = bs_alloc(); bs_in = bs_alloc(); bs_out = bs_alloc();
+    for (v in 0..n_v) { v_start[v] = -1; v_end[v] = -1; v_w[v] = 0; }
+    // loop depth: a backward branch to label L at instruction j makes [L, j] one level deeper
+    for (i in 0..n_i + 2) { depth_of[i] = 0; }
+    for (i in 0..n_i) {
+        if (is_branch(i_op[i])) {
+            let t = lab_at[i_k[i]];
+            if (t <= i) { depth_of[t]++; depth_of[i + 1]--; }
+        }
+    }
+    var run = 0;
+    for (i in 0..n_i) { run = run + depth_of[i]; depth_of[i] = run; }
+    n_cpos = 0;
+    for (b in 0..n_blk) {
+        for (i in blk_s[b]..blk_e[b] + 1) {
+            let op = i_op[i];
+            var wt = 1;
+            var dd = depth_of[i];
+            if (dd > 4) { dd = 4; }
+            for (q in 0..dd) { wt = wt * 10; }
+            if (op == I_CALL) {
+                cpos[n_cpos] = i; n_cpos++;
+                for (q in 0..i_m[i]) {
+                    let v = ca_v[i_k[i] + q];
+                    if (!bs_get(bs_def, b, v)) { bs_set(bs_use, b, v); }
+                    ext_iv(v, i); v_w[v] = v_w[v] + wt;
+                }
+            }
+            ins_uses(i);
+            for (q in 0..n_us) {
+                let v = us[q];
+                if (!bs_get(bs_def, b, v)) { bs_set(bs_use, b, v); }
+                ext_iv(v, i); v_w[v] = v_w[v] + wt;
+            }
+            if (i_d[i] >= 0) {
+                bs_set(bs_def, b, i_d[i]);
+                ext_iv(i_d[i], i); v_w[i_d[i]] = v_w[i_d[i]] + wt;
+            }
+        }
+    }
+    // in = use | (out & ~def); out = union of successors' in
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var b = n_blk - 1;
+        while (b >= 0) {
+            for (w in 0..bs_w) {
+                var o = 0;
+                if (succ1[b] >= 0) { o = o | bs_in[succ1[b] * bs_w + w]; }
+                if (succ2[b] >= 0) { o = o | bs_in[succ2[b] * bs_w + w]; }
+                let nin = bs_use[b * bs_w + w] | (o & ~bs_def[b * bs_w + w]);
+                if (o != bs_out[b * bs_w + w] || nin != bs_in[b * bs_w + w]) { changed = true; }
+                bs_out[b * bs_w + w] = o;
+                bs_in[b * bs_w + w] = nin;
+            }
+            b--;
+        }
+    }
+    for (b in 0..n_blk) {
+        for (w in 0..bs_w) {
+            var x = bs_in[b * bs_w + w];
+            var bit = 0;
+            while (x != 0) {
+                if ((x & 1) != 0) { ext_iv(w * 64 + bit, blk_s[b]); }
+                x = x >>> 1; bit++;
+            }
+            x = bs_out[b * bs_w + w];
+            bit = 0;
+            while (x != 0) {
+                if ((x & 1) != 0) { ext_iv(w * 64 + bit, blk_e[b]); }
+                x = x >>> 1; bit++;
+            }
+        }
+    }
+    for (v in 0..n_v) {
+        v_cross[v] = 0;
+        if (v_start[v] < 0) { continue; }
+        // a call strictly inside (start, end)?
+        var lo = 0;
+        var hi = n_cpos;
+        while (lo < hi) { let mid = (lo + hi) / 2; if (cpos[mid] <= v_start[v]) { lo = mid + 1; } else { hi = mid; } }
+        if (lo < n_cpos && cpos[lo] < v_end[v]) { v_cross[v] = 1; }
+    }
+}
+
+var act: int[256];
+var n_act: int;
+var gp_free: int;          // bit i set: gp_pool[i] is free
+var fp_free: int;
+var v_pidx: int[16384];    // index of the assigned register in its pool
+var by_start: int[16384];
+var cnt_start: int[65538];
+
+fn spill_vreg(v: int) {
+    v_reg[v] = -1;
+    v_pidx[v] = -1;
+    v_slot[v] = -2;                       // spilled; the slot is assigned afterwards
+    ra_spills++;
+}
+
+fn density(v: int) -> int {
+    var len = v_end[v] - v_start[v] + 1;
+    if (len < 1) { len = 1; }
+    return v_w[v] * 64 / len;
+}
+
+fn ra_allocate() {
+    ra_setup_abi();
+    used_callee = 0;
+    ra_spills = 0;
+    // counting sort of the live vregs by interval start
+    for (i in 0..n_i + 2) { cnt_start[i] = 0; }
+    var nlive = 0;
+    for (v in 0..n_v) {
+        v_reg[v] = -1; v_pidx[v] = -1; v_slot[v] = 0;
+        if (v_start[v] < 0 || is_remat(v)) { continue; }
+        cnt_start[v_start[v] + 1]++;
+        nlive++;
+    }
+    for (i in 1..n_i + 2) { cnt_start[i] = cnt_start[i] + cnt_start[i - 1]; }
+    for (v in 0..n_v) {
+        if (v_start[v] < 0 || is_remat(v)) { continue; }
+        by_start[cnt_start[v_start[v]]] = v;
+        cnt_start[v_start[v]]++;
+    }
+    gp_free = (1 << n_gp) - 1;
+    fp_free = (1 << n_fp) - 1;
+    n_act = 0;
+    for (q in 0..nlive) {
+        let v = by_start[q];
+        let cls = v_cls[v];
+        // expire
+        var j = 0;
+        var keep = 0;
+        while (j < n_act) {
+            let a = act[j];
+            if (v_end[a] <= v_start[v]) {
+                if (v_cls[a] == 0) { gp_free = gp_free | (1 << v_pidx[a]); } else { fp_free = fp_free | (1 << v_pidx[a]); }
+            } else { act[keep] = a; keep++; }
+            j++;
+        }
+        n_act = keep;
+        var pick = -1;
+        if (cls == 0) {
+            // hint first
+            let h = v_hint[v];
+            if (h >= 0 && v_pidx[h] >= 0 && v_cls[h] == 0 && ((gp_free >> v_pidx[h]) & 1) != 0 && (v_cross[v] == 0 || gp_callee[v_pidx[h]] != 0)) { pick = v_pidx[h]; }
+            if (pick < 0) {
+                for (r in 0..n_gp) {
+                    if (((gp_free >> r) & 1) == 0) { continue; }
+                    if (v_cross[v] != 0 && gp_callee[r] == 0) { continue; }
+                    pick = r; break;
+                }
+            }
+        } else {
+            if (v_cross[v] == 0) {
+                let h = v_hint[v];
+                if (h >= 0 && v_pidx[h] >= 0 && v_cls[h] == 1 && ((fp_free >> v_pidx[h]) & 1) != 0) { pick = v_pidx[h]; }
+                if (pick < 0) { for (r in 0..n_fp) { if (((fp_free >> r) & 1) != 0) { pick = r; break; } } }
+            }
+        }
+        if (pick >= 0) {
+            v_pidx[v] = pick;
+            if (cls == 0) { gp_free = gp_free & ~(1 << pick); v_reg[v] = gp_pool[pick]; if (gp_callee[pick] != 0) { used_callee = used_callee | (1 << gp_pool[pick]); } }
+            else { fp_free = fp_free & ~(1 << pick); v_reg[v] = fp_pool[pick]; }
+            act[n_act] = v; n_act++;
+            continue;
+        }
+        if (cls == 1 && v_cross[v] != 0) { spill_vreg(v); continue; }
+        // pool exhausted: spill the cheapest of the active intervals and the new one
+        var victim = -1;
+        var vd = density(v);
+        for (j2 in 0..n_act) {
+            let a = act[j2];
+            if (v_cls[a] != cls) { continue; }
+            if (cls == 0 && v_cross[v] != 0 && gp_callee[v_pidx[a]] == 0) { continue; }
+            let da = density(a);
+            if (da < vd) { vd = da; victim = j2; }
+        }
+        if (victim < 0) { spill_vreg(v); continue; }
+        let a = act[victim];
+        let r = v_pidx[a];
+        spill_vreg(a);
+        v_pidx[v] = r;
+        v_reg[v] = cls == 0 ? gp_pool[r] : fp_pool[r];
+        act[victim] = v;
+    }
+    // spill slots (16 bytes for vectors, 8 otherwise)
+    for (v in 0..n_v) {
+        if (v_start[v] >= 0 && v_slot[v] == -2) {
+            let sz = v_vec[v] != 0 ? (opt_avx2 != 0 ? 32 : 16) : 8;
+            fr_cur = fr_max;
+            v_slot[v] = fr_alloc(sz, 8);
+        }
+    }
+}
+
+var v_vec: int[16384];
+
+fn o1_regalloc() {
+    ra_blocks();
+    ra_liveness();
+    ra_allocate();
+}

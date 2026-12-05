@@ -1,0 +1,2671 @@
+// builtins.kc -- the KingCobra built-in functions for programs compiled by kcs.   Author: Divyanshu Sinha (MIT License)
+//
+// kcs has no libc and no std.* modules, so the functions every KingCobra program expects -- print, println, str, len, typeof,
+// int, float, assert, abs, min, max, alloc, free, memcpy, ... -- are provided by this file.  It is compiled into kcs itself
+// and added to a program automatically when the program uses one of the names below (`import "builtins.kc";` does the same
+// explicitly; -ffreestanding / -nostdlib / --target=flat switch the automatic import off).  Only the functions a program
+// really uses reach the output.
+//
+// Two kinds of names live here:
+//   * Names the compiler knows (print println str len typeof int float assert assert_eq and the f-string helpers __fs_*).
+//     They accept any argument types, so the compiler looks at the static type of each argument and calls the matching
+//     `__bi_*` helper below.  Nothing is boxed and nothing is looked up at run time.
+//   * Ordinary functions (abs min max clamp idiv ord chr sqrt error input clock exit alloc free realloc memcpy memmove memset
+//     memcmp align_up align_down is_aligned).  A function with the same name in your own program replaces the built-in one.
+//
+// Linux x86-64 / riscv64: raw system calls.  Windows: msvcrt.dll / kernel32.dll.  macOS: BSD system calls (not run on real hardware).
+// riscv64 bare metal: a 16550-style UART (-DKCS_UART=addr, default 0x10000000) and a static heap (-DKCS_HEAP=bytes, default 64 KiB).
+// Everything private starts with `__bi_` / `__Bi`.
+
+#if defined(__FLAT__) && !defined(__RISCV__) && !defined(__AARCH64__)
+#error "builtins.kc needs an operating system; it cannot be used with --target=flat"
+#endif
+
+// ------------------------------------------------------------------ operating-system layer
+#if defined(__RISCV__) || defined(__AARCH64__)
+#ifdef __LINUX__
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int { return syscall(64, fd, p, n); }
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int { return syscall(63, fd, p, n); }
+fn __bi_sys_exit(code: int) { syscall(94, code); }                       // exit_group
+fn __bi_sys_chunk(n: int) -> int {
+    let p = syscall(222, 0, n, 3, 0x22, -1, 0);                           // mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS)
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+fn __bi_sys_release(p: int, n: int) { syscall(215, p, n); }               // munmap
+fn __bi_sys_clock() -> float {
+    var ts: int[2];
+    syscall(113, 1, &ts[0]);                                              // clock_gettime(CLOCK_MONOTONIC)
+    return (ts[0] as float) + (ts[1] as float) / 1000000000.0;
+}
+fn __bi_sys_exec_chunk(n: int) -> int {
+    let p = syscall(222, 0, n, 7, 0x22, -1, 0);                           // PROT_EXEC as well
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+#else
+// bare metal: the console is a 16550-style UART, the heap is a static array, exit stops the CPU
+#ifndef KCS_UART
+#ifdef __AARCH64__
+#define KCS_UART 0x09000000
+#else
+#define KCS_UART 0x10000000
+#endif
+#endif
+#ifndef KCS_HEAP
+#define KCS_HEAP 65536
+#endif
+#ifndef KCS_HZ
+#define KCS_HZ 10000000
+#endif
+var __bi_heap: u8[KCS_HEAP];
+var __bi_heap_used: int;
+#ifdef __AARCH64__
+// PL011: data register at +0, flag register at +0x18 (bit 5 = transmit FIFO full, bit 4 = receive FIFO empty)
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int {
+    for (i in 0..n) {
+        while ((*((KCS_UART + 0x18) as *u32) & 0x20) != 0) { }
+        *(KCS_UART as *u32) = p[i];
+    }
+    return n;
+}
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int {
+    var k = 0;
+    while (k < n) {
+        if (k > 0 && (*((KCS_UART + 0x18) as *u32) & 0x10) != 0) { break; }
+        while ((*((KCS_UART + 0x18) as *u32) & 0x10) != 0) { }
+        p[k] = *(KCS_UART as *u32);
+        k++;
+        if (p[k - 1] == '\n') { break; }
+    }
+    return k;
+}
+#else
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int {
+    for (i in 0..n) {
+        while ((*((KCS_UART + 5) as *u8) & 0x20) == 0) { }                // transmit holding register empty
+        *(KCS_UART as *u8) = p[i];
+    }
+    return n;
+}
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int {
+    var k = 0;
+    while (k < n) {
+        if (k > 0 && (*((KCS_UART + 5) as *u8) & 1) == 0) { break; }
+        while ((*((KCS_UART + 5) as *u8) & 1) == 0) { }                   // wait for a byte
+        p[k] = *(KCS_UART as *u8);
+        k++;
+        if (p[k - 1] == '\n') { break; }
+    }
+    return k;
+}
+#endif
+fn __bi_sys_exit(code: int) {
+#ifdef KCS_EXIT
+    if (code == 0) { *(KCS_EXIT as *u32) = 0x5555; } else { *(KCS_EXIT as *u32) = ((code & 0xFFFF) << 16) | 0x3333; }   // QEMU virt test finisher
+#endif
+    while (true) { wfi(); }
+}
+fn __bi_sys_chunk(n: int) -> int {
+    let at = (__bi_heap_used + 15) & -16;
+    if (at + n > KCS_HEAP) { return 0; }
+    __bi_heap_used = at + n;
+    return (&__bi_heap[0] as int) + at;
+}
+fn __bi_sys_release(p: int, n: int) { }
+fn __bi_sys_clock() -> float { return (rdtsc() as float) / (KCS_HZ as float); }
+fn __bi_sys_exec_chunk(n: int) -> int { return __bi_sys_chunk(n); }
+#endif
+#else
+#ifdef __WINDOWS__
+extern fn _write(fd: int, buf: *u8, n: int) -> int from "msvcrt.dll";
+extern fn _read(fd: int, buf: *u8, n: int) -> int from "msvcrt.dll";
+extern fn _exit(code: int) from "msvcrt.dll";
+extern fn calloc(n: int, size: int) -> *u8 from "msvcrt.dll";
+extern fn GetTickCount64() -> int from "kernel32.dll";
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int { return _write(fd, p, n); }
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int { return _read(fd, p, n); }
+fn __bi_sys_exit(code: int) { _exit(code); }
+fn __bi_sys_chunk(n: int) -> int { return calloc(1, n) as int; }
+fn __bi_sys_release(p: int, n: int) { }
+fn __bi_sys_clock() -> float { return (GetTickCount64() as float) / 1000.0; }
+extern fn VirtualAlloc(addr: int, size: int, kind: int, prot: int) -> int from "kernel32.dll";
+fn __bi_sys_exec_chunk(n: int) -> int { return VirtualAlloc(0, n, 0x3000, 0x40); }      // MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE
+#else
+#ifdef __MACOS__
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int { return syscall(4, fd, p, n); }
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int { return syscall(3, fd, p, n); }
+fn __bi_sys_exit(code: int) { syscall(1, code); }
+fn __bi_sys_chunk(n: int) -> int {
+    let p = syscall(197, 0, n, 3, 0x1002, -1, 0);                         // mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON)
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+fn __bi_sys_release(p: int, n: int) { syscall(73, p, n); }                // munmap
+fn __bi_sys_clock() -> float {
+    var tv: int[2];
+    syscall(116, &tv[0], 0);                                              // gettimeofday
+    return (tv[0] as float) + (tv[1] as float) / 1000000.0;
+}
+fn __bi_sys_exec_chunk(n: int) -> int {
+    let p = syscall(197, 0, n, 7, 0x1002, -1, 0);                         // mmap(PROT_READ|PROT_WRITE|PROT_EXEC)
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+#else
+fn __bi_sys_write(fd: int, p: *u8, n: int) -> int { return syscall(1, fd, p, n); }
+fn __bi_sys_read(fd: int, p: *u8, n: int) -> int { return syscall(0, fd, p, n); }
+fn __bi_sys_exit(code: int) { syscall(60, code); }
+fn __bi_sys_chunk(n: int) -> int {
+    let p = syscall(9, 0, n, 3, 0x22, -1, 0);                             // mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS)
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+fn __bi_sys_release(p: int, n: int) { syscall(11, p, n); }                // munmap
+fn __bi_sys_clock() -> float {
+    var ts: int[2];
+    syscall(228, 1, &ts[0]);                                              // clock_gettime(CLOCK_MONOTONIC)
+    return (ts[0] as float) + (ts[1] as float) / 1000000000.0;
+}
+fn __bi_sys_exec_chunk(n: int) -> int {
+    let p = syscall(9, 0, n, 7, 0x22, -1, 0);                             // mmap(PROT_READ|PROT_WRITE|PROT_EXEC)
+    if (p < 0 && p > -4096) { return 0; }
+    return p;
+}
+#endif
+#endif
+#endif
+
+// ------------------------------------------------------------------ the heap
+// Size classes of 16 << k bytes with a 16-byte header (word 0: the class, or -(total size) for a block above 1 MB that has its own
+// mapping; word 1: LIVE or FREED, which is how a double free and is_freed() are detected).  Freed blocks wait in a FIFO quarantine
+// (4096 blocks by default, see mem_quarantine) before they go on the per-class free lists, so a stale pointer keeps reading FREED
+// for a while instead of somebody else's data.
+#ifdef __BAREMETAL__
+const __BI_CHUNK = 4096;                                   // a small static heap: grow in small steps, keep a short quarantine
+const __BI_QDEF = 64;
+const __BI_XCHUNK = 512;                                   // closure stubs: 16 per chunk
+#else
+const __BI_CHUNK = 1048576;
+const __BI_QDEF = 4096;
+const __BI_XCHUNK = 65536;
+#endif
+const __BI_LIVE = 0x4B434C4956450001;
+const __BI_FREED = 0x4B43465245450002;
+var __bi_cur: int;
+var __bi_end: int;
+var __bi_fl: int[24];
+var __bi_n_alloc: int;                                     // statistics (mem_stats / mem_report)
+var __bi_n_free: int;
+var __bi_in_use: int;                                      // bytes of live blocks (their capacity)
+var __bi_reserved: int;                                    // bytes obtained from the system
+var __bi_qring: int;                                       // the quarantine: a ring of block addresses (0 = not set up yet)
+var __bi_qcap: int;                                        // the quarantine size + 1 (0 = never set: the default of 4096)
+var __bi_qlen: int;
+var __bi_qhead: int;
+var __bi_qbytes: int;
+
+fn __bi_qc() -> int {
+    if (__bi_qcap == 0) { return __BI_QDEF; }
+    return __bi_qcap - 1;
+}
+
+fn __bi_class(n: int) -> int {
+    var k = 0;
+    var cap = 16;
+    while (cap < n) { cap = cap << 1; k++; }
+    return k;
+}
+
+fn __bi_fail(msg: *u8) {
+    var n = 0;
+    while (msg[n] != 0) { n++; }
+    __bi_sys_write(2, msg, n);
+    __bi_sys_exit(70);
+}
+
+fn __bi_capacity(p: *u8) -> int {
+    let k = *((p - 16) as *int);
+    if (k < 0) { return 0 - k - 16; }
+    return 16 << k;
+}
+
+fn __bi_alloc(n0: int) -> *u8 {
+    var n = n0;
+    if (n < 1) { n = 1; }
+    let k = __bi_class(n);
+    __bi_n_alloc++;
+    if (k > 16) {                                          // large block: its own mapping, header holds -(total size)
+        let total = (n + 16 + 4095) & -4096;
+        let m = __bi_sys_chunk(total);
+        if (m == 0) { __bi_fail("out of memory\n"); }
+        *(m as *int) = 0 - total;
+        *((m + 8) as *int) = __BI_LIVE;
+        __bi_reserved = __bi_reserved + total;
+        __bi_in_use = __bi_in_use + total - 16;
+        return (m + 16) as *u8;
+    }
+    __bi_in_use = __bi_in_use + (16 << k);
+    let head = __bi_fl[k];
+    if (head != 0) {
+        __bi_fl[k] = *(head as *int);
+        let q = head as *u8;
+        for (i in 0..n) { q[i] = 0; }
+        *((q - 8) as *int) = __BI_LIVE;
+        return q;
+    }
+    let need = 16 + (16 << k);
+    if (__bi_cur + need > __bi_end) {
+        var chunk = __BI_CHUNK;
+        if (need > chunk) { chunk = need; }
+        let m = __bi_sys_chunk(chunk);
+        if (m == 0) { __bi_fail("out of memory\n"); }
+        __bi_cur = m;
+        __bi_end = m + chunk;
+        __bi_reserved = __bi_reserved + chunk;
+    }
+    let b = __bi_cur;
+    __bi_cur = __bi_cur + need;
+    *(b as *int) = k;
+    *((b + 8) as *int) = __BI_LIVE;
+    return (b + 16) as *u8;
+}
+
+/// really give a block back: onto its free list, or to the system when it has its own mapping
+fn __bi_recycle(p: *u8) {
+    let h = (p - 16) as *int;
+    let k = *h;
+    if (k < 0) { __bi_sys_release(h as int, 0 - k); return; }
+    *(p as *int) = __bi_fl[k];
+    __bi_fl[k] = p as int;
+}
+
+fn __bi_free(p: *u8) {
+    if (p == null) { return; }
+    let st = *((p - 8) as *int);
+    if (st == __BI_FREED) { __bi_fail("double free\n"); }
+    if (st != __BI_LIVE) { __bi_fail("free of a pointer that alloc did not return\n"); }
+    let cap = __bi_capacity(p);
+    *((p - 8) as *int) = __BI_FREED;
+    __bi_n_free++;
+    __bi_in_use = __bi_in_use - cap;
+    if (__bi_qc() == 0) { __bi_recycle(p); return; }
+    if (__bi_qring == 0) {
+        let m = __bi_sys_chunk(__bi_qc() * 8);
+        if (m == 0) { __bi_recycle(p); return; }
+        __bi_qring = m;
+    }
+    let ring = __bi_qring as *int;
+    if (__bi_qlen == __bi_qc()) {                          // full: the oldest block leaves the quarantine
+        let old = ring[__bi_qhead] as *u8;
+        __bi_qbytes = __bi_qbytes - __bi_capacity(old);
+        __bi_recycle(old);
+        ring[__bi_qhead] = p as int;
+        __bi_qhead = (__bi_qhead + 1) % __bi_qc();
+    } else {
+        ring[(__bi_qhead + __bi_qlen) % __bi_qc()] = p as int;
+        __bi_qlen++;
+    }
+    __bi_qbytes = __bi_qbytes + cap;
+}
+
+fn __bi_copy(d: *u8, s: *u8, n: int) {
+    var i = 0;
+    while (i + 8 <= n) { *((d + i) as *int) = *((s + i) as *int); i = i + 8; }
+    while (i < n) { d[i] = s[i]; i++; }
+}
+
+fn alloc(n: int) -> *void { return __bi_alloc(n); }
+fn free(p: *void) { __bi_free(p as *u8); }
+fn realloc(p: *void, n: int) -> *void {
+    if (p == null) { return __bi_alloc(n); }
+    let old = p as *u8;
+    let cap = __bi_capacity(old);
+    if (n <= cap) { return p; }
+    let q = __bi_alloc(n);
+    __bi_copy(q, old, cap);
+    __bi_free(old);
+    return q;
+}
+
+fn memcpy(dst: *void, src: *void, n: int) -> *void { __bi_copy(dst as *u8, src as *u8, n); return dst; }
+fn memmove(dst: *void, src: *void, n: int) -> *void {
+    let d = dst as *u8;
+    let s = src as *u8;
+    if ((d as int) <= (s as int) || (d as int) >= (s as int) + n) { __bi_copy(d, s, n); return dst; }
+    var i = n;
+    while (i > 0) { i--; d[i] = s[i]; }
+    return dst;
+}
+fn memset(dst: *void, v: int, n: int) -> *void {
+    let d = dst as *u8;
+    for (i in 0..n) { d[i] = v as u8; }
+    return dst;
+}
+fn memcmp(a: *void, b: *void, n: int) -> int {
+    let x = a as *u8;
+    let y = b as *u8;
+    for (i in 0..n) { if (x[i] != y[i]) { return (x[i] as int) - (y[i] as int); } }
+    return 0;
+}
+fn align_up(v: int, a: int) -> int { return (v + a - 1) / a * a; }
+fn align_down(v: int, a: int) -> int { return v / a * a; }
+fn is_aligned(v: int, a: int) -> bool { return v % a == 0; }
+
+// ------------------------------------------------------------------ closures, slices
+// A closure is a pointer to a 32-byte code stub:  mov r10, env ; mov r11, code ; jmp r11.  The captured variables live in the
+// heap block `env`; the lambda reads them from r10 on entry.  Calling the stub through an ordinary function pointer just works.
+// (Stubs are never freed.)
+var __bi_xcur: int;
+var __bi_xend: int;
+
+fn __bi_mkclosure(code: *void, env: *void) -> *void {
+    if (__bi_xcur + 32 > __bi_xend) {
+        let m = __bi_sys_exec_chunk(__BI_XCHUNK);
+        if (m == 0) { __bi_fail("out of memory for closures\n"); }
+        __bi_xcur = m;
+        __bi_xend = m + __BI_XCHUNK;
+    }
+    let s = __bi_xcur as *u8;
+    __bi_xcur = __bi_xcur + 32;
+#ifdef __AARCH64__
+    // ldr x10, #16 ; ldr x11, #20 ; br x11 ; nop ; env ; code   (x10 = the closure environment register)
+    let w = s as *u32;
+    w[0] = 0x5800008A; w[1] = 0x580000AB; w[2] = 0xD61F0160; w[3] = 0xD503201F;
+    *((s + 16) as *int) = env as int; *((s + 24) as *int) = code as int;
+    icache_sync(s);
+    return s;
+#else
+#ifdef __RISCV__
+    // auipc t1,0 ; ld t2,24(t1) ; ld t1,16(t1) ; jalr x0,0(t2) ; env ; code   (t1 = the closure environment register, t2 = scratch)
+    let w = s as *u32;
+    w[0] = 0x00000317; w[3] = 0x00038067;
+    if (sizeof(int) == 8) { w[1] = 0x01833383; w[2] = 0x01033303; *((s + 16) as *int) = env as int; *((s + 24) as *int) = code as int; }
+    else { w[1] = 0x01432383; w[2] = 0x01032303; *((s + 16) as *int) = env as int; *((s + 20) as *int) = code as int; }
+    icache_sync(s);
+    return s;
+#else
+    s[0] = 0x49; s[1] = 0xBA; *((s + 2) as *int) = env as int;            // mov r10, imm64
+    s[10] = 0x49; s[11] = 0xBB; *((s + 12) as *int) = code as int;        // mov r11, imm64
+    s[20] = 0x41; s[21] = 0xFF; s[22] = 0xE3;                              // jmp r11
+    return s;
+#endif
+#endif
+}
+
+/// s[lo..hi] of a string (hi < 0: to the end): a new string
+fn __bi_substr(s: *u8, lo: int, hi0: int) -> *u8 {
+    let n = __bi_strlen(s);
+    var hi = hi0;
+    if (hi < 0) { hi = n; }
+    if (lo < 0 || lo > hi || hi > n) { __bi_fail("slice out of range\n"); }
+    let r = __bi_alloc(hi - lo + 1);
+    __bi_copy(r, s + lo, hi - lo);
+    r[hi - lo] = 0;
+    return r;
+}
+
+/// elements lo..hi of an array of esz-byte elements (limit: the array length, or -1 when unknown): a new heap block
+fn __bi_slice(p: *void, lo: int, hi: int, esz: int, limit: int) -> *void {
+    if (lo < 0 || lo > hi || (limit >= 0 && hi > limit)) { __bi_fail("slice out of range\n"); }
+    let r = __bi_alloc((hi - lo) * esz + 1);
+    __bi_copy(r, (p as *u8) + lo * esz, (hi - lo) * esz);
+    return r;
+}
+
+// ------------------------------------------------------------------ plain functions
+fn abs<T>(x: T) -> T { if (x < 0) { return 0 - x; } return x; }
+fn min<T>(a: T, b: T) -> T { if (b < a) { return b; } return a; }
+fn max<T>(a: T, b: T) -> T { if (b > a) { return b; } return a; }
+fn clamp<T>(x: T, lo: T, hi: T) -> T { if (x < lo) { return lo; } if (x > hi) { return hi; } return x; }
+fn idiv(a: int, b: int) -> int {                         // floor division
+    if (b == 0) { __bi_fail("division by zero\n"); }
+    var q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) { q--; }
+    return q;
+}
+fn sqrt(x: float) -> float { return fsqrt(x); }
+fn error(msg: *u8) -> *u8 { return msg; }                // throw error("text");  catch (e) { ... }
+fn exit(code: int) { __bi_sys_exit(code); }
+fn clock() -> float { return __bi_sys_clock(); }          // seconds from an arbitrary origin
+
+/// the code point of the first character of a UTF-8 string (0 for the empty string)
+fn ord(s: *u8) -> int {
+    let c = s[0] as int;
+    if (c < 0x80) { return c; }
+    if (c >= 0xF0) { return ((c & 7) << 18) | ((s[1] & 63) << 12) | ((s[2] & 63) << 6) | (s[3] & 63); }
+    if (c >= 0xE0) { return ((c & 15) << 12) | ((s[1] & 63) << 6) | (s[2] & 63); }
+    return ((c & 31) << 6) | (s[1] & 63);
+}
+
+/// the one-character UTF-8 string of a code point
+fn chr(cp: int) -> *u8 {
+    let s = __bi_alloc(5);
+    if (cp < 0x80) { s[0] = cp as u8; }
+    else if (cp < 0x800) { s[0] = (0xC0 | (cp >> 6)) as u8; s[1] = (0x80 | (cp & 63)) as u8; }
+    else if (cp < 0x10000) { s[0] = (0xE0 | (cp >> 12)) as u8; s[1] = (0x80 | ((cp >> 6) & 63)) as u8; s[2] = (0x80 | (cp & 63)) as u8; }
+    else { s[0] = (0xF0 | (cp >> 18)) as u8; s[1] = (0x80 | ((cp >> 12) & 63)) as u8; s[2] = (0x80 | ((cp >> 6) & 63)) as u8; s[3] = (0x80 | (cp & 63)) as u8; }
+    return s;
+}
+
+var __bi_ibuf: u8[4096];
+var __bi_ipos: int;
+var __bi_ilen: int;
+
+fn __bi_getc() -> int {
+    if (__bi_ipos >= __bi_ilen) {
+        let n = __bi_sys_read(0, &__bi_ibuf[0], 4096);
+        if (n <= 0) { return -1; }
+        __bi_ilen = n;
+        __bi_ipos = 0;
+    }
+    let c = __bi_ibuf[__bi_ipos] as int;
+    __bi_ipos++;
+    return c;
+}
+
+/// reads one line from standard input (without the newline); null at end of input
+fn input(prompt: *u8 = "") -> *u8 {
+    var pn = 0;
+    while (prompt[pn] != 0) { pn++; }
+    if (pn > 0) { __bi_sys_write(1, prompt, pn); }
+    var cap = 64;
+    var len = 0;
+    var s = __bi_alloc(cap);
+    while (true) {
+        let c = __bi_getc();
+        if (c < 0) { if (len == 0) { __bi_free(s); return null; } break; }
+        if (c == '\n') { break; }
+        if (len + 2 > cap) {
+            let t = __bi_alloc(cap * 2);
+            __bi_copy(t, s, len);
+            __bi_free(s);
+            s = t; cap = cap * 2;
+        }
+        s[len] = c as u8; len++;
+    }
+    if (len > 0 && s[len - 1] == '\r') { len--; }
+    s[len] = 0;
+    return s;
+}
+
+// ------------------------------------------------------------------ text formatting (what print, str and f"..." use)
+struct __BiFmt { p: *u8, len: int, cap: int }
+union __BiBits { d: float, u: u64 }
+
+fn __bi_strlen(s: *u8) -> int {
+    if (s == null) { return 0; }
+    var n = 0;
+    while (s[n] != 0) { n++; }
+    return n;
+}
+
+fn __bi_fnew() -> *__BiFmt {
+    let f = __bi_alloc(sizeof(__BiFmt)) as *__BiFmt;
+    f->cap = 64;
+    f->p = __bi_alloc(64);
+    f->len = 0;
+    return f;
+}
+
+fn __bi_fgrow(f: *__BiFmt, extra: int) {
+    if (f->len + extra + 1 <= f->cap) { return; }
+    var nc = f->cap * 2;
+    while (nc < f->len + extra + 1) { nc = nc * 2; }
+    let q = __bi_alloc(nc);
+    __bi_copy(q, f->p, f->len);
+    __bi_free(f->p);
+    f->p = q;
+    f->cap = nc;
+}
+
+fn __bi_fput(f: *__BiFmt, c: int) {
+    __bi_fgrow(f, 1);
+    f->p[f->len] = c as u8;
+    f->len = f->len + 1;
+}
+
+fn __bi_fbytes(f: *__BiFmt, s: *u8, n: int) -> *__BiFmt {
+    __bi_fgrow(f, n);
+    __bi_copy(f->p + f->len, s, n);
+    f->len = f->len + n;
+    return f;
+}
+
+fn __bi_fstr(f: *__BiFmt, s: *u8) -> *__BiFmt {
+    if (s == null) { return __bi_fbytes(f, "null", 4); }
+    return __bi_fbytes(f, s, __bi_strlen(s));
+}
+
+/// a char buffer `u8[n]`: the text up to the first NUL
+fn __bi_fstrn(f: *__BiFmt, s: *void, n: int) -> *__BiFmt {
+    let p = s as *u8;
+    var m = 0;
+    while (m < n && p[m] != 0) { m++; }
+    return __bi_fbytes(f, p, m);
+}
+
+fn __bi_fuint(f: *__BiFmt, v: u64) -> *__BiFmt {
+    var tmp: u8[24];
+    var i = 23;
+    var u = v;
+    if (u == 0) { i--; tmp[i] = '0'; }
+    while (u != 0) { i--; tmp[i] = ((u % 10) as int + '0') as u8; u = u / 10; }
+    return __bi_fbytes(f, &tmp[i], 23 - i);
+}
+
+fn __bi_fint(f: *__BiFmt, v: int) -> *__BiFmt {
+    if (v < 0) {
+        __bi_fput(f, '-');
+        if (v == -9223372036854775807 - 1) { return __bi_fbytes(f, "9223372036854775808", 19); }
+        return __bi_fuint(f, (0 - v) as u64);
+    }
+    return __bi_fuint(f, v as u64);
+}
+
+fn __bi_fbool(f: *__BiFmt, v: bool) -> *__BiFmt {
+    if (v) { return __bi_fbytes(f, "true", 4); }
+    return __bi_fbytes(f, "false", 5);
+}
+
+fn __bi_fptr(f: *__BiFmt, p: *void) -> *__BiFmt {
+    if (p == null) { return __bi_fbytes(f, "null", 4); }
+    var tmp: u8[20];
+    var i = 19;
+    var u = p as u64;
+    while (u != 0) { i--; tmp[i] = "0123456789abcdef"[(u & 15) as int]; u = u >> 4; }
+    __bi_fbytes(f, "0x", 2);
+    return __bi_fbytes(f, &tmp[i], 19 - i);
+}
+
+fn __bi_p10(e: int) -> float {                           // 10^e for e >= 0
+    var r = 1.0;
+    var b = 10.0;
+    var k = e;
+    while (k > 0) {
+        if ((k & 1) != 0) { r = r * b; }
+        b = b * b;
+        k = k >> 1;
+    }
+    return r;
+}
+
+/// like printf("%g"): six significant digits, trailing zeros removed, exponent form for very large or small values
+fn __bi_fflt(f: *__BiFmt, v0: float) -> *__BiFmt {
+    var bits: __BiBits;
+    bits.d = v0;
+    let ex = ((bits.u >>> 52) & 0x7FF) as int;
+    if (ex == 0x7FF) {
+        if ((bits.u & 0xFFFFFFFFFFFFF) != 0) { return __bi_fbytes(f, "nan", 3); }
+        if ((bits.u >>> 63) != 0) { return __bi_fbytes(f, "-inf", 4); }
+        return __bi_fbytes(f, "inf", 3);
+    }
+    var v = v0;
+    if ((bits.u >>> 63) != 0) { __bi_fput(f, '-'); v = 0.0 - v; }
+    if (v == 0.0) { return __bi_fbytes(f, "0", 1); }
+    var e = 0;
+    var t = v;
+    if (t >= 10.0) {
+        e = 0;
+        while (t >= 1e16) { t = t / 1e16; e = e + 16; }
+        while (t >= 10.0) { t = t / 10.0; e++; }
+    } else {
+        while (t < 1e-16) { t = t * 1e16; e = e - 16; }
+        while (t < 1.0) { t = t * 10.0; e--; }
+    }
+    if (e >= 0) { t = v / __bi_p10(e); }                  // one division or multiplication: no accumulated error
+    else if (e >= -300) { t = v * __bi_p10(0 - e); }
+    else { t = v * 1e300 * __bi_p10(0 - e - 300); }       // subnormals: 10^-e would overflow
+    if (t >= 10.0) { t = t / 10.0; e++; } else if (t < 1.0) { t = t * 10.0; e--; }
+    var d = (t * 100000.0 + 0.5) as int;                 // six digits
+    if (d >= 1000000) { d = 100000; e++; }
+    var dig: u8[8];
+    var q = d;
+    var k = 5;
+    while (k >= 0) { dig[k] = (q % 10 + '0') as u8; q = q / 10; k--; }
+    var nd = 6;
+    while (nd > 1 && dig[nd - 1] == '0') { nd--; }
+    if (e < -4 || e >= 6) {
+        __bi_fput(f, dig[0]);
+        if (nd > 1) { __bi_fput(f, '.'); for (i in 1..nd) { __bi_fput(f, dig[i]); } }
+        __bi_fput(f, 'e');
+        var ae = e;
+        if (e < 0) { __bi_fput(f, '-'); ae = 0 - e; } else { __bi_fput(f, '+'); }
+        if (ae < 10) { __bi_fput(f, '0'); }
+        return __bi_fint(f, ae);
+    }
+    if (e >= 0) {
+        for (i in 0..e + 1) { if (i < nd) { __bi_fput(f, dig[i]); } else { __bi_fput(f, '0'); } }
+        if (nd > e + 1) { __bi_fput(f, '.'); for (i in e + 1..nd) { __bi_fput(f, dig[i]); } }
+        return f;
+    }
+    __bi_fput(f, '0'); __bi_fput(f, '.');
+    for (i in 0..0 - e - 1) { __bi_fput(f, '0'); }
+    for (i in 0..nd) { __bi_fput(f, dig[i]); }
+    return f;
+}
+
+/// `[a, b, c]` for an array of n scalars; kind 0 signed, 1 unsigned, 2 float, 3 f32, 4 bool; esz is the element size in bytes
+fn __bi_farr(f: *__BiFmt, arr: *void, n: int, esz: int, kind: int) -> *__BiFmt {
+    let p = arr as *u8;
+    __bi_fput(f, '[');
+    for (i in 0..n) {
+        if (i > 0) { __bi_fput(f, ','); __bi_fput(f, ' '); }
+        let q = p + i * esz;
+        var iv = 0;
+        if (esz == 1) { if (kind == 0) { iv = *(q as *i8); } else { iv = *q; } }
+        else if (esz == 2) { if (kind == 0) { iv = *(q as *i16); } else { iv = *(q as *u16); } }
+        else if (esz == 4) { if (kind == 0) { iv = *(q as *i32); } else { iv = *(q as *u32); } }
+        else { iv = *(q as *int); }
+        if (kind == 2) { var b2: __BiBits; b2.u = *(q as *u64); __bi_fflt(f, b2.d); }
+        else if (kind == 3) { var fl: f32 = *(q as *f32); __bi_fflt(f, fl); }
+        else if (kind == 4) { __bi_fbool(f, iv != 0); }
+        else if (kind == 1 && esz == 8) { __bi_fuint(f, iv as u64); }
+        else { __bi_fint(f, iv); }
+    }
+    __bi_fput(f, ']');
+    return f;
+}
+
+/// the finished text (NUL-terminated, heap allocated); the formatter is released
+fn __bi_fend(f: *__BiFmt) -> *u8 {
+    f->p[f->len] = 0;
+    let s = f->p;
+    __bi_free(f as *u8);
+    return s;
+}
+
+/// write the text and a newline to standard output with a single system call
+fn __bi_fprint(f: *__BiFmt) {
+    __bi_fput(f, '\n');
+    var off = 0;
+    while (off < f->len) {
+        let n = __bi_sys_write(1, f->p + off, f->len - off);
+        if (n <= 0) { break; }
+        off = off + n;
+    }
+    __bi_free(f->p);
+    __bi_free(f as *u8);
+}
+
+// ------------------------------------------------------------------ parsing: int("42"), float("2.5")
+fn __bi_atoi(s: *u8) -> int {
+    if (s == null) { return 0; }
+    var i = 0;
+    while (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i++; }
+    var neg = false;
+    if (s[i] == '-') { neg = true; i++; } else if (s[i] == '+') { i++; }
+    var v = 0;
+    if (s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+        i = i + 2;
+        while (true) {
+            let c = s[i] as int;
+            var d = -1;
+            if (c >= '0' && c <= '9') { d = c - '0'; }
+            else if (c >= 'a' && c <= 'f') { d = c - 'a' + 10; }
+            else if (c >= 'A' && c <= 'F') { d = c - 'A' + 10; }
+            if (d < 0) { break; }
+            v = v * 16 + d; i++;
+        }
+    } else if (s[i] == '0' && (s[i + 1] == 'b' || s[i + 1] == 'B')) {
+        i = i + 2;
+        while (s[i] == '0' || s[i] == '1') { v = v * 2 + (s[i] - '0'); i++; }
+    } else {
+        while ((s[i] >= '0' && s[i] <= '9') || s[i] == '_') { if (s[i] != '_') { v = v * 10 + (s[i] - '0'); } i++; }
+    }
+    if (neg) { return 0 - v; }
+    return v;
+}
+
+fn __bi_atof(s: *u8) -> float {
+    if (s == null) { return 0.0; }
+    var i = 0;
+    while (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i++; }
+    var neg = false;
+    if (s[i] == '-') { neg = true; i++; } else if (s[i] == '+') { i++; }
+    var v = 0.0;
+    while (s[i] >= '0' && s[i] <= '9') { v = v * 10.0 + ((s[i] - '0') as float); i++; }
+    var scale = 0;
+    if (s[i] == '.') {
+        i++;
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10.0 + ((s[i] - '0') as float); scale--; i++; }
+    }
+    if (s[i] == 'e' || s[i] == 'E') {
+        i++;
+        var eneg = false;
+        if (s[i] == '-') { eneg = true; i++; } else if (s[i] == '+') { i++; }
+        var ev = 0;
+        while (s[i] >= '0' && s[i] <= '9') { ev = ev * 10 + (s[i] - '0'); i++; }
+        if (eneg) { scale = scale - ev; } else { scale = scale + ev; }
+    }
+    if (scale > 0) { v = v * __bi_p10(scale); }
+    else if (scale < 0) { v = v / __bi_p10(0 - scale); }
+    if (neg) { return 0.0 - v; }
+    return v;
+}
+
+// ------------------------------------------------------------------ assertions
+fn __bi_assert_fail(msg: *u8, file: *u8, line: int, detail: *u8) {
+    let f = __bi_fnew();
+    __bi_fstr(f, file); __bi_fput(f, ':'); __bi_fint(f, line); __bi_fstr(f, ": assertion failed");
+    if (msg != null && msg[0] != 0) { __bi_fstr(f, ": "); __bi_fstr(f, msg); }
+    if (detail != null) { __bi_fstr(f, " ("); __bi_fstr(f, detail); __bi_fput(f, ')'); }
+    __bi_fput(f, '\n');
+    __bi_sys_write(2, f->p, f->len);
+    __bi_sys_exit(65);
+}
+
+fn __bi_assert(cond: bool, msg: *u8, file: *u8, line: int) {
+    if (!cond) { __bi_assert_fail(msg, file, line, null); }
+}
+
+fn __bi_asserteq_i(a: int, b: int, msg: *u8, file: *u8, line: int) {
+    if (a == b) { return; }
+    let f = __bi_fnew();
+    __bi_fstr(f, "left = "); __bi_fint(f, a); __bi_fstr(f, ", right = "); __bi_fint(f, b);
+    __bi_assert_fail(msg, file, line, __bi_fend(f));
+}
+
+fn __bi_asserteq_f(a: float, b: float, msg: *u8, file: *u8, line: int) {
+    if (a == b) { return; }
+    let f = __bi_fnew();
+    __bi_fstr(f, "left = "); __bi_fflt(f, a); __bi_fstr(f, ", right = "); __bi_fflt(f, b);
+    __bi_assert_fail(msg, file, line, __bi_fend(f));
+}
+
+fn __bi_asserteq_s(a: *u8, b: *u8, msg: *u8, file: *u8, line: int) {
+    var i = 0;
+    if (a == null || b == null) { if (a == b) { return; } }
+    else {
+        while (a[i] != 0 && a[i] == b[i]) { i++; }
+        if (a[i] == b[i]) { return; }
+    }
+    let f = __bi_fnew();
+    __bi_fstr(f, "left = \""); __bi_fstr(f, a); __bi_fstr(f, "\", right = \""); __bi_fstr(f, b); __bi_fput(f, '"');
+    __bi_assert_fail(msg, file, line, __bi_fend(f));
+}
+
+// ================================================================== the C and B standard library (what the interpreter's clib provides)
+// Strings are NUL-terminated `*u8` (a `null` string reads as ""), as everywhere in kcs.  Functions that C runs in place (strcat, strcpy)
+// return a NEW string, and "index" results are ints (-1 = not found), exactly like the interpreter's versions of these functions.
+
+// ---- constants
+const EOF = -1;
+const EXIT_SUCCESS = 0;
+const EXIT_FAILURE = 1;
+const RAND_MAX = 2147483647;
+const INT_MAX = 2147483647;
+const INT_MIN = -2147483648;
+const INT64_MAX = 9223372036854775807;
+const INT64_MIN = -9223372036854775807 - 1;
+const LLONG_MAX = 9223372036854775807;
+const LLONG_MIN = -9223372036854775807 - 1;
+const UINT32_MAX = 4294967295;
+const CHAR_BIT = 8;
+
+// ---- low level output
+fn __bi_write_all(fd: int, p: *u8, n: int) {
+    var off = 0;
+    while (off < n) {
+        let w = __bi_sys_write(fd, p + off, n - off);
+        if (w <= 0) { break; }
+        off = off + w;
+    }
+}
+
+fn __bi_cstr(s: *u8) -> *u8 { if (s == null) { return ""; } return s; }
+
+/// the UTF-8 bytes of a code point written into out (4 bytes at most); returns how many
+fn __bi_utf8(cp: int, out: *u8) -> int {
+    if (cp < 0x80) { out[0] = cp as u8; return 1; }
+    if (cp < 0x800) { out[0] = (0xC0 | (cp >> 6)) as u8; out[1] = (0x80 | (cp & 63)) as u8; return 2; }
+    if (cp < 0x10000) { out[0] = (0xE0 | (cp >> 12)) as u8; out[1] = (0x80 | ((cp >> 6) & 63)) as u8; out[2] = (0x80 | (cp & 63)) as u8; return 3; }
+    out[0] = (0xF0 | (cp >> 18)) as u8; out[1] = (0x80 | ((cp >> 12) & 63)) as u8; out[2] = (0x80 | ((cp >> 6) & 63)) as u8; out[3] = (0x80 | (cp & 63)) as u8;
+    return 4;
+}
+
+// ---- <stdio.h> and B's output functions
+fn puts(s: *u8) -> int {
+    let n = __bi_strlen(s);
+    let f = __bi_fnew();
+    __bi_fbytes(f, __bi_cstr(s), n);
+    __bi_fput(f, '\n');
+    __bi_write_all(1, f->p, f->len);
+    __bi_free(f->p);
+    __bi_free(f as *u8);
+    return n + 1;
+}
+
+/// a code below 256 and above 127 is written as one raw byte (as in C and B); anything else as UTF-8
+fn putchar(c: int) -> int {
+    if (c < 0 || c > 0x10FFFF) { __bi_fail("putchar(): character code out of range\n"); }
+    var b: u8[4];
+    var n = 1;
+    if (c < 256 && c >= 128) { b[0] = c as u8; } else { n = __bi_utf8(c, &b[0]); }
+    __bi_write_all(1, &b[0], n);
+    return c;
+}
+
+fn getchar() -> int { return __bi_getc(); }
+fn fflush() -> int { return 0; }                          // output is never buffered: every call writes at once
+
+fn __bi_fnum(f: *__BiFmt, v: int, base: int) -> *__BiFmt {
+    var tmp: u8[72];
+    var k = 0;
+    var u: u64 = v as u64;
+    if (v < 0) { u = (0 - v) as u64; }
+    if (u == 0) { tmp[k] = '0'; k++; }
+    while (u != 0) {
+        let d = (u % (base as u64)) as int;
+        if (d < 10) { tmp[k] = ('0' + d) as u8; } else { tmp[k] = ('a' + d - 10) as u8; }
+        k++;
+        u = u / (base as u64);
+    }
+    if (v < 0) { __bi_fput(f, '-'); }
+    while (k > 0) { k--; __bi_fput(f, tmp[k]); }
+    return f;
+}
+
+fn printn(n: int, base: int = 10) {
+    if (base < 2 || base > 36) { __bi_fail("printn(): base must be between 2 and 36\n"); }
+    let f = __bi_fnew();
+    __bi_fnum(f, n, base);
+    __bi_write_all(1, f->p, f->len);
+    __bi_free(f->p);
+    __bi_free(f as *u8);
+}
+fn putnumb(n: int) { printn(n, 10); }
+
+/// itoa(number [, base]) -> a new string
+fn itoa(n: int, base: int = 10) -> *u8 {
+    if (base < 2 || base > 36) { __bi_fail("itoa(): base must be between 2 and 36\n"); }
+    return __bi_fend(__bi_fnum(__bi_fnew(), n, base));
+}
+
+// ---- <string.h>
+fn strlen(s: *u8) -> int { return __bi_strlen(s); }
+
+fn strcmp(a0: *u8, b0: *u8) -> int {
+    let a = __bi_cstr(a0);
+    let b = __bi_cstr(b0);
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    if (a[i] < b[i]) { return -1; }
+    if (a[i] > b[i]) { return 1; }
+    return 0;
+}
+
+fn strncmp(a0: *u8, b0: *u8, n: int) -> int {
+    let a = __bi_cstr(a0);
+    let b = __bi_cstr(b0);
+    var i = 0;
+    while (i < n && a[i] != 0 && a[i] == b[i]) { i++; }
+    if (i >= n) { return 0; }
+    if (a[i] < b[i]) { return -1; }
+    if (a[i] > b[i]) { return 1; }
+    return 0;
+}
+
+fn __bi_lower(c: int) -> int { if (c >= 'A' && c <= 'Z') { return c + 32; } return c; }
+fn __bi_upper(c: int) -> int { if (c >= 'a' && c <= 'z') { return c - 32; } return c; }
+
+fn strcasecmp(a0: *u8, b0: *u8) -> int {
+    let a = __bi_cstr(a0);
+    let b = __bi_cstr(b0);
+    var i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        let x = __bi_lower(a[i]);
+        let y = __bi_lower(b[i]);
+        if (x != y) { if (x < y) { return -1; } return 1; }
+        i++;
+    }
+    if (a[i] == b[i]) { return 0; }
+    if (a[i] == 0) { return -1; }
+    return 1;
+}
+
+/// index of the first / last byte equal to c, or -1.  (c may also be a one-character string)
+fn strchr(s0: *u8, c: int) -> int {
+    let s = __bi_cstr(s0);
+    let want = c & 255;
+    var i = 0;
+    while (s[i] != 0) { if (s[i] == want) { return i; } i++; }
+    return -1;
+}
+fn strrchr(s0: *u8, c: int) -> int {
+    let s = __bi_cstr(s0);
+    let want = c & 255;
+    var i = __bi_strlen(s) - 1;
+    while (i >= 0) { if (s[i] == want) { return i; } i--; }
+    return -1;
+}
+
+/// index of the first occurrence of needle in haystack, or -1 (0 for the empty needle)
+fn strstr(h0: *u8, n0: *u8) -> int {
+    let h = __bi_cstr(h0);
+    let nd = __bi_cstr(n0);
+    let nl = __bi_strlen(nd);
+    if (nl == 0) { return 0; }
+    let hl = __bi_strlen(h);
+    var i = 0;
+    while (i + nl <= hl) {
+        var j = 0;
+        while (j < nl && h[i + j] == nd[j]) { j++; }
+        if (j == nl) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+/// a new string: a followed by b (nothing is modified)
+fn strcat(a0: *u8, b0: *u8) -> *u8 {
+    let a = __bi_cstr(a0);
+    let b = __bi_cstr(b0);
+    let la = __bi_strlen(a);
+    let lb = __bi_strlen(b);
+    let s = __bi_alloc(la + lb + 1);
+    __bi_copy(s, a, la);
+    __bi_copy(s + la, b, lb);
+    s[la + lb] = 0;
+    return s;
+}
+
+/// a heap copy of the string (writable, and the caller's to free)
+fn strdup(s0: *u8) -> *u8 {
+    let s = __bi_cstr(s0);
+    let n = __bi_strlen(s);
+    let d = __bi_alloc(n + 1);
+    __bi_copy(d, s, n);
+    d[n] = 0;
+    return d;
+}
+
+// ---- number parsing: atoi atol strtol (any base, saturating like C) and atof strtod (correctly rounded)
+fn __bi_digit(c: int) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'z') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'Z') { return c - 'A' + 10; }
+    return 99;
+}
+
+fn strtol(s0: *u8, base0: int = 10) -> int {
+    let s = __bi_cstr(s0);
+    var base = base0;
+    if (base != 0 && (base < 2 || base > 36)) { __bi_fail("strtol(): base must be 0 or 2..36\n"); }
+    var i = 0;
+    while (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i++; }
+    var neg = false;
+    if (s[i] == '-') { neg = true; i++; } else if (s[i] == '+') { i++; }
+    if ((base == 0 || base == 16) && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') && __bi_digit(s[i + 2]) < 16) { i = i + 2; base = 16; }
+    else if (base == 0 && s[i] == '0') { base = 8; }
+    else if (base == 0) { base = 10; }
+    var v: u64 = 0;
+    var over = false;
+    let lim = 9223372036854775807 as u64;
+    while (true) {
+        let d = __bi_digit(s[i]);
+        if (d >= base) { break; }
+        if (!over) {
+            let b = base as u64;
+            if (v > (lim + (neg ? 1 : 0) - (d as u64)) / b) { over = true; } else { v = v * b + (d as u64); }
+        }
+        i++;
+    }
+    if (over) { if (neg) { return -9223372036854775807 - 1; } return 9223372036854775807; }
+    if (neg) { return (0 - (v as int)); }
+    return v as int;
+}
+fn atoi(s: *u8) -> int { return strtol(s, 10); }
+fn atol(s: *u8) -> int { return strtol(s, 10); }
+
+// ---- exact decimal -> double (only used when the fast path of strtod does not apply): big integers of 40 limbs of 32 bits
+fn __bi_bz(a: *int) { for (i in 0..40) { a[i] = 0; } }
+fn __bi_bset(a: *int, v: int) { __bi_bz(a); a[0] = v & 0xFFFFFFFF; a[1] = (v >>> 32) & 0xFFFFFFFF; }
+fn __bi_bmul(a: *int, m: int) {
+    var carry = 0;
+    for (i in 0..40) { let t = a[i] * m + carry; a[i] = t & 0xFFFFFFFF; carry = t >>> 32; }
+}
+fn __bi_bbit(a: *int, i: int) -> int {
+    if (i < 0 || i >= 1280) { return 0; }
+    return (a[i / 32] >>> (i % 32)) & 1;
+}
+fn __bi_blen(a: *int) -> int {
+    var i = 1279;
+    while (i >= 0) { if (__bi_bbit(a, i) != 0) { return i + 1; } i--; }
+    return 0;
+}
+fn __bi_bshl(a: *int, n: int) {
+    let limbs = n / 32;
+    let bits = n % 32;
+    var i = 39;
+    while (i >= 0) {
+        var v = 0;
+        let src = i - limbs;
+        if (src >= 0) {
+            v = (a[src] << bits) & 0xFFFFFFFF;
+            if (bits != 0 && src - 1 >= 0) { v = v | (a[src - 1] >>> (32 - bits)); }
+        }
+        a[i] = v;
+        i--;
+    }
+}
+fn __bi_bcmp(a: *int, b: *int) -> int {
+    var i = 39;
+    while (i >= 0) { if (a[i] > b[i]) { return 1; } if (a[i] < b[i]) { return -1; } i--; }
+    return 0;
+}
+fn __bi_bsub(a: *int, b: *int) {
+    var borrow = 0;
+    for (i in 0..40) {
+        var t = a[i] - b[i] - borrow;
+        if (t < 0) { t = t + 4294967296; borrow = 1; } else { borrow = 0; }
+        a[i] = t;
+    }
+}
+fn __bi_bshl1(a: *int, bit: int) {
+    var carry = bit;
+    for (i in 0..40) { let t = (a[i] << 1) | carry; a[i] = t & 0xFFFFFFFF; carry = t >>> 32; }
+}
+fn __bi_blow64(a: *int, shift: int) -> int {
+    var v = 0;
+    for (j in 0..64) { if (__bi_bbit(a, shift + j) != 0) { v = v | (1 << j); } }
+    return v;
+}
+fn __bi_bbelow(a: *int, n: int) -> bool {
+    for (i in 0..n) { if (__bi_bbit(a, i) != 0) { return true; } }
+    return false;
+}
+
+/// (q + sticky fraction) * 2^e2 as IEEE double bits (round to nearest even, subnormals, overflow to infinity)
+fn __bi_fp_pack(q: *int, e2: int, sticky: bool) -> int {
+    let L = __bi_blen(q);
+    if (L == 0) { return 0; }
+    var biased = L - 1 + e2 + 1023;
+    var shift = L - 53;
+    if (biased <= 0) { shift = shift + (1 - biased); }
+    var mant = 0;
+    if (shift <= 0) { mant = __bi_blow64(q, 0) << (0 - shift); }
+    else {
+        if (shift > L + 1) { return 0; }
+        mant = __bi_blow64(q, shift);
+        let half = __bi_bbit(q, shift - 1);
+        let rest = __bi_bbelow(q, shift - 1) || sticky;
+        if (half != 0 && (rest || (mant & 1) != 0)) { mant++; }
+    }
+    if (biased > 0) {
+        if (mant >= (1 << 53)) { mant = mant >> 1; biased++; }
+        if (biased >= 2047) { return 0x7FF0000000000000; }
+        return (biased << 52) | (mant & 0xFFFFFFFFFFFFF);
+    }
+    return mant;
+}
+
+/// m * 10^e10 (0 < m < 2^63) as double bits
+fn __bi_fp_dec(m: int, e10: int) -> int {
+    let n = __bi_alloc(320) as *int;
+    var bits = 0;
+    __bi_bset(n, m);
+    if (e10 >= 0) {
+        if (e10 > 310) { bits = 0x7FF0000000000000; }
+        else {
+            for (i in 0..e10) { __bi_bmul(n, 10); }
+            bits = __bi_fp_pack(n, 0, false);
+        }
+        __bi_free(n as *u8);
+        return bits;
+    }
+    let k = 0 - e10;
+    if (k > 330) { __bi_free(n as *u8); return 0; }
+    let d = __bi_alloc(320) as *int;
+    __bi_bset(d, 1);
+    for (i in 0..k) { __bi_bmul(d, 10); }
+    var s = 64 + (k * 10 + 2) / 3 - __bi_blen(n);
+    if (s < 0) { s = 0; }
+    __bi_bshl(n, s);
+    let q = __bi_alloc(320) as *int;
+    let r = __bi_alloc(320) as *int;
+    __bi_bz(q); __bi_bz(r);
+    var i = 1279;
+    while (i >= 0) {                                       // q = n / d by binary long division
+        __bi_bshl1(r, __bi_bbit(n, i));
+        __bi_bshl1(q, 0);
+        if (__bi_bcmp(r, d) >= 0) { __bi_bsub(r, d); q[0] = q[0] | 1; }
+        i--;
+    }
+    var rem = false;
+    for (j in 0..40) { if (r[j] != 0) { rem = true; } }
+    bits = __bi_fp_pack(q, 0 - s, rem);
+    __bi_free(n as *u8); __bi_free(d as *u8); __bi_free(q as *u8); __bi_free(r as *u8);
+    return bits;
+}
+
+fn __bi_icase(s: *u8, w: *u8) -> bool {                    // does s start with w, ignoring case?
+    var i = 0;
+    while (w[i] != 0) { if (__bi_lower(s[i]) != w[i]) { return false; } i++; }
+    return true;
+}
+
+/// strtod: [space][sign] digits [. digits] [e[sign]digits] | inf | infinity | nan -- correctly rounded
+fn strtod(s0: *u8) -> float {
+    let s = __bi_cstr(s0);
+    var i = 0;
+    while (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i++; }
+    var neg = false;
+    if (s[i] == '-') { neg = true; i++; } else if (s[i] == '+') { i++; }
+    var bits: __BiBits;
+    if (__bi_icase(&s[i], "inf")) { bits.u = 0x7FF0000000000000; }
+    else if (__bi_icase(&s[i], "nan")) { bits.u = 0x7FF8000000000000; }
+    else {
+        var m = 0;                                         // up to 17 significant digits
+        var nd = 0;
+        var e10 = 0;
+        var sticky = false;
+        var seen = false;
+        while (s[i] >= '0' && s[i] <= '9') {
+            seen = true;
+            if (nd < 17) { m = m * 10 + (s[i] - '0'); if (m != 0) { nd++; } }
+            else { e10++; if (s[i] != '0') { sticky = true; } }
+            i++;
+        }
+        if (s[i] == '.') {
+            i++;
+            while (s[i] >= '0' && s[i] <= '9') {
+                seen = true;
+                if (nd < 17) { m = m * 10 + (s[i] - '0'); if (m != 0) { nd++; } e10--; }
+                else if (s[i] != '0') { sticky = true; }
+                i++;
+            }
+        }
+        if (seen && (s[i] == 'e' || s[i] == 'E')) {
+            var j = i + 1;
+            var eneg = false;
+            if (s[j] == '-') { eneg = true; j++; } else if (s[j] == '+') { j++; }
+            if (s[j] >= '0' && s[j] <= '9') {
+                var ev = 0;
+                while (s[j] >= '0' && s[j] <= '9') { if (ev < 100000) { ev = ev * 10 + (s[j] - '0'); } j++; }
+                if (eneg) { e10 = e10 - ev; } else { e10 = e10 + ev; }
+            }
+        }
+        bits.u = 0;
+        if (m != 0) {
+            let mag = e10 + nd;                            // the value is below 10^mag
+            if (mag > 311) { bits.u = 0x7FF0000000000000; }
+            else if (mag < -330) { bits.u = 0; }
+            else if (!sticky && m < 9007199254740992 && e10 >= -22 && e10 <= 22) {     // Clinger's fast path: one correctly rounded operation
+                var d = m as float;
+                if (e10 < 0) { d = d / __bi_p10(0 - e10); } else { d = d * __bi_p10(e10); }
+                bits.d = d;
+            } else {
+                var mm = m;
+                var ee = e10;
+                if (sticky) { mm = mm * 10 + 1; ee = ee - 1; }
+                bits.u = __bi_fp_dec(mm, ee) as u64;
+            }
+        }
+    }
+    if (neg) { bits.u = bits.u | 0x8000000000000000; }
+    return bits.d;
+}
+fn atof(s: *u8) -> float { return strtod(s); }
+
+// ---- <ctype.h> (ASCII only, like the interpreter; a one-character string is accepted where a code is)
+fn __bi_cflags(c: int) -> int {
+    if (c < 0 || c > 127) { return 0; }
+    var f = 0;
+    if (c >= 'A' && c <= 'Z') { f = f | 1; }                  // upper
+    if (c >= 'a' && c <= 'z') { f = f | 2; }                  // lower
+    if (c >= '0' && c <= '9') { f = f | 4; }                  // digit
+    if (c == 32 || (c >= 9 && c <= 13)) { f = f | 8; }        // space
+    if (c < 32 || c == 127) { f = f | 64; }                   // cntrl
+    if (c >= 32 && c <= 126) { f = f | 128; }                 // print
+    if (c >= 33 && c <= 126) { f = f | 256; }                 // graph
+    if (c >= 33 && c <= 126 && (f & 7) == 0) { f = f | 16; }  // punct
+    if ((f & 4) != 0 || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { f = f | 32; }   // xdigit
+    return f;
+}
+fn isupper(c: int) -> bool { return (__bi_cflags(c) & 1) != 0; }
+fn islower(c: int) -> bool { return (__bi_cflags(c) & 2) != 0; }
+fn isdigit(c: int) -> bool { return (__bi_cflags(c) & 4) != 0; }
+fn isspace(c: int) -> bool { return (__bi_cflags(c) & 8) != 0; }
+fn ispunct(c: int) -> bool { return (__bi_cflags(c) & 16) != 0; }
+fn isxdigit(c: int) -> bool { return (__bi_cflags(c) & 32) != 0; }
+fn iscntrl(c: int) -> bool { return (__bi_cflags(c) & 64) != 0; }
+fn isprint(c: int) -> bool { return (__bi_cflags(c) & 128) != 0; }
+fn isgraph(c: int) -> bool { return (__bi_cflags(c) & 256) != 0; }
+fn isalpha(c: int) -> bool { return (__bi_cflags(c) & 3) != 0; }
+fn isalnum(c: int) -> bool { return (__bi_cflags(c) & 7) != 0; }
+fn toupper(c: int) -> int { return __bi_upper(c); }
+fn tolower(c: int) -> int { return __bi_lower(c); }
+
+/// the code of a one-character string (the compiler calls this where a string is passed to is*/str* functions that want a code)
+fn __bi_ch1(s: *u8) -> int {
+    if (s == null || s[0] == 0 || s[1] != 0) { __bi_fail("expected a character code or a one-character string\n"); }
+    return s[0];
+}
+fn __bi_toupper_s(s: *u8) -> *u8 {
+    let r = strdup(s);
+    var i = 0;
+    while (r[i] != 0) { r[i] = __bi_upper(r[i]) as u8; i++; }
+    return r;
+}
+fn __bi_tolower_s(s: *u8) -> *u8 {
+    let r = strdup(s);
+    var i = 0;
+    while (r[i] != 0) { r[i] = __bi_lower(r[i]) as u8; i++; }
+    return r;
+}
+
+// ---- <stdlib.h>: abort, rand, srand, time
+#if defined(__RISCV__) || defined(__AARCH64__)
+#ifdef __LINUX__
+fn __bi_sys_abort() { syscall(129, syscall(172), 6); syscall(94, 134); }       // kill(getpid(), SIGABRT)
+fn __bi_sys_time() -> int {
+    var ts: int[2];
+    syscall(113, 0, &ts[0]);                                              // clock_gettime(CLOCK_REALTIME)
+    return ts[0];
+}
+#else
+fn __bi_sys_abort() { __bi_sys_exit(134); }
+fn __bi_sys_time() -> int { return 0; }                                   // no clock on bare metal
+#endif
+#else
+#ifdef __WINDOWS__
+extern fn GetSystemTimeAsFileTime(ft: *int) from "kernel32.dll";
+fn __bi_sys_abort() { _exit(3); }
+fn __bi_sys_time() -> int {
+    var ft: int[1];
+    GetSystemTimeAsFileTime(&ft[0]);
+    return (ft[0] - 116444736000000000) / 10000000;
+}
+#else
+#ifdef __MACOS__
+fn __bi_sys_abort() { syscall(37, syscall(20), 6); syscall(1, 134); }
+fn __bi_sys_time() -> int {
+    var tv: int[2];
+    syscall(116, &tv[0], 0);
+    return tv[0];
+}
+#else
+fn __bi_sys_abort() { syscall(62, syscall(39), 6); syscall(60, 134); }     // kill(getpid(), SIGABRT)
+fn __bi_sys_time() -> int {
+    var ts: int[2];
+    syscall(228, 0, &ts[0]);                                              // clock_gettime(CLOCK_REALTIME)
+    return ts[0];
+}
+#endif
+#endif
+#endif
+
+fn abort() { __bi_sys_abort(); }
+fn time() -> int { return __bi_sys_time(); }
+
+var __bi_rs: u64;                                          // 0 = not seeded yet: the default seed is 0x853c49e6748fea9b
+/// the same generator as the interpreter's (xorshift64*): the same seed gives the same sequence
+fn srand(seed: int) {
+    __bi_rs = (seed as u64) * 6364136223846793005 + 1442695040888963407;
+    if (__bi_rs == 0) { __bi_rs = 1; }
+}
+fn rand() -> int {
+    if (__bi_rs == 0) { __bi_rs = 0x853c49e6748fea9b; }
+    __bi_rs = __bi_rs ^ (__bi_rs >> 12);
+    __bi_rs = __bi_rs ^ (__bi_rs << 25);
+    __bi_rs = __bi_rs ^ (__bi_rs >> 27);
+    return (((__bi_rs * 2685821657736338717) >> 33) & 0x7FFFFFFF) as int;
+}
+
+// ---- B: char lchar getvec rlsevec, and buffer
+/// the i-th byte of a string (or of any byte buffer)
+fn char(s: *u8, i: int) -> int {
+    if (i < 0) { __bi_fail("char(): negative index\n"); }
+    var k = 0;
+    while (k < i) { if (s[k] == 0) { __bi_fail("char(): index out of bounds\n"); } k++; }
+    return s[i];
+}
+/// store a byte (a string made by strdup/strcat/alloc is writable; a literal is not -- stores into one are undefined)
+fn lchar(s: *u8, i: int, c: int) -> int {
+    if (i < 0) { __bi_fail("lchar(): negative index\n"); }
+    var k = 0;
+    while (k < i) { if (s[k] == 0) { __bi_fail("lchar(): index out of bounds\n"); } k++; }
+    s[i] = c as u8;
+    return c & 255;
+}
+/// a vector of n+1 zeroed words (indices 0..n), as in B
+fn getvec(n: int) -> *int {
+    if (n < 0) { __bi_fail("getvec(): negative size\n"); }
+    return __bi_alloc((n + 1) * 8) as *int;
+}
+fn rlsevec(v: *int) { __bi_free(v as *u8); }
+fn buffer(n: int) -> *u8 { return __bi_alloc(n); }
+/// a heap copy of the text of a string (without the NUL's company: the buffer is exactly strlen bytes plus a spare zero)
+fn buffer_from(s: *u8) -> *u8 { return strdup(s); }
+
+// ---- memory accounting: free_deep is_freed mem_stats mem_report mem_quarantine
+/// the block is raw memory here, so there is nothing inside it that kcs could follow: free_deep is free
+fn free_deep(p: *void) { __bi_free(p as *u8); }
+
+/// true while the block returned by alloc() is freed (it stays true until its quarantine slot is recycled)
+fn is_freed(p: *void) -> bool {
+    if (p == null) { return false; }
+    return *(((p as *u8) - 8) as *int) == __BI_FREED;
+}
+
+struct MemStats {
+    heap_allocs: int, heap_frees: int, heap_bytes_in_use: int, heap_bytes_reserved: int,
+    regions_live: int, region_bytes_live: int, quarantined: int, quarantine_bytes: int
+}
+
+fn mem_stats() -> MemStats {
+    var m: MemStats;
+    m.heap_allocs = __bi_n_alloc;
+    m.heap_frees = __bi_n_free;
+    m.heap_bytes_in_use = __bi_in_use;
+    m.heap_bytes_reserved = __bi_reserved;
+    m.regions_live = __bi_n_alloc - __bi_n_free;
+    m.region_bytes_live = __bi_in_use;
+    m.quarantined = __bi_qlen;
+    m.quarantine_bytes = __bi_qbytes;
+    return m;
+}
+
+/// how many freed blocks are held back before reuse (0 turns the quarantine off); returns the previous setting
+fn mem_quarantine(count: int) -> int {
+    if (count < 0 || count > 16777216) { __bi_fail("mem_quarantine(): count must be between 0 and 16777216\n"); }
+    let old = __bi_qc();
+    if (__bi_qring != 0) {
+        let ring = __bi_qring as *int;
+        for (i in 0..__bi_qlen) { __bi_recycle(ring[(__bi_qhead + i) % old] as *u8); }
+        __bi_sys_release(__bi_qring, old * 8);
+    }
+    __bi_qring = 0; __bi_qlen = 0; __bi_qhead = 0; __bi_qbytes = 0;
+    __bi_qcap = count + 1;
+    return old;
+}
+
+fn mem_report() {
+    let n_alloc = __bi_n_alloc;                            // read first: the report's own buffers are not leaks
+    let n_free = __bi_n_free;
+    let in_use = __bi_in_use;
+    let reserved = __bi_reserved;
+    let qbytes = __bi_qbytes;
+    let f = __bi_fnew();
+    __bi_fstr(f, "kingcobra: memory report\n");
+    let live = n_alloc - n_free;
+    if (live == 0) { __bi_fstr(f, "  no leaked alloc()/buffer() blocks\n"); }
+    else {
+        __bi_fstr(f, "  leaked blocks (allocated, never freed): ");
+        __bi_fint(f, live); __bi_fstr(f, " block(s), "); __bi_fint(f, in_use); __bi_fstr(f, " byte(s)\n");
+    }
+    __bi_fstr(f, "  heap: "); __bi_fint(f, in_use); __bi_fstr(f, " byte(s) in use, "); __bi_fint(f, reserved);
+    __bi_fstr(f, " reserved, "); __bi_fint(f, n_alloc); __bi_fstr(f, " alloc(s), "); __bi_fint(f, n_free);
+    __bi_fstr(f, " free(s) ("); __bi_fint(f, qbytes); __bi_fstr(f, " byte(s) awaiting reuse)\n");
+    __bi_write_all(1, f->p, f->len);
+    __bi_free(f->p);
+    __bi_free(f as *u8);
+}
+
+// ---- <math.h>: pure KingCobra (no libm).  floor ceil round trunc fabs fmod are exact; the others are within 1 ulp of the correctly
+// rounded result (the algorithms of fdlibm; pow, log2, log10, cbrt and hypot use double-double arithmetic).
+fn __bi_u(d: float) -> u64 { var b: __BiBits; b.d = d; return b.u; }
+fn __bi_d(u: u64) -> float { var b: __BiBits; b.u = u; return b.d; }
+fn __bi_hi(d: float) -> int { return (__bi_u(d) >> 32) as int; }                 // the high word (sign, exponent, 20 mantissa bits)
+fn __bi_lo(d: float) -> int { return (__bi_u(d) & 0xFFFFFFFF) as int; }
+fn __bi_mk(hi: int, lo: int) -> float { return __bi_d((((hi & 0xFFFFFFFF) as u64) << 32) | ((lo & 0xFFFFFFFF) as u64)); }
+fn __bi_nan() -> float { return __bi_d(0x7FF8000000000000); }
+fn __bi_inf() -> float { return __bi_d(0x7FF0000000000000); }
+fn __bi_isnan(x: float) -> bool { return x != x; }
+fn __bi_isinf(x: float) -> bool { return (__bi_u(x) & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000; }
+fn __bi_neg(x: float) -> bool { return (__bi_u(x) >> 63) != 0; }
+
+/// 2^n for -1022 <= n <= 1023
+fn __bi_pow2(n: int) -> float { return __bi_d(((n + 1023) as u64) << 52); }
+
+/// x * 2^n with a correctly rounded result (also into the subnormal range)
+fn __bi_scalbn(x0: float, n0: int) -> float {
+    var x = x0;
+    var n = n0;
+    if (n > 1023) {
+        x = x * __bi_pow2(1023); n = n - 1023;
+        if (n > 1023) { x = x * __bi_pow2(1023); n = n - 1023; if (n > 1023) { n = 1023; } }
+    } else if (n < -1022) {
+        x = x * __bi_pow2(-1022) * 4503599627370496.0; n = n + 1022 - 52;       // times 2^-1022 and 2^52 together: 2^-970
+        if (n < -1022) {
+            x = x * __bi_pow2(-1022) * 4503599627370496.0; n = n + 1022 - 52;
+            if (n < -1022) { n = -1022; }
+        }
+    }
+    return x * __bi_pow2(n);
+}
+
+fn trunc(x: float) -> float {
+    let u = __bi_u(x);
+    let e = ((u >> 52) & 0x7FF) as int - 1023;
+    if (e >= 52) { return x; }                              // already integral, infinity or NaN
+    if (e < 0) { return __bi_d(u & 0x8000000000000000); }   // |x| < 1: a signed zero
+    let mask = ((1 as u64) << ((52 - e) as u64)) - 1;
+    return __bi_d(u & ~mask);
+}
+fn floor(x: float) -> float {
+    let t = trunc(x);
+    if (x < 0.0 && t != x) { return t - 1.0; }
+    return t;
+}
+fn ceil(x: float) -> float {
+    let t = trunc(x);
+    if (x > 0.0 && t != x) { return t + 1.0; }
+    return t;
+}
+/// halfway cases away from zero
+fn round(x: float) -> float {
+    let t = trunc(x);
+    var d = x - t;
+    if (d < 0.0) { d = 0.0 - d; }
+    if (d >= 0.5) { if (x < 0.0) { return t - 1.0; } return t + 1.0; }
+    return t;
+}
+
+/// the exact remainder of x / y with the sign of x
+fn fmod(x: float, y: float) -> float {
+    var ux = __bi_u(x);
+    var uy = __bi_u(y);
+    var ex = ((ux >> 52) & 0x7FF) as int;
+    var ey = ((uy >> 52) & 0x7FF) as int;
+    let sx = ux >> 63;
+    if ((uy << 1) == 0 || __bi_isnan(y) || ex == 0x7FF) { return __bi_nan(); }
+    if ((ux << 1) <= (uy << 1)) {
+        if ((ux << 1) == (uy << 1)) { return __bi_d(sx << 63); }
+        return x;
+    }
+    if (ex == 0) { var i = ux << 12; while ((i >> 63) == 0) { ex--; i = i << 1; } ux = ux << ((0 - ex + 1) as u64); }
+    else { ux = (ux & 0xFFFFFFFFFFFFF) | 0x10000000000000; }
+    if (ey == 0) { var i = uy << 12; while ((i >> 63) == 0) { ey--; i = i << 1; } uy = uy << ((0 - ey + 1) as u64); }
+    else { uy = (uy & 0xFFFFFFFFFFFFF) | 0x10000000000000; }
+    while (ex > ey) {
+        let i = ux - uy;
+        if ((i >> 63) == 0) { if (i == 0) { return __bi_d(sx << 63); } ux = i; }
+        ux = ux << 1;
+        ex--;
+    }
+    let i = ux - uy;
+    if ((i >> 63) == 0) { if (i == 0) { return __bi_d(sx << 63); } ux = i; }
+    while ((ux >> 52) == 0) { ux = ux << 1; ex--; }
+    if (ex > 0) { ux = (ux - 0x10000000000000) | ((ex as u64) << 52); }
+    else { ux = ux >> ((0 - ex + 1) as u64); }
+    return __bi_d(ux | (sx << 63));
+}
+
+// ---- double-double arithmetic (results come back in __bi_dh + __bi_dl)
+var __bi_dh: float;
+var __bi_dl: float;
+
+fn __bi_twosum(a: float, b: float) {
+    let s = a + b;
+    let bb = s - a;
+    __bi_dl = (a - (s - bb)) + (b - bb);
+    __bi_dh = s;
+}
+fn __bi_twoprod(a: float, b: float) {
+    let p = a * b;
+    var c = 134217729.0 * a;
+    let ah = c - (c - a);
+    let al = a - ah;
+    c = 134217729.0 * b;
+    let bh = c - (c - b);
+    let bl = b - bh;
+    __bi_dl = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    __bi_dh = p;
+}
+fn __bi_dadd(ah: float, al: float, bh: float, bl: float) {
+    __bi_twosum(ah, bh);
+    let s = __bi_dh;
+    let e = __bi_dl + (al + bl);
+    __bi_twosum(s, e);
+    let s2 = __bi_dh;
+    let e2 = __bi_dl;
+    __bi_dh = s2 + e2;
+    __bi_dl = e2 - (__bi_dh - s2);
+}
+fn __bi_dmul(ah: float, al: float, bh: float, bl: float) {
+    __bi_twoprod(ah, bh);
+    let p = __bi_dh;
+    let e = __bi_dl + (ah * bl + al * bh);
+    __bi_dh = p + e;
+    __bi_dl = e - (__bi_dh - p);
+}
+fn __bi_ddiv(ah: float, al: float, bh: float, bl: float) {
+    let q1 = ah / bh;
+    __bi_dmul(q1, 0.0, bh, bl);
+    __bi_dadd(ah, al, 0.0 - __bi_dh, 0.0 - __bi_dl);
+    let r1h = __bi_dh;
+    let r1l = __bi_dl;
+    let q2 = r1h / bh;
+    __bi_dmul(q2, 0.0, bh, bl);
+    __bi_dadd(r1h, r1l, 0.0 - __bi_dh, 0.0 - __bi_dl);
+    let q3 = __bi_dh / bh;
+    __bi_twosum(q1, q2);
+    let s = __bi_dh;
+    let e = __bi_dl + q3;
+    __bi_twosum(s, e);
+}
+
+fn __bi_shi(x: float) -> int {                              // the high word as a signed 32-bit number
+    let h = __bi_hi(x);
+    if (h >= 0x80000000) { return h - 0x100000000; }
+    return h;
+}
+fn __bi_negzero() -> float { return __bi_d(0x8000000000000000); }
+
+// ---- exp and log (fdlibm)
+fn exp(x0: float) -> float {
+    var x = x0;
+    let hx0 = __bi_hi(x);
+    let sign = (hx0 >> 31) & 1;
+    let hx = hx0 & 0x7FFFFFFF;
+    var hi = 0.0;
+    var lo = 0.0;
+    var k = 0;
+    if (hx >= 0x40862E42) {                                 // |x| >= 709.78
+        if (hx >= 0x7FF00000) {
+            if (__bi_isnan(x)) { return x; }
+            if (sign == 0) { return x; }
+            return 0.0;
+        }
+        if (x > 7.09782712893383973096e+02) { return __bi_inf(); }
+        if (x < -7.45133219101941108420e+02) { return 0.0; }
+    }
+    if (hx > 0x3FD62E42) {                                  // |x| > 0.5 ln2
+        if (hx < 0x3FF0A2B2) {                              // and |x| < 1.5 ln2
+            if (sign == 0) { hi = x - 6.93147180369123816490e-01; lo = 1.90821492927058770002e-10; k = 1; }
+            else { hi = x + 6.93147180369123816490e-01; lo = -1.90821492927058770002e-10; k = -1; }
+        } else {
+            var h = 0.5;
+            if (sign != 0) { h = -0.5; }
+            k = (1.44269504088896338700e+00 * x + h) as int;
+            let t = k as float;
+            hi = x - t * 6.93147180369123816490e-01;
+            lo = t * 1.90821492927058770002e-10;
+        }
+        x = hi - lo;
+    } else if (hx < 0x3E300000) {                           // |x| < 2^-28
+        return 1.0 + x;
+    }
+    let t = x * x;
+    let c = x - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))));
+    if (k == 0) { return 1.0 - ((x * c) / (c - 2.0) - x); }
+    let y = 1.0 - ((lo - (x * c) / (2.0 - c)) - hi);
+    return __bi_scalbn(y, k);
+}
+
+fn log(x0: float) -> float {
+    var x = x0;
+    var hx = __bi_shi(x);
+    let lx = __bi_lo(x);
+    var k = 0;
+    if (hx < 0x00100000) {                                  // x < 2^-1022
+        if (((hx & 0x7FFFFFFF) | lx) == 0) { return 0.0 - __bi_inf(); }
+        if (hx < 0) { return __bi_nan(); }
+        k = k - 54;
+        x = x * 1.80143985094819840000e+16;
+        hx = __bi_shi(x);
+    }
+    if (hx >= 0x7FF00000) { return x + x; }
+    k = k + (hx >> 20) - 1023;
+    hx = hx & 0x000FFFFF;
+    let i = (hx + 0x95F64) & 0x100000;
+    x = __bi_mk(hx | (i ^ 0x3FF00000), __bi_lo(x));
+    k = k + (i >> 20);
+    let f = x - 1.0;
+    let dk = k as float;
+    if ((0x000FFFFF & (2 + hx)) < 3) {                      // |f| < 2^-20
+        if (f == 0.0) {
+            if (k == 0) { return 0.0; }
+            return dk * 6.93147180369123816490e-01 + dk * 1.90821492927058770002e-10;
+        }
+        let R = f * f * (0.5 - 0.33333333333333333 * f);
+        if (k == 0) { return f - R; }
+        return dk * 6.93147180369123816490e-01 - ((R - dk * 1.90821492927058770002e-10) - f);
+    }
+    let s = f / (2.0 + f);
+    let z = s * s;
+    var ii = hx - 0x6147A;
+    let w = z * z;
+    let j = 0x6B851 - hx;
+    let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01));
+    let t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+    ii = ii | j;
+    let R = t2 + t1;
+    if (ii > 0) {
+        let hfsq = 0.5 * f * f;
+        if (k == 0) { return f - (hfsq - s * (hfsq + R)); }
+        return dk * 6.93147180369123816490e-01 - ((hfsq - (s * (hfsq + R) + dk * 1.90821492927058770002e-10)) - f);
+    }
+    if (k == 0) { return f - s * (f - R); }
+    return dk * 6.93147180369123816490e-01 - ((s * (f - R) - dk * 1.90821492927058770002e-10) - f);
+}
+
+// ---- double-double logarithm and exponential: the base of pow, log2 and log10
+/// ln(x) for finite x > 0 as a double-double in __bi_dh + __bi_dl
+fn __bi_dlog(x0: float) {
+    var x = x0;
+    var e = 0;
+    if (((__bi_u(x) >> 52) & 0x7FF) == 0) { x = x * 18014398509481984.0; e = -54; }       // subnormal: scale by 2^54
+    e = e + ((__bi_u(x) >> 52) & 0x7FF) as int - 1023;
+    var m = __bi_d((__bi_u(x) & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000);                   // 1 <= m < 2
+    if (m > 1.4142135623730951) { m = m * 0.5; e++; }
+    __bi_twosum(m, 1.0);
+    let dh = __bi_dh;
+    let dl = __bi_dl;
+    __bi_ddiv(m - 1.0, 0.0, dh, dl);                       // s = (m-1)/(m+1), |s| <= 0.1716
+    let sh = __bi_dh;
+    let sl = __bi_dl;
+    __bi_dmul(sh, sl, sh, sl);
+    let zh = __bi_dh;
+    let zl = __bi_dl;
+    var th = sh;
+    var tl = sl;
+    var uh = sh;                                           // sum of s^(2i+1)/(2i+1)
+    var ul = sl;
+    var i = 3;
+    while (i < 120) {
+        __bi_dmul(th, tl, zh, zl);
+        th = __bi_dh; tl = __bi_dl;
+        __bi_ddiv(th, tl, i as float, 0.0);
+        let qh = __bi_dh;
+        let ql = __bi_dl;
+        __bi_dadd(uh, ul, qh, ql);
+        uh = __bi_dh; ul = __bi_dl;
+        if (fabs(qh) < 1.0e-36 * fabs(uh)) { break; }
+        i = i + 2;
+    }
+    uh = uh * 2.0; ul = ul * 2.0;
+    __bi_dmul(e as float, 0.0, 0.6931471805599453, 2.3190468138462996e-17);
+    __bi_dadd(__bi_dh, __bi_dl, uh, ul);
+}
+
+/// exp(ph + pl) for a double-double argument, rounded once
+fn __bi_dexp(ph: float, pl: float) -> float {
+    let n = floor(ph * 1.4426950408889634 + 0.5) as int;
+    __bi_dmul(n as float, 0.0, 0.6931471805599453, 2.3190468138462996e-17);
+    __bi_dadd(ph, pl, 0.0 - __bi_dh, 0.0 - __bi_dl);
+    let rh = __bi_dh * 0.00390625;                         // r / 2^8, so the series converges fast
+    let rl = __bi_dl * 0.00390625;
+    var ph2 = rh;                                          // p = expm1(r/256) by its Taylor series
+    var pl2 = rl;
+    var th = rh;
+    var tl = rl;
+    for (i in 2..16) {
+        __bi_dmul(th, tl, rh, rl);
+        __bi_ddiv(__bi_dh, __bi_dl, i as float, 0.0);
+        th = __bi_dh; tl = __bi_dl;
+        __bi_dadd(ph2, pl2, th, tl);
+        ph2 = __bi_dh; pl2 = __bi_dl;
+    }
+    for (i in 0..8) {                                      // (1+p)^2 - 1 = 2p + p^2, eight times: expm1(r)
+        __bi_dmul(ph2, pl2, ph2, pl2);
+        let sqh = __bi_dh;
+        let sql = __bi_dl;
+        __bi_dadd(ph2 * 2.0, pl2 * 2.0, sqh, sql);
+        ph2 = __bi_dh; pl2 = __bi_dl;
+    }
+    __bi_dadd(1.0, 0.0, ph2, pl2);
+    return __bi_scalbn(__bi_dh + __bi_dl, n);
+}
+
+/// 1: x is an odd integer, 2: an even integer, 0: not an integer
+fn __bi_intkind(y: float) -> int {
+    if (fabs(y) >= 9007199254740992.0) { return 2; }
+    if (trunc(y) != y) { return 0; }
+    if (fmod(fabs(y), 2.0) == 1.0) { return 1; }
+    return 2;
+}
+
+fn pow(x: float, y: float) -> float {
+    if (y == 0.0 || x == 1.0) { return 1.0; }
+    if (__bi_isnan(x) || __bi_isnan(y)) { return __bi_nan(); }
+    let kind = __bi_intkind(y);
+    if (__bi_isinf(y)) {
+        let ax = fabs(x);
+        if (ax == 1.0) { return 1.0; }
+        if ((ax > 1.0) == (y > 0.0)) { return __bi_inf(); }
+        return 0.0;
+    }
+    if (x == 0.0) {
+        let negz = __bi_neg(x) && kind == 1;
+        if (y < 0.0) { if (negz) { return 0.0 - __bi_inf(); } return __bi_inf(); }
+        if (negz) { return __bi_negzero(); }
+        return 0.0;
+    }
+    if (__bi_isinf(x)) {
+        if (x > 0.0) { if (y > 0.0) { return x; } return 0.0; }
+        if (y > 0.0) { if (kind == 1) { return x; } return __bi_inf(); }
+        if (kind == 1) { return __bi_negzero(); }
+        return 0.0;
+    }
+    var ax = x;
+    var sgn = 1.0;
+    if (x < 0.0) {
+        if (kind == 0) { return __bi_nan(); }
+        if (kind == 1) { sgn = -1.0; }
+        ax = 0.0 - x;
+    }
+    __bi_dlog(ax);
+    __bi_dmul(__bi_dh, __bi_dl, y, 0.0);
+    let ph = __bi_dh;
+    let pl = __bi_dl;
+    if (ph > 710.0) { return sgn * __bi_inf(); }
+    if (ph < -746.0) { return sgn * 0.0; }
+    return sgn * __bi_dexp(ph, pl);
+}
+
+fn log2(x: float) -> float {
+    if (__bi_isnan(x) || x < 0.0) { return __bi_nan(); }
+    if (x == 0.0) { return 0.0 - __bi_inf(); }
+    if (__bi_isinf(x)) { return x; }
+    let u = __bi_u(x);
+    if ((u & 0xFFFFFFFFFFFFF) == 0 && ((u >> 52) & 0x7FF) != 0) { return (((u >> 52) & 0x7FF) as int - 1023) as float; }   // an exact power of two
+    __bi_dlog(x);
+    __bi_ddiv(__bi_dh, __bi_dl, 0.6931471805599453, 2.3190468138462996e-17);
+    return __bi_dh + __bi_dl;
+}
+fn log10(x: float) -> float {
+    if (__bi_isnan(x) || x < 0.0) { return __bi_nan(); }
+    if (x == 0.0) { return 0.0 - __bi_inf(); }
+    if (__bi_isinf(x)) { return x; }
+    __bi_dlog(x);
+    __bi_ddiv(__bi_dh, __bi_dl, 2.302585092994046, -2.1707562233822494e-16);
+    return __bi_dh + __bi_dl;
+}
+
+fn cbrt(x: float) -> float {
+    if (x == 0.0 || __bi_isnan(x) || __bi_isinf(x)) { return x; }
+    var ax = fabs(x);
+    var q = 0;
+    if (((__bi_u(ax) >> 52) & 0x7FF) == 0) { ax = ax * 18014398509481984.0; q = -18; }        // subnormal: times 2^54 (= (2^18)^3)
+    let e = ((__bi_u(ax) >> 52) & 0x7FF) as int - 1022;                                       // ax = m * 2^e with 0.5 <= m < 1
+    var r = e % 3;
+    if (r < 0) { r = r + 3; }
+    q = q + (e - r) / 3;
+    let a = __bi_d((__bi_u(ax) & 0x800FFFFFFFFFFFFF) | 0x3FE0000000000000) * __bi_pow2(r);    // in [0.5, 4)
+    var t = 1.0;
+    for (i in 0..10) { t = (2.0 * t + a / (t * t)) / 3.0; }
+    __bi_twoprod(t, t);                                    // one correction step with the cube evaluated in double-double
+    __bi_dmul(__bi_dh, __bi_dl, t, 0.0);
+    __bi_dadd(a, 0.0, 0.0 - __bi_dh, 0.0 - __bi_dl);
+    t = t + __bi_dh / (3.0 * t * t);
+    var res = __bi_scalbn(t, q);
+    if (x < 0.0) { res = 0.0 - res; }
+    return res;
+}
+
+fn hypot(x: float, y: float) -> float {
+    if (__bi_isinf(x) || __bi_isinf(y)) { return __bi_inf(); }
+    if (__bi_isnan(x) || __bi_isnan(y)) { return __bi_nan(); }
+    var a = fabs(x);
+    var b = fabs(y);
+    if (a < b) { let t = a; a = b; b = t; }
+    if (b == 0.0) { return a; }
+    let k = ((__bi_u(a) >> 52) & 0x7FF) as int - 1023;
+    a = __bi_scalbn(a, 0 - k);
+    b = __bi_scalbn(b, 0 - k);
+    __bi_twoprod(a, a);
+    let ah = __bi_dh;
+    let al = __bi_dl;
+    __bi_twoprod(b, b);
+    __bi_dadd(ah, al, __bi_dh, __bi_dl);
+    let sh = __bi_dh;
+    let sl = __bi_dl;
+    var s = sqrt(sh);
+    __bi_twoprod(s, s);
+    __bi_dadd(sh, sl, 0.0 - __bi_dh, 0.0 - __bi_dl);
+    s = s + __bi_dh / (2.0 * s);
+    return __bi_scalbn(s, k);
+}
+
+// ---- argument reduction for the trigonometric functions: x = n*(pi/2) + (y0 + y1), |y0 + y1| <= pi/4
+// Up to about 1.6e6 this is Cody-Waite with pi/2 split in three parts (fdlibm); above that x is divided by pi/2 with big integers
+// (pi to 1232 bits, computed once by Machin's formula), which is exact for every double.
+fn __bi_hz(a: *int) { for (i in 0..80) { a[i] = 0; } }
+fn __bi_hbit(a: *int, i: int) -> int {
+    if (i < 0 || i >= 2560) { return 0; }
+    return (a[i / 32] >>> (i % 32)) & 1;
+}
+fn __bi_hlen(a: *int) -> int {
+    var i = 79;
+    while (i >= 0) {
+        if (a[i] != 0) { var b = 31; while (((a[i] >>> b) & 1) == 0) { b--; } return i * 32 + b + 1; }
+        i--;
+    }
+    return 0;
+}
+fn __bi_hshl(a: *int, n: int) {
+    let limbs = n / 32;
+    let bits = n % 32;
+    var i = 79;
+    while (i >= 0) {
+        var v = 0;
+        let src = i - limbs;
+        if (src >= 0) {
+            v = (a[src] << bits) & 0xFFFFFFFF;
+            if (bits != 0 && src >= 1) { v = v | (a[src - 1] >>> (32 - bits)); }
+        }
+        a[i] = v;
+        i--;
+    }
+}
+fn __bi_hshl1(a: *int, bit: int) {
+    var carry = bit;
+    for (i in 0..80) { let t = (a[i] << 1) | carry; a[i] = t & 0xFFFFFFFF; carry = t >>> 32; }
+}
+fn __bi_hcmp(a: *int, b: *int) -> int {
+    var i = 79;
+    while (i >= 0) { if (a[i] > b[i]) { return 1; } if (a[i] < b[i]) { return -1; } i--; }
+    return 0;
+}
+fn __bi_hsub(a: *int, b: *int) {
+    var borrow = 0;
+    for (i in 0..80) {
+        var t = a[i] - b[i] - borrow;
+        if (t < 0) { t = t + 4294967296; borrow = 1; } else { borrow = 0; }
+        a[i] = t;
+    }
+}
+fn __bi_hadd(a: *int, b: *int) {
+    var carry = 0;
+    for (i in 0..80) { let t = a[i] + b[i] + carry; a[i] = t & 0xFFFFFFFF; carry = t >>> 32; }
+}
+fn __bi_hmuls(a: *int, m: int) {
+    var carry = 0;
+    for (i in 0..80) { let t = a[i] * m + carry; a[i] = t & 0xFFFFFFFF; carry = t >>> 32; }
+}
+fn __bi_hdivs(a: *int, d: int) -> int {
+    var rem = 0;
+    var i = 79;
+    while (i >= 0) { let cur = (rem << 32) | a[i]; a[i] = cur / d; rem = cur % d; i--; }
+    return rem;
+}
+fn __bi_hclr(a: *int, i: int) { a[i / 32] = a[i / 32] & ~(1 << (i % 32)); }
+fn __bi_hzero(a: *int) -> bool {
+    for (i in 0..80) { if (a[i] != 0) { return false; } }
+    return true;
+}
+
+const __BI_S = 1232;
+var __bi_pio2: int[80];
+var __bi_pio2_ok: int;
+
+/// res = 2^S * atan(1/n)
+fn __bi_atan_inv(res: *int, n: int) {
+    let term = __bi_alloc(640) as *int;
+    let t2 = __bi_alloc(640) as *int;
+    __bi_hz(term); term[0] = 1; __bi_hshl(term, __BI_S);
+    __bi_hdivs(term, n);
+    __bi_hz(res);
+    var k = 0;
+    while (!__bi_hzero(term)) {
+        for (i in 0..80) { t2[i] = term[i]; }
+        __bi_hdivs(t2, 2 * k + 1);
+        if ((k & 1) == 0) { __bi_hadd(res, t2); } else { __bi_hsub(res, t2); }
+        __bi_hdivs(term, n * n);
+        k++;
+    }
+    __bi_free(term as *u8);
+    __bi_free(t2 as *u8);
+}
+
+fn __bi_init_pio2() {
+    let a = __bi_alloc(640) as *int;
+    let b = __bi_alloc(640) as *int;
+    __bi_atan_inv(a, 5);
+    __bi_atan_inv(b, 239);
+    __bi_hmuls(a, 8);                                      // pi/2 = 8 atan(1/5) - 2 atan(1/239)
+    __bi_hmuls(b, 2);
+    __bi_hsub(a, b);
+    for (i in 0..80) { __bi_pio2[i] = a[i]; }
+    __bi_free(a as *u8);
+    __bi_free(b as *u8);
+    __bi_pio2_ok = 1;
+}
+
+var __bi_y0: float;
+var __bi_y1: float;
+
+/// reduction of a huge |x| >= 2^20: returns n mod 4 and sets __bi_y0/__bi_y1
+fn __bi_rem_big(x: float) -> int {
+    if (__bi_pio2_ok == 0) { __bi_init_pio2(); }
+    let ax = fabs(x);
+    let u = __bi_u(ax);
+    let M = ((u & 0xFFFFFFFFFFFFF) | 0x10000000000000) as int;
+    let E = ((u >> 52) & 0x7FF) as int - 1075;
+    let X = __bi_alloc(640) as *int;
+    let R = __bi_alloc(640) as *int;
+    let P = &__bi_pio2[0];
+    __bi_hz(X); X[0] = M & 0xFFFFFFFF; X[1] = (M >>> 32) & 0xFFFFFFFF;
+    __bi_hshl(X, E + __BI_S);
+    __bi_hz(R);
+    var q = 0;
+    var i = __bi_hlen(X) - 1;
+    while (i >= 0) {
+        __bi_hshl1(R, __bi_hbit(X, i));
+        q = (q << 1) & 3;
+        if (__bi_hcmp(R, P) >= 0) { __bi_hsub(R, P); q = q | 1; }
+        i--;
+    }
+    var n = q;
+    __bi_hshl1(R, 0);                                      // 2R > P ?  then use R - P (negative) and the next quadrant
+    var flip = false;
+    if (__bi_hcmp(R, P) > 0) { flip = true; }
+    // undo the doubling by comparing before shifting back: recompute R from the doubled value
+    var half = 0;                                          // R = R / 2
+    var j = 0;
+    while (j < 79) { R[j] = (R[j] >>> 1) | ((R[j + 1] & 1) << 31); j++; }
+    R[79] = R[79] >>> 1;
+    if (flip) { __bi_hz(X); for (j in 0..80) { X[j] = P[j]; } __bi_hsub(X, R); for (j in 0..80) { R[j] = X[j]; } n = (n + 1) & 3; }
+    let L = __bi_hlen(R);
+    var y0 = 0.0;
+    var y1 = 0.0;
+    if (L != 0) {
+        var A = 0;
+        var B = 0;
+        for (k in 0..53) { A = (A << 1) | __bi_hbit(R, L - 1 - k); B = (B << 1) | __bi_hbit(R, L - 54 - k); }
+        let sh = L - 53 - __BI_S;
+        y0 = __bi_scalbn(A as float, sh);
+        y1 = __bi_scalbn(B as float, sh - 53);
+    }
+    if (flip) { y0 = 0.0 - y0; y1 = 0.0 - y1; }
+    if (x < 0.0) { y0 = 0.0 - y0; y1 = 0.0 - y1; n = (4 - n) & 3; }
+    __bi_y0 = y0;
+    __bi_y1 = y1;
+    __bi_free(X as *u8);
+    __bi_free(R as *u8);
+    return n;
+}
+
+/// x finite, |x| > pi/4: n (mod 4 is what matters) with __bi_y0/__bi_y1 set
+fn __bi_rem(x: float) -> int {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix >= 0x413921FB) { return __bi_rem_big(x); }
+    let t0 = fabs(x);
+    let n0 = (t0 * 6.36619772367581382433e-01 + 0.5) as int;
+    let fnn = n0 as float;
+    var r = t0 - fnn * 1.57079632673412561417e+00;
+    var w = fnn * 6.07710050650619224932e-11;
+    let j = ix >> 20;
+    var y0 = r - w;
+    var i = j - ((__bi_hi(y0) >> 20) & 0x7FF);
+    if (i > 16) {
+        let t = r;
+        w = fnn * 6.07710050630396597660e-11;
+        r = t - w;
+        w = fnn * 2.02226624879595063154e-21 - ((t - r) - w);
+        y0 = r - w;
+        i = j - ((__bi_hi(y0) >> 20) & 0x7FF);
+        if (i > 49) {
+            let t2 = r;
+            w = fnn * 2.02226624871116645580e-21;
+            r = t2 - w;
+            w = fnn * 8.47842766036889956997e-32 - ((t2 - r) - w);
+            y0 = r - w;
+        }
+    }
+    let y1 = (r - y0) - w;
+    if (x < 0.0) { __bi_y0 = 0.0 - y0; __bi_y1 = 0.0 - y1; return 0 - n0; }
+    __bi_y0 = y0;
+    __bi_y1 = y1;
+    return n0;
+}
+
+// ---- kernels (fdlibm): sin, cos and tan on [-pi/4, pi/4] with a correction y
+fn __bi_ksin(x: float, y: float, iy: int) -> float {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix < 0x3E400000) { return x; }
+    let z = x * x;
+    let v = z * x;
+    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)));
+    if (iy == 0) { return x + v * (-1.66666666666666324348e-01 + z * r); }
+    return x - ((z * (0.5 * y - v * r) - y) - v * (-1.66666666666666324348e-01));
+}
+fn __bi_kcos(x: float, y: float) -> float {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix < 0x3E400000) { return 1.0; }
+    let z = x * x;
+    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))));
+    if (ix < 0x3FD33333) { return 1.0 - (0.5 * z - (z * r - x * y)); }
+    var qx = 0.28125;
+    if (ix <= 0x3FE90000) { qx = __bi_mk(ix - 0x00200000, 0); }
+    let hz = 0.5 * z - qx;
+    let a = 1.0 - qx;
+    return a - (hz - (z * r - x * y));
+}
+fn __bi_ktan(x0: float, y0: float, iy: int) -> float {
+    var x = x0;
+    var y = y0;
+    let hx = __bi_shi(x);
+    let ix = hx & 0x7FFFFFFF;
+    if (ix < 0x3E300000) {
+        if (iy == 1) { return x; }
+        return -1.0 / x;
+    }
+    if (ix >= 0x3FE59428) {
+        if (hx < 0) { x = 0.0 - x; y = 0.0 - y; }
+        let z0 = 7.85398163397448278999e-01 - x;
+        let w0 = 3.06161699786838301793e-17 - y;
+        x = z0 + w0;
+        y = 0.0;
+    }
+    var z = x * x;
+    var w = z * z;
+    var r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))));
+    var v = z * (5.39682539762260521377e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.59073051863633712884e-05)))));
+    let s = z * x;
+    r = y + z * (s * (r + v) + y);
+    r = r + 3.33333333333334091986e-01 * s;
+    w = x + r;
+    if (ix >= 0x3FE59428) {
+        v = iy as float;
+        var sg = 1.0;
+        if (hx < 0) { sg = -1.0; }
+        return sg * (v - 2.0 * (x - (w * w / (w + v) - r)));
+    }
+    if (iy == 1) { return w; }
+    z = __bi_mk(__bi_hi(w), 0);                            // -1/(x+r) computed accurately
+    v = r - (z - x);
+    let a = -1.0 / w;
+    var t = __bi_mk(__bi_hi(a), 0);
+    let s2 = 1.0 + t * z;
+    return t + a * (s2 + t * v);
+}
+
+fn sin(x: float) -> float {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) { return __bi_ksin(x, 0.0, 0); }
+    if (ix >= 0x7FF00000) { return __bi_nan(); }
+    let n = __bi_rem(x) & 3;
+    let a = __bi_y0;
+    let b = __bi_y1;
+    if (n == 0) { return __bi_ksin(a, b, 1); }
+    if (n == 1) { return __bi_kcos(a, b); }
+    if (n == 2) { return 0.0 - __bi_ksin(a, b, 1); }
+    return 0.0 - __bi_kcos(a, b);
+}
+fn cos(x: float) -> float {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) { return __bi_kcos(x, 0.0); }
+    if (ix >= 0x7FF00000) { return __bi_nan(); }
+    let n = __bi_rem(x) & 3;
+    let a = __bi_y0;
+    let b = __bi_y1;
+    if (n == 0) { return __bi_kcos(a, b); }
+    if (n == 1) { return 0.0 - __bi_ksin(a, b, 1); }
+    if (n == 2) { return 0.0 - __bi_kcos(a, b); }
+    return __bi_ksin(a, b, 1);
+}
+fn tan(x: float) -> float {
+    let ix = __bi_hi(x) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) { return __bi_ktan(x, 0.0, 1); }
+    if (ix >= 0x7FF00000) { return __bi_nan(); }
+    let n = __bi_rem(x);
+    return __bi_ktan(__bi_y0, __bi_y1, 1 - ((n & 1) << 1));
+}
+
+fn atan(x0: float) -> float {
+    var x = x0;
+    let hx = __bi_shi(x);
+    let ix = hx & 0x7FFFFFFF;
+    var id = 0;
+    if (ix >= 0x44100000) {                                 // |x| >= 2^66
+        if (__bi_isnan(x)) { return x; }
+        if (hx > 0) { return 1.57079632679489655800e+00 + 6.12323399573676603587e-17; }
+        return 0.0 - 1.57079632679489655800e+00 - 6.12323399573676603587e-17;
+    }
+    if (ix < 0x3FDC0000) {                                  // |x| < 0.4375
+        if (ix < 0x3E200000) { return x; }
+        id = -1;
+    } else {
+        x = fabs(x);
+        if (ix < 0x3FF30000) {
+            if (ix < 0x3FE60000) { id = 0; x = (2.0 * x - 1.0) / (2.0 + x); }
+            else { id = 1; x = (x - 1.0) / (x + 1.0); }
+        } else if (ix < 0x40038000) { id = 2; x = (x - 1.5) / (1.0 + 1.5 * x); }
+        else { id = 3; x = -1.0 / x; }
+    }
+    let z = x * x;
+    let w = z * z;
+    let s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))));
+    let s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))));
+    if (id < 0) { return x - x * (s1 + s2); }
+    var hi = 4.63647609000806093515e-01;
+    var lo = 2.26987774529616870924e-17;
+    if (id == 1) { hi = 7.85398163397448278999e-01; lo = 3.06161699786838301793e-17; }
+    else if (id == 2) { hi = 9.82793723247329054082e-01; lo = 1.39033110312309984516e-17; }
+    else if (id == 3) { hi = 1.57079632679489655800e+00; lo = 6.12323399573676603587e-17; }
+    let r = hi - ((x * (s1 + s2) - lo) - x);
+    if (hx < 0) { return 0.0 - r; }
+    return r;
+}
+
+fn atan2(y: float, x: float) -> float {
+    if (__bi_isnan(x) || __bi_isnan(y)) { return __bi_nan(); }
+    let pi = 3.1415926535897931160e+00;
+    let pi_lo = 1.2246467991473531772e-16;
+    if (x == 1.0) { return atan(y); }
+    var m = 0;
+    if (__bi_neg(y)) { m = 1; }
+    if (__bi_neg(x)) { m = m + 2; }
+    if (y == 0.0) {
+        if (m == 0 || m == 1) { return y; }
+        if (m == 2) { return pi; }
+        return 0.0 - pi;
+    }
+    if (x == 0.0) { if ((m & 1) != 0) { return 0.0 - pi / 2.0; } return pi / 2.0; }
+    if (__bi_isinf(x)) {
+        if (__bi_isinf(y)) {
+            if (m == 0) { return pi / 4.0; }
+            if (m == 1) { return 0.0 - pi / 4.0; }
+            if (m == 2) { return 3.0 * pi / 4.0; }
+            return -3.0 * pi / 4.0;
+        }
+        if (m == 0) { return 0.0; }
+        if (m == 1) { return __bi_negzero(); }
+        if (m == 2) { return pi; }
+        return 0.0 - pi;
+    }
+    if (__bi_isinf(y)) { if ((m & 1) != 0) { return 0.0 - pi / 2.0; } return pi / 2.0; }
+    let k = (((__bi_u(y) >> 52) & 0x7FF) as int) - (((__bi_u(x) >> 52) & 0x7FF) as int);
+    var z = 0.0;
+    if (k > 60) { z = pi / 2.0 + 0.5 * pi_lo; m = m & 1; }
+    else if (__bi_neg(x) && k < -60) { z = 0.0; }
+    else { z = atan(fabs(y / x)); }
+    if (m == 0) { return z; }
+    if (m == 1) { return 0.0 - z; }
+    if (m == 2) { return pi - (z - pi_lo); }
+    return (z - pi_lo) - pi;
+}
+
+fn asin(x: float) -> float {
+    if (__bi_isnan(x) || fabs(x) > 1.0) { return __bi_nan(); }
+    return atan2(x, sqrt((1.0 - x) * (1.0 + x)));
+}
+fn acos(x: float) -> float {
+    if (__bi_isnan(x) || fabs(x) > 1.0) { return __bi_nan(); }
+    return atan2(sqrt((1.0 - x) * (1.0 + x)), x);
+}
+
+// ================================================================== printf / sprintf / format / eprintf
+// The compiler turns printf("%d %s", a, b) into: p = __bi_pf_new(fmt, "printf"); __bi_pf_i(p, a); __bi_pf_s(p, b); __bi_pf_print(p)
+// (each argument is pushed by its static type), so this engine sees tagged values exactly like the interpreter does.
+// Conversions: d i u x X o b B c s f F e E g G a A p %%, flags - + space # 0, width, .precision, `*` for either, length modifiers ignored.
+// Floating point is formatted from the exact binary value (round half to even, like glibc), so %.20f and %.0f agree with C.
+var __bi_ndig: int;                                        // digits in the buffer of __bi_expand (no trailing zeros)
+var __bi_dp: int;                                          // the value is 0.DIGITS * 10^__bi_dp
+
+/// the exact decimal digits of a finite v > 0 into buf (needs 1500 bytes)
+fn __bi_expand(v: float, buf: *u8) {
+    let u = __bi_u(v) & 0x7FFFFFFFFFFFFFFF;
+    let ex = ((u >> 52) & 0x7FF) as int;
+    var m = (u & 0xFFFFFFFFFFFFF) as int;
+    var e = -1074;
+    if (ex != 0) { m = m | 0x10000000000000; e = ex - 1075; }
+    var nd = 0;
+    let N = __bi_alloc(640) as *int;
+    __bi_hz(N);
+    if (e >= 0) {
+        N[0] = m & 0xFFFFFFFF; N[1] = (m >>> 32) & 0xFFFFFFFF;
+        __bi_hshl(N, e);
+        var chunks: int[40];
+        var c = 0;
+        while (!__bi_hzero(N)) { chunks[c] = __bi_hdivs(N, 1000000000); c++; }
+        var first = true;
+        while (c > 0) {
+            c--;
+            var t: u8[9];
+            var q = chunks[c];
+            var k = 8;
+            while (k >= 0) { t[k] = ('0' + q % 10) as u8; q = q / 10; k--; }
+            var s0 = 0;
+            if (first) { while (s0 < 8 && t[s0] == '0') { s0++; } first = false; }
+            for (k in s0..9) { buf[nd] = t[k]; nd++; }
+        }
+        __bi_dp = nd;
+    } else {
+        let k = 0 - e;
+        var ip = 0;
+        var fv = m;
+        if (k < 53) { ip = m >> k; fv = m & ((1 << k) - 1); }
+        var idg: u8[20];
+        var ni = 0;
+        var q = ip;
+        while (q > 0) { idg[ni] = ('0' + q % 10) as u8; ni++; q = q / 10; }
+        while (ni > 0) { ni--; buf[nd] = idg[ni]; nd++; }
+        let nint = nd;
+        N[0] = fv & 0xFFFFFFFF; N[1] = (fv >>> 32) & 0xFFFFFFFF;
+        while (!__bi_hzero(N)) {
+            __bi_hmuls(N, 10);
+            let d = __bi_hbit(N, k) | (__bi_hbit(N, k + 1) << 1) | (__bi_hbit(N, k + 2) << 2) | (__bi_hbit(N, k + 3) << 3);
+            for (j in 0..4) { __bi_hclr(N, k + j); }
+            buf[nd] = ('0' + d) as u8; nd++;
+        }
+        if (nint > 0) { __bi_dp = nint; }
+        else {
+            var z = 0;
+            while (z < nd && buf[z] == '0') { z++; }
+            for (j in z..nd) { buf[j - z] = buf[j]; }
+            nd = nd - z;
+            __bi_dp = 0 - z;
+        }
+    }
+    __bi_free(N as *u8);
+    while (nd > 0 && buf[nd - 1] == '0') { nd--; }
+    __bi_ndig = nd;
+}
+
+/// keep n significant digits, rounding half to even on the exact value; may increase __bi_dp (999.9 -> 1000)
+fn __bi_round_to(buf: *u8, n: int) {
+    let nd = __bi_ndig;
+    if (n >= nd) { return; }
+    if (n < 0) { __bi_ndig = 0; return; }
+    let nx = buf[n] - '0';
+    var up = false;
+    if (nx > 5) { up = true; }
+    else if (nx == 5) {
+        if (nd > n + 1) { up = true; }
+        else if (n > 0 && ((buf[n - 1] - '0') & 1) != 0) { up = true; }
+    }
+    var cnt = n;
+    if (up) {
+        var i = n - 1;
+        while (i >= 0 && buf[i] == '9') { buf[i] = '0'; i--; }
+        if (i < 0) { buf[0] = '1'; cnt = n; if (n == 0) { cnt = 1; } __bi_dp++; }
+        else { buf[i] = buf[i] + 1; }
+    }
+    while (cnt > 0 && buf[cnt - 1] == '0') { cnt--; }
+    __bi_ndig = cnt;
+}
+
+fn __bi_pad(o: *__BiFmt, ch: int, n: int) { for (i in 0..n) { __bi_fput(o, ch); } }
+
+// ---- the argument list
+struct __BiPf { fmt: *u8, fname: *u8, n: int, kind: int[48], val: int[48], own: int[48] }
+// kinds: 0 signed int, 1 unsigned int, 2 float (bits), 3 string, 4 bool, 5 pointer
+
+fn __bi_pf_new(fmt: *u8, fname: *u8) -> *__BiPf {
+    let p = __bi_alloc(sizeof(__BiPf)) as *__BiPf;
+    p->fmt = __bi_cstr(fmt);
+    p->fname = fname;
+    return p;
+}
+fn __bi_pf_add(p: *__BiPf, k: int, v: int, own: int) -> *__BiPf {
+    if (p->n >= 48) { __bi_fail("printf: too many arguments (48 at most)\n"); }
+    p->kind[p->n] = k; p->val[p->n] = v; p->own[p->n] = own;
+    p->n++;
+    return p;
+}
+fn __bi_pf_i(p: *__BiPf, v: int) -> *__BiPf { return __bi_pf_add(p, 0, v, 0); }
+fn __bi_pf_u(p: *__BiPf, v: u64) -> *__BiPf { return __bi_pf_add(p, 1, v as int, 0); }
+fn __bi_pf_f(p: *__BiPf, v: float) -> *__BiPf { return __bi_pf_add(p, 2, __bi_u(v) as int, 0); }
+fn __bi_pf_s(p: *__BiPf, v: *u8) -> *__BiPf { return __bi_pf_add(p, 3, v as int, 0); }
+fn __bi_pf_ts(p: *__BiPf, v: *u8) -> *__BiPf { return __bi_pf_add(p, 3, v as int, 1); }     // a temporary string the engine frees
+fn __bi_pf_b(p: *__BiPf, v: bool) -> *__BiPf { return __bi_pf_add(p, 4, v ? 1 : 0, 0); }
+fn __bi_pf_p(p: *__BiPf, v: *void) -> *__BiPf { return __bi_pf_add(p, 5, v as int, 0); }
+
+fn __bi_pf_err(p: *__BiPf, msg: *u8) {
+    let f = __bi_fnew();
+    __bi_fstr(f, p->fname); __bi_fstr(f, "(): "); __bi_fstr(f, msg); __bi_fput(f, '\n');
+    __bi_write_all(2, f->p, f->len);
+    __bi_sys_exit(70);
+}
+fn __bi_pf_next(p: *__BiPf, ai: *int) -> int {
+    if (*ai >= p->n) {
+        let f = __bi_fnew();
+        __bi_fstr(f, "the format asks for more arguments than were given ("); __bi_fint(f, p->n); __bi_fput(f, ')');
+        __bi_pf_err(p, __bi_fend(f));
+    }
+    let i = *ai;
+    *ai = i + 1;
+    return i;
+}
+fn __bi_pf_int(p: *__BiPf, i: int) -> int {
+    let k = p->kind[i];
+    if (k == 2) { return __bi_d(p->val[i] as u64) as int; }
+    if (k == 3) {
+        let s = p->val[i] as *u8;
+        if (s != null && s[0] != 0 && s[1] == 0) { return s[0]; }
+        __bi_pf_err(p, "an integer conversion needs a number");
+    }
+    return p->val[i];
+}
+fn __bi_pf_dbl(p: *__BiPf, i: int) -> float {
+    let k = p->kind[i];
+    if (k == 2) { return __bi_d(p->val[i] as u64); }
+    if (k == 1) { return (p->val[i] as u64) as float; }
+    if (k == 3) { __bi_pf_err(p, "a floating-point conversion needs a number"); }
+    return p->val[i] as float;
+}
+
+/// d i u x X o with flags, width and precision
+fn __bi_pf_integer(o: *__BiFmt, conv: int, v: int, left: bool, plus: bool, space: bool, alt: bool, zero: bool, width: int, prec: int) {
+    var tmp: u8[72];
+    var nd = 0;
+    var neg = false;
+    var mag: u64 = v as u64;
+    var base: u64 = 10;
+    if (conv == 'd' || conv == 'i') { if (v < 0) { neg = true; mag = (0 - v) as u64; } }
+    else if (conv == 'x' || conv == 'X') { base = 16; }
+    else if (conv == 'o') { base = 8; }
+    while (mag != 0) {
+        let d = (mag % base) as int;
+        if (d < 10) { tmp[nd] = ('0' + d) as u8; }
+        else if (conv == 'X') { tmp[nd] = ('A' + d - 10) as u8; } else { tmp[nd] = ('a' + d - 10) as u8; }
+        nd++;
+        mag = mag / base;
+    }
+    if (nd == 0) { tmp[0] = '0'; nd = 1; }
+    if (prec == 0 && v == 0) { nd = 0; }
+    var zeros = 0;
+    if (prec > nd) { zeros = prec - nd; }
+    var prefix: u8[4];
+    var np = 0;
+    if (conv == 'd' || conv == 'i') {
+        if (neg) { prefix[np] = '-'; np++; } else if (plus) { prefix[np] = '+'; np++; } else if (space) { prefix[np] = ' '; np++; }
+    }
+    if (alt && (conv == 'x' || conv == 'X') && v != 0) { prefix[np] = '0'; np++; prefix[np] = conv as u8; np++; }
+    if (alt && conv == 'o' && zeros == 0 && (nd == 0 || tmp[nd - 1] != '0')) { zeros = 1; }
+    let total = np + zeros + nd;
+    var pad = 0;
+    if (width > total) { pad = width - total; }
+    if (!left && !(zero && prec < 0)) { __bi_pad(o, ' ', pad); }
+    for (i in 0..np) { __bi_fput(o, prefix[i]); }
+    if (!left && zero && prec < 0) { __bi_pad(o, '0', pad); }
+    __bi_pad(o, '0', zeros);
+    while (nd > 0) { nd--; __bi_fput(o, tmp[nd]); }
+    if (left) { __bi_pad(o, ' ', pad); }
+}
+
+/// f F e E g G a A
+fn __bi_pf_float(o: *__BiFmt, conv: int, v: float, left: bool, plus: bool, space: bool, alt: bool, zero: bool, width: int, prec0: int) {
+    var prec = prec0;
+    let upper = conv == 'F' || conv == 'E' || conv == 'G' || conv == 'A';
+    let lc = upper ? conv + 32 : conv;
+    let u = __bi_u(v);
+    let neg = (u >> 63) != 0;
+    var sign = 0;
+    if (neg) { sign = '-'; } else if (plus) { sign = '+'; } else if (space) { sign = ' '; }
+    let body = __bi_fnew();
+    var finite = true;
+    if (((u >> 52) & 0x7FF) == 0x7FF) {
+        finite = false;
+        if ((u & 0xFFFFFFFFFFFFF) != 0) { __bi_fstr(body, upper ? "NAN" : "nan"); if (!neg) { if (!plus && !space) { sign = 0; } } }
+        else { __bi_fstr(body, upper ? "INF" : "inf"); }
+    } else if (lc == 'a') {
+        let ex = ((u >> 52) & 0x7FF) as int;
+        var mant = u & 0xFFFFFFFFFFFFF;
+        var e2 = ex - 1023;
+        var lead = 1;
+        if (ex == 0) { lead = 0; e2 = (mant == 0) ? 0 : -1022; }
+        __bi_fput(body, '0'); __bi_fput(body, upper ? 'X' : 'x'); __bi_fput(body, '0' + lead);
+        var digs: u8[13];
+        for (i in 0..13) { let d = ((mant >> ((12 - i) * 4) as u64) & 15) as int; if (d < 10) { digs[i] = ('0' + d) as u8; } else { digs[i] = ((upper ? 'A' : 'a') + d - 10) as u8; } }
+        var nh = 13;
+        if (prec < 0) { while (nh > 0 && digs[nh - 1] == '0') { nh--; } } else if (prec < 13) { nh = prec; }
+        if (nh > 0 || alt || prec > 13) { __bi_fput(body, '.'); }
+        for (i in 0..nh) { __bi_fput(body, digs[i]); }
+        if (prec > 13) { __bi_pad(body, '0', prec - 13); }
+        __bi_fput(body, upper ? 'P' : 'p');
+        __bi_fput(body, e2 < 0 ? '-' : '+');
+        __bi_fint(body, e2 < 0 ? 0 - e2 : e2);
+    } else {
+        let buf = __bi_alloc(1600);
+        var zeroval = (u & 0x7FFFFFFFFFFFFFFF) == 0;
+        if (zeroval) { __bi_ndig = 0; __bi_dp = 1; } else { __bi_expand(fabs(v), buf); }
+        if (prec < 0) { prec = 6; }
+        var style = lc;
+        var strip = false;
+        if (lc == 'g') {
+            if (prec == 0) { prec = 1; }
+            if (!zeroval) { __bi_round_to(buf, prec); }
+            var x = 0;
+            if (__bi_ndig > 0) { x = __bi_dp - 1; }
+            if (x >= -4 && x < prec) { style = 'f'; prec = prec - 1 - x; } else { style = 'e'; prec = prec - 1; }
+            strip = !alt;
+        }
+        if (style == 'f') {
+            if (lc != 'g' && !zeroval) { __bi_round_to(buf, __bi_dp + prec); }
+            let nd = __bi_ndig;
+            let dp = __bi_dp;
+            if (nd == 0 || dp <= 0) { __bi_fput(body, '0'); }
+            else { for (i in 0..dp) { if (i < nd) { __bi_fput(body, buf[i]); } else { __bi_fput(body, '0'); } } }
+            var nf = prec;
+            if (strip) { nf = nd - dp; if (nf < 0) { nf = 0; } if (nf > prec) { nf = prec; } }
+            if (nf > 0 || alt) { __bi_fput(body, '.'); }
+            for (i in 0..nf) {
+                let idx = dp + i;
+                if (idx < 0 || idx >= nd) { __bi_fput(body, '0'); } else { __bi_fput(body, buf[idx]); }
+            }
+        } else {
+            if (lc != 'g' && !zeroval) { __bi_round_to(buf, prec + 1); }
+            let nd = __bi_ndig;
+            var x = 0;
+            if (nd > 0) { x = __bi_dp - 1; }
+            if (nd == 0) { __bi_fput(body, '0'); } else { __bi_fput(body, buf[0]); }
+            var nf = prec;
+            if (strip) { nf = nd - 1; if (nf < 0) { nf = 0; } if (nf > prec) { nf = prec; } }
+            if (nf > 0 || alt) { __bi_fput(body, '.'); }
+            for (i in 1..nf + 1) { if (i < nd) { __bi_fput(body, buf[i]); } else { __bi_fput(body, '0'); } }
+            __bi_fput(body, upper ? 'E' : 'e');
+            __bi_fput(body, x < 0 ? '-' : '+');
+            let ax = x < 0 ? 0 - x : x;
+            if (ax < 10) { __bi_fput(body, '0'); }
+            __bi_fint(body, ax);
+        }
+        __bi_free(buf);
+    }
+    var total = body->len;
+    if (sign != 0) { total++; }
+    var padn = 0;
+    if (width > total) { padn = width - total; }
+    if (!left && !(zero && finite)) { __bi_pad(o, ' ', padn); }
+    if (sign != 0) { __bi_fput(o, sign); }
+    if (!left && zero && finite) {
+        if (lc == 'a') { __bi_fput(o, body->p[0]); __bi_fput(o, body->p[1]); __bi_pad(o, '0', padn); __bi_fbytes(o, body->p + 2, body->len - 2); }
+        else { __bi_pad(o, '0', padn); __bi_fbytes(o, body->p, body->len); }
+    } else { __bi_fbytes(o, body->p, body->len); }
+    if (left) { __bi_pad(o, ' ', padn); }
+    __bi_free(body->p);
+    __bi_free(body as *u8);
+}
+
+/// run the format; the argument block and its temporaries are released; the result is a heap string (its length in __bi_pf_len)
+var __bi_pf_len: int;
+fn __bi_pf_run(p: *__BiPf) -> *u8 {
+    let o = __bi_fnew();
+    let fmt = p->fmt;
+    var ai = 0;
+    var i = 0;
+    while (fmt[i] != 0) {
+        if (fmt[i] != '%') { __bi_fput(o, fmt[i]); i++; continue; }
+        i++;
+        if (fmt[i] == 0) { __bi_pf_err(p, "format string ends with a lone '%'"); }
+        if (fmt[i] == '%') { __bi_fput(o, '%'); i++; continue; }
+        var left = false; var plus = false; var space = false; var alt = false; var zero = false;
+        while (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' || fmt[i] == '0') {
+            if (fmt[i] == '-') { left = true; } else if (fmt[i] == '+') { plus = true; } else if (fmt[i] == ' ') { space = true; }
+            else if (fmt[i] == '#') { alt = true; } else { zero = true; }
+            i++;
+        }
+        var width = -1;
+        var prec = -1;
+        if (fmt[i] == '*') {
+            width = __bi_pf_int(p, __bi_pf_next(p, &ai)); i++;
+            if (width < 0) { left = true; width = 0 - width; }
+        } else if (fmt[i] >= '0' && fmt[i] <= '9') {
+            width = 0;
+            while (fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i] - '0'); i++; if (width > 100000) { __bi_pf_err(p, "field width too large"); } }
+        }
+        if (fmt[i] == '.') {
+            i++;
+            prec = 0;
+            if (fmt[i] == '*') { prec = __bi_pf_int(p, __bi_pf_next(p, &ai)); i++; if (prec < 0) { prec = -1; } }
+            else { while (fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt[i] - '0'); i++; if (prec > 100000) { __bi_pf_err(p, "precision too large"); } } }
+        }
+        while (fmt[i] == 'h' || fmt[i] == 'l' || fmt[i] == 'L' || fmt[i] == 'q' || fmt[i] == 'j' || fmt[i] == 'z' || fmt[i] == 't') { i++; }
+        if (fmt[i] == 0) { __bi_pf_err(p, "incomplete format conversion"); }
+        let conv = fmt[i] as int;
+        i++;
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            __bi_pf_integer(o, conv, __bi_pf_int(p, __bi_pf_next(p, &ai)), left, plus, space, alt, zero, width, prec);
+        } else if (conv == 'b' || conv == 'B') {
+            var v: u64 = __bi_pf_int(p, __bi_pf_next(p, &ai)) as u64;
+            var dig: u8[72];
+            var nd = 0;
+            if (v == 0) { dig[nd] = '0'; nd++; }
+            while (v != 0) { dig[nd] = ('0' + (v & 1) as int) as u8; nd++; v = v >> 1; }
+            var zeros = 0;
+            if (prec > nd) { zeros = prec - nd; }
+            var total = nd + zeros;
+            if (alt) { total = total + 2; }
+            var pad = 0;
+            if (width > total) { pad = width - total; }
+            if (!left && !(zero && prec < 0)) { __bi_pad(o, ' ', pad); }
+            if (alt) { __bi_fput(o, '0'); __bi_fput(o, conv); }
+            if (!left && zero && prec < 0) { __bi_pad(o, '0', pad); }
+            __bi_pad(o, '0', zeros);
+            while (nd > 0) { nd--; __bi_fput(o, dig[nd]); }
+            if (left) { __bi_pad(o, ' ', pad); }
+        } else if (conv == 'c') {
+            let v = __bi_pf_int(p, __bi_pf_next(p, &ai));
+            if (v < 0 || v > 0x10FFFF) { __bi_pf_err(p, "%c needs a character code between 0 and 1114111"); }
+            var u8b: u8[4];
+            let n = __bi_utf8(v, &u8b[0]);
+            if (!left) { __bi_pad(o, ' ', width - 1); }
+            __bi_fbytes(o, &u8b[0], n);
+            if (left) { __bi_pad(o, ' ', width - 1); }
+        } else if (conv == 's' || conv == 'p') {
+            let idx = __bi_pf_next(p, &ai);
+            let k = p->kind[idx];
+            var txt: *u8 = null;
+            var own = false;
+            if (k == 3 && conv == 's') { txt = __bi_cstr(p->val[idx] as *u8); }
+            else {
+                let t = __bi_fnew();
+                if (k == 0) { __bi_fint(t, p->val[idx]); }
+                else if (k == 1) { __bi_fuint(t, p->val[idx] as u64); }
+                else if (k == 2) { __bi_fflt(t, __bi_d(p->val[idx] as u64)); }
+                else if (k == 3) { __bi_fstr(t, p->val[idx] as *u8); }
+                else if (k == 4) { __bi_fbool(t, p->val[idx] != 0); }
+                else { __bi_fptr(t, p->val[idx] as *void); }
+                txt = __bi_fend(t);
+                own = true;
+            }
+            var n = __bi_strlen(txt);
+            if (conv == 's' && prec >= 0 && prec < n) { n = prec; }
+            if (!left) { __bi_pad(o, ' ', width - n); }
+            __bi_fbytes(o, txt, n);
+            if (left) { __bi_pad(o, ' ', width - n); }
+            if (own) { __bi_free(txt); }
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+            __bi_pf_float(o, conv, __bi_pf_dbl(p, __bi_pf_next(p, &ai)), left, plus, space, alt, zero, width, prec);
+        } else {
+            let f = __bi_fnew();
+            __bi_fstr(f, "unknown conversion '%"); __bi_fput(f, conv); __bi_fstr(f, "' (supported: d i u x X o b c s f e g a p %)");
+            __bi_pf_err(p, __bi_fend(f));
+        }
+    }
+    for (j in 0..p->n) { if (p->own[j] != 0) { __bi_free(p->val[j] as *u8); } }
+    __bi_free(p as *u8);
+    __bi_pf_len = o->len;
+    o->p[o->len] = 0;
+    let s = o->p;
+    __bi_free(o as *u8);
+    return s;
+}
+fn __bi_pf_str(p: *__BiPf) -> *u8 { return __bi_pf_run(p); }
+fn __bi_pf_print(p: *__BiPf) -> int {
+    let s = __bi_pf_run(p);
+    let n = __bi_pf_len;
+    __bi_write_all(1, s, n);
+    __bi_free(s);
+    return n;
+}
+fn __bi_pf_eprint(p: *__BiPf) -> int {
+    let s = __bi_pf_run(p);
+    let n = __bi_pf_len;
+    __bi_write_all(2, s, n);
+    __bi_free(s);
+    return n;
+}
+
+// ================================================================== qsort bsearch sum any all find each reduce (on fixed arrays)
+// The compiler passes the array as a pointer and its length (qsort(a, cmp) -> __bi_qsort(&a[0], len(a), cmp)).
+fn __bi_msort<T>(v: *T, tmp: *T, lo: int, hi: int, cmp: fn(T, T) -> int) {
+    if (hi - lo < 2) { return; }
+    let mid = lo + (hi - lo) / 2;
+    __bi_msort(v, tmp, lo, mid, cmp);
+    __bi_msort(v, tmp, mid, hi, cmp);
+    var i = lo;
+    var j = mid;
+    var k = lo;
+    while (i < mid && j < hi) {
+        if (cmp(v[j], v[i]) < 0) { tmp[k] = v[j]; j++; } else { tmp[k] = v[i]; i++; }      // stable: ties keep the left element first
+        k++;
+    }
+    while (i < mid) { tmp[k] = v[i]; i++; k++; }
+    while (j < hi) { tmp[k] = v[j]; j++; k++; }
+    for (x in lo..hi) { v[x] = tmp[x]; }
+}
+/// sorts in place, stably; cmp(a, b) is negative, zero or positive
+fn __bi_qsort<T>(v: *T, n: int, cmp: fn(T, T) -> int) {
+    if (n < 2) { return; }
+    let tmp = __bi_alloc(n * sizeof(T)) as *T;
+    __bi_msort(v, tmp, 0, n, cmp);
+    __bi_free(tmp as *u8);
+}
+/// the index of the element equal to key in a sorted array (cmp(key, element)), or -1
+fn __bi_bsearch<T, K>(v: *T, n: int, key: K, cmp: fn(K, T) -> int) -> int {
+    var lo = 0;
+    var hi = n - 1;
+    while (lo <= hi) {
+        let mid = lo + (hi - lo) / 2;
+        let c = cmp(key, v[mid]);
+        if (c == 0) { return mid; }
+        if (c < 0) { hi = mid - 1; } else { lo = mid + 1; }
+    }
+    return -1;
+}
+fn __bi_sum<T>(v: *T, n: int) -> T {
+    var s: T = 0;
+    for (i in 0..n) { s = s + v[i]; }
+    return s;
+}
+fn __bi_any<T>(v: *T, n: int, f: fn(T) -> bool) -> bool {
+    for (i in 0..n) { if (f(v[i])) { return true; } }
+    return false;
+}
+fn __bi_all<T>(v: *T, n: int, f: fn(T) -> bool) -> bool {
+    for (i in 0..n) { if (!f(v[i])) { return false; } }
+    return true;
+}
+/// the first element f accepts (a zeroed value when there is none: use find_index to tell)
+fn __bi_find<T>(v: *T, n: int, f: fn(T) -> bool) -> T {
+    for (i in 0..n) { if (f(v[i])) { return v[i]; } }
+    var z: T;
+    let zp = &z as *u8;
+    for (i in 0..sizeof(T)) { zp[i] = 0; }
+    return z;
+}
+/// the index of the first element f accepts, or -1
+fn __bi_find_index<T>(v: *T, n: int, f: fn(T) -> bool) -> int {
+    for (i in 0..n) { if (f(v[i])) { return i; } }
+    return -1;
+}
+fn __bi_each<T>(v: *T, n: int, f: fn(T)) {
+    for (i in 0..n) { f(v[i]); }
+}
+fn __bi_reduce<T>(v: *T, n: int, f: fn(T, T) -> T, init: T) -> T {
+    var acc = init;
+    for (i in 0..n) { acc = f(acc, v[i]); }
+    return acc;
+}
+fn __bi_reduce0<T>(v: *T, n: int, f: fn(T, T) -> T) -> T {
+    if (n == 0) { __bi_fail("reduce of an empty array needs an initial value\n"); }
+    var acc = v[0];
+    for (i in 1..n) { acc = f(acc, v[i]); }
+    return acc;
+}

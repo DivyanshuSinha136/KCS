@@ -1,0 +1,3205 @@
+// gen.kc -- semantic checking and x86-64 code generation of kcs.   Author: Divyanshu Sinha (MIT License)
+//
+// One pass per function over the AST: every expression is type-checked while its code is emitted (result in rax).
+// Struct values are never held in registers: they are reached through their address (field access, copies).
+import "obj.kc";
+
+var syms: *Map;                         // functions and globals by name
+var argreg: int[6];
+var loc_syms: int[8192];
+var loc_n: int;
+var cur_fn: *Node;
+var cur_ret: *Type;
+var frame_cur: int;
+var frame_max: int;
+var depth: int;
+var ret_label: int;
+var brk_stack: int[64];
+var cont_stack: int[64];
+var loop_n: int;
+var call_at: int[262144];
+var call_sym: int[262144];
+var n_calls: int;
+var fa_at: int[16384];
+var fa_sym: int[16384];
+var n_fa: int;
+var ad_base: int;
+var ad_disp: int;
+var cur_sret: int;
+var def_node: int[256];
+var ndef: int;
+var loop_def: int[64];
+var exc_sym: *Sym;
+var tr_frame: int[64];
+var ntry: int;
+var loop_try: int[64];
+var loop_name: int[64];            // label of a labeled loop / switch (or 0)
+var pending_label: *u8;            // label directly in front of the statement being generated
+var lbl_name: int[256];            // goto labels of the current function
+var lbl_id: int[256];
+var lbl_bound: int[256];
+var lbl_ndef: int[256];
+var lbl_ntry: int[256];
+var lbl_node: int[256];
+var n_lbl: int;
+var w_unused_var: int;
+var w_unused_fn: int;
+var w_unused_param: int;
+var w_shadow: int;
+var win64: int;
+var nregs: int;
+var flat_stack: int;
+var ram_base: int;                  // RISC-V bare metal: RAM address of .data/.bss when code lives in a separate ROM (0 = one image)
+var st_dend_reloc: int = -1;       // boot-stub relocations whose offsets are only known at link time
+var st_bend_reloc: int = -1;
+var flat_entry: *u8;
+
+fn gen_init() {
+    syms = map_new(65536);
+    set_abi(0);
+}
+
+/// storage size / extension used when loading and storing a value of type t (5 = single-precision float)
+fn st_size(t: *Type) -> int {
+    if (t->kind == T_PTR || t->kind == T_FN) { return wsz; }
+    if (t->kind == T_FLT && t->size == 4) { return 5; }
+    return t->size;
+}
+fn ld_sgn(t: *Type) -> int {
+    if (t->kind == T_PTR || t->kind == T_FN) { return 0; }
+    if (t->kind == T_FLT && t->size == 4) { return 2; }
+    return t->sgn;
+}
+
+fn set_abi(w: int) {
+    win64 = w;
+    if (w != 0) { argreg[0] = RCX; argreg[1] = RDX; argreg[2] = R8; argreg[3] = R9; nregs = 4; }
+    else { argreg[0] = RDI; argreg[1] = RSI; argreg[2] = RDX; argreg[3] = RCX; argreg[4] = R8; argreg[5] = R9; nregs = 6; }
+}
+
+fn tsize(t: *Type, n: *Node) -> int {
+    if (t->kind == T_STRUCT && t->sd->defined == 0) { nerr(n, "use of an incomplete struct type"); }
+    return t->size;
+}
+
+// ------------------------------------------------------------------ scopes and frame
+fn alloc_slot(size: int, align: int) -> int {
+    var a = align;
+    if (a < 1) { a = 1; }
+    frame_cur = align_up(frame_cur + size, a);
+    if (frame_cur > frame_max) { frame_max = frame_cur; }
+    return 0 - frame_cur;
+}
+
+fn local_find_raw(name: *u8) -> *Sym {
+    var i = loc_n - 1;
+    while (i >= 0) {
+        let s = loc_syms[i] as *Sym;
+        if (s->name == name) { return s; }
+        i--;
+    }
+    return null;
+}
+
+/// lookup that records a use (for -Wunused-*)
+fn local_find(name: *u8) -> *Sym {
+    let s = local_find_raw(name);
+    if (s != null) { s->used = 1; }
+    return s;
+}
+
+/// decl: the declaring node (variables and parameters are checked for use), or null
+fn local_add(name: *u8, t: *Type, off: int, decl: *Node) -> *Sym {
+    if (loc_n >= 8192) { die("too many local variables"); }
+    let s = alloc(sizeof(Sym)) as *Sym;
+    s->kind = S_LOCAL; s->name = name; s->ty = t; s->off = off; s->node = decl;
+    loc_syms[loc_n] = s as int;
+    loc_n++;
+    return s;
+}
+
+fn push_rax() { push_r(RAX); depth++; }
+fn pop_reg(r: int) { pop_r(r); depth--; }
+
+fn val_check(t: *Type, n: *Node) {
+    if (t->kind == T_VOID) { nerr(n, "a void value cannot be used"); }
+    if (t->kind == T_STRUCT) { nerr(n, "struct values are not supported here; use a pointer or access a field"); }
+}
+
+fn conv_error(srct: *Type, to: *Type, n: *Node) {
+    let b = buf_new();
+    put_str(b, "cannot convert ");
+    type_name_buf(b, srct);
+    put_str(b, " to ");
+    type_name_buf(b, to);
+    put8(b, 0);
+    nerr(n, b->p);
+}
+
+fn is_zero_lit(n: *Node) -> bool {
+    return (n->kind == N_INT && n->ival == 0) || n->kind == N_NULL;
+}
+
+/// Implicit conversion rules of assignments, arguments and returns (code is emitted by the caller).
+fn check_assign(dst: *Type, src: *Type, n: *Node) {
+    if (is_intlike(dst) && is_intlike(src)) { return; }
+    if (dst->kind == T_FLT && (is_intlike(src) || src->kind == T_FLT)) { return; }
+    if (dst->kind == T_PTR && src->kind == T_PTR) {
+        if (dst->base->kind == T_VOID || src->base->kind == T_VOID) { return; }
+        if (type_same(dst->base, src->base)) { return; }
+        conv_error(src, dst, n);
+    }
+    if (dst->kind == T_PTR && is_zero_lit(n)) { return; }
+    if (dst->kind == T_FN && (is_zero_lit(n) || (src->kind == T_FN && type_same(dst, src)))) { return; }
+    if (dst->kind == T_STRUCT && src->kind == T_STRUCT && dst->sd == src->sd) { return; }
+    conv_error(src, dst, n);
+}
+
+/// bool normalisation after a conversion into bool
+fn to_bool_if(dst: *Type, src: *Type) {
+    if (dst->kind == T_BOOL && src->kind != T_BOOL) {
+        if (src->kind == T_FLT) { btr63(RAX); }                // -0.0 counts as zero
+        setnz_rax();
+    } else if (dst->kind == T_FLT && src->kind != T_FLT) {      // implicit int -> float
+        cvtsi2sd(0, RAX);
+        movq_rx(RAX, 0);
+    }
+}
+fn gen_convert(srct: *Type, to: *Type, n: *Node) {
+    if (to->kind == T_BOOL) { to_bool_if(to, srct); return; }
+    if (to->kind == T_FLT) {
+        if (srct->kind == T_FLT) {
+            if (to->size == 4) { movq_xr(0, RAX); cvtsd2ss(0, 0); cvtss2sd(0, 0); movq_rx(RAX, 0); }   // round through single precision
+            return;
+        }
+        if (!is_intlike(srct)) { nerr(n, "only integers can be converted to a floating-point type"); }
+        cvtsi2sd(0, RAX);
+        movq_rx(RAX, 0);
+        if (to->size == 4) { movq_xr(0, RAX); cvtsd2ss(0, 0); cvtss2sd(0, 0); movq_rx(RAX, 0); }
+        return;
+    }
+    if (srct->kind == T_FLT) {
+        if (to->kind != T_INT) { nerr(n, "a float can only be cast to an integer or another float"); }
+        movq_xr(0, RAX);
+        cvttsd2si(RAX, 0);
+        if (to->size < wsz) { extend(RAX, to->size, to->sgn); }
+        return;
+    }
+    if (to->kind == T_INT && to->size < wsz) { extend(RAX, to->size, to->sgn); return; }
+    if (to->kind == T_STRUCT || to->kind == T_VOID) { nerr(n, "invalid cast"); }
+}
+fn load_rax(t: *Type) {
+    if (t->kind == T_INT || t->kind == T_BOOL) { load(RAX, RAX, 0, t->size, t->sgn); }
+    else if (t->kind == T_PTR || t->kind == T_FN || t->kind == T_FLT) { load(RAX, RAX, 0, st_size(t), ld_sgn(t)); }
+}
+
+fn pointee_size(t: *Type) -> int {
+    if (t->base->size < 1) { return 1; }
+    return t->base->size;
+}
+
+// ------------------------------------------------------------------ names
+fn global_addr(s: *Sym) {
+    let at = lea_rip(RAX);
+    add_reloc(SEC_TEXT, at, REL_PC32, s->sec, s->off, null, -4);
+}
+
+/// rax = address of an lvalue; returns the type of the object.
+/// rax = address of an lvalue; returns the type of the object.
+fn gen_addr(n: *Node) -> *Type {
+    let t = gen_addr_d(n);
+    addr_flush();
+    return t;
+}
+
+/// materialise a pending address (ad_base + ad_disp) in rax
+fn addr_flush() {
+    if (ad_base == RBP) { lea(RAX, RBP, ad_disp); }
+    else if (ad_disp != 0) { alu_ri_big(ALU_ADD, RAX, ad_disp); }
+    ad_base = RAX;
+    ad_disp = 0;
+}
+
+/// the pending address holds a pointer: load it into rax
+fn addr_load_ptr() {
+    load(RAX, ad_base, ad_disp, 8, 0);
+    ad_base = RAX;
+    ad_disp = 0;
+}
+
+fn scale_rax(esz: int) {
+    if (esz == 1) { return; }
+    var sh = 0;
+    var v = esz;
+    while (v > 1 && (v & 1) == 0) { v = v >> 1; sh++; }
+    if (v == 1) { shl_i(RAX, sh); } else { mov_ri(RCX, esz); imul_rr(RAX, RCX); }
+}
+
+/// Like gen_addr but leaves the address "pending" as ad_base + ad_disp: locals stay rbp-relative and field / constant
+/// index offsets are folded into the displacement of the final load or store.
+fn gen_addr_d(n: *Node) -> *Type {
+    if (n->kind == N_ID) {
+        let s = local_find(n->name);
+        if (s != null) {
+            if (s->sec == 99) { load(RAX, RBP, s->off, 8, 0); ad_base = RAX; ad_disp = 0; return s->ty; }     // by-value struct parameter
+            ad_base = RBP; ad_disp = s->off; return s->ty;
+        }
+        let g = map_get(syms, n->name) as *Sym;
+        if (g != null && g->kind == S_GLOBAL) { global_addr(g); ad_base = RAX; ad_disp = 0; return g->ty; }
+        if (g != null) { nerr(n, "a function is not an lvalue"); }
+        undefined_name_error(n, "undefined name '", n->name, "variable");
+    }
+    if (n->kind == N_UNARY && n->op == '*') {
+        let t = gen_val(n->a);
+        if (t->kind != T_PTR) { nerr(n, "cannot dereference a non-pointer"); }
+        if (t->base->kind == T_VOID) { nerr(n, "cannot dereference a void pointer"); }
+        ad_base = RAX; ad_disp = 0;
+        return t->base;
+    }
+    if (n->kind == N_INDEX) {
+        var et: *Type;
+        let bn = n->a;
+        if (is_lvalue_kind(bn)) {
+            let bt = gen_addr_d(bn);
+            if (bt->kind == T_ARR) { et = bt->base; }
+            else if (bt->kind == T_PTR) { addr_load_ptr(); et = bt->base; }
+            else { nerr(n, "cannot index this value"); }
+        } else {
+            let bt = gen_val(bn);
+            if (bt->kind != T_PTR) { nerr(n, "cannot index a non-pointer"); }
+            et = bt->base;
+            ad_base = RAX; ad_disp = 0;
+        }
+        let esz = tsize(et, n);
+        if (esz == 0) { nerr(n, "cannot index a void pointer"); }
+        if (n->b->kind == N_INT) {
+            ad_disp = ad_disp + n->b->ival * esz;
+        } else if (ad_base == RBP) {
+            let d = ad_disp;
+            let it = gen_val(n->b);
+            if (!is_intlike(it)) { nerr(n->b, "array index must be an integer"); }
+            scale_rax(esz);
+            alu_rr(ALU_ADD, RAX, RBP);
+            ad_base = RAX; ad_disp = d;
+        } else {
+            let d = ad_disp;
+            push_rax();
+            let it = gen_val(n->b);
+            if (!is_intlike(it)) { nerr(n->b, "array index must be an integer"); }
+            scale_rax(esz);
+            pop_reg(RCX);
+            alu_rr(ALU_ADD, RAX, RCX);
+            ad_base = RAX; ad_disp = d;
+        }
+        return et;
+    }
+    if (n->kind == N_FIELD) {
+        var st: *Type;
+        if (n->op == 1) {
+            let pt = gen_val(n->a);
+            if (pt->kind != T_PTR) { nerr(n, "'->' needs a pointer to a struct"); }
+            st = pt->base;
+            ad_base = RAX; ad_disp = 0;
+        } else if (is_lvalue_kind(n->a)) {
+            st = gen_addr_d(n->a);
+            if (st->kind == T_PTR) { addr_load_ptr(); st = st->base; }
+        } else {
+            let pt = gen_expr(n->a);
+            if (pt->kind == T_STRUCT) { st = pt; }
+            else if (pt->kind == T_PTR) { st = pt->base; }
+            else { nerr(n, "'.' needs a struct"); }
+            ad_base = RAX; ad_disp = 0;
+        }
+        if (st->kind != T_STRUCT) { nerr(n, "field access on a non-struct"); }
+        if (st->sd->defined == 0) { nerr(n, "use of an incomplete struct type"); }
+        let f = find_field(st->sd, n->name);
+        if (f == null) { undefined_field_error(n, st->sd, n->name); }
+        ad_disp = ad_disp + f->off;
+        return f->ty;
+    }
+    nerr(n, "expression is not an lvalue");
+    return null;
+}
+
+/// load the scalar at the pending address into rax (arrays and structs yield their address)
+fn load_pending(t: *Type) -> *Type {
+    if (t->kind == T_ARR) { addr_flush(); return ptr_to(t->base); }
+    if (t->kind == T_INT || t->kind == T_BOOL) { load(RAX, ad_base, ad_disp, t->size, t->sgn); }
+    else if (t->kind == T_PTR || t->kind == T_FN || t->kind == T_FLT) { load(RAX, ad_base, ad_disp, st_size(t), ld_sgn(t)); }
+    else { addr_flush(); }
+    return t;
+}
+fn is_lvalue_kind(n: *Node) -> bool {
+    return n->kind == N_ID || n->kind == N_INDEX || n->kind == N_FIELD || (n->kind == N_UNARY && n->op == '*');
+}
+
+fn alu_ri_big(op: int, r: int, v: int) {
+    if (v >= -2147483648 && v <= 2147483647) { alu_ri(op, r, v); return; }
+    mov_ri(R11, v);
+    alu_rr(op, r, R11);
+}
+
+/// evaluate an expression that must produce a scalar (arrays decay to pointers)
+fn gen_val(n: *Node) -> *Type {
+    let t = gen_expr(n);
+    val_check(t, n);
+    return t;
+}
+
+// ------------------------------------------------------------------ binary operators
+fn int_result(a: *Type, b: *Type) -> *Type {
+    if (is_u64(a) || is_u64(b)) { return ty_u64; }
+    return ty_int;
+}
+
+/// rax = rax <op> rcx for the given operand types; returns the result type.
+/// rax = left, rcx = right as doubles in xmm0 / xmm1 (integers are converted)
+fn float_prepare(lt: *Type, rt: *Type) {
+    if (lt->kind == T_FLT) { movq_xr(0, RAX); } else { cvtsi2sd(0, RAX); }
+    if (rt->kind == T_FLT) { movq_xr(1, RCX); } else { cvtsi2sd(1, RCX); }
+}
+
+fn float_binop(op: int, lt: *Type, rt: *Type, n: *Node) -> *Type {
+    if (!((lt->kind == T_FLT || is_intlike(lt)) && (rt->kind == T_FLT || is_intlike(rt)))) { nerr(n, "invalid operands to a floating-point operator"); }
+    float_prepare(lt, rt);
+    if (op == '+') { sse_rr(0xF2, 0x58, 0, 1); }
+    else if (op == '-') { sse_rr(0xF2, 0x5C, 0, 1); }
+    else if (op == '*') { sse_rr(0xF2, 0x59, 0, 1); }
+    else if (op == '/') { sse_rr(0xF2, 0x5E, 0, 1); }
+    else { nerr(n, "this operator does not apply to floating-point values (only + - * / and comparisons)"); }
+    movq_rx(RAX, 0);
+    return ty_f64;
+}
+
+/// comparison of floats: leaves the result (0/1) tested; returns the condition code meaning "true". NaN compares false (except !=).
+fn float_cmp(op: int, lt: *Type, rt: *Type, n: *Node) -> int {
+    if (!((lt->kind == T_FLT || is_intlike(lt)) && (rt->kind == T_FLT || is_intlike(rt)))) { nerr(n, "cannot compare these values"); }
+    float_prepare(lt, rt);
+    fcmp_set(op);
+    test_rr(RAX, RAX);
+    return CC_NE;
+}
+
+fn emit_binop(op: int, lt: *Type, rt: *Type, n: *Node) -> *Type {
+    if (lt->kind == T_FLT || rt->kind == T_FLT) { return float_binop(op, lt, rt, n); }
+    if (op == '+') {
+        if (lt->kind == T_PTR && is_intlike(rt)) {
+            if (pointee_size(lt) != 1) { mov_ri(RDX, pointee_size(lt)); imul_rr(RCX, RDX); }
+            alu_rr(ALU_ADD, RAX, RCX); return lt;
+        }
+        if (is_intlike(lt) && rt->kind == T_PTR) {
+            if (pointee_size(rt) != 1) { mov_ri(RDX, pointee_size(rt)); imul_rr(RAX, RDX); }
+            alu_rr(ALU_ADD, RAX, RCX); return rt;
+        }
+    }
+    if (op == '-') {
+        if (lt->kind == T_PTR && is_intlike(rt)) {
+            if (pointee_size(lt) != 1) { mov_ri(RDX, pointee_size(lt)); imul_rr(RCX, RDX); }
+            alu_rr(ALU_SUB, RAX, RCX); return lt;
+        }
+        if (lt->kind == T_PTR && rt->kind == T_PTR) {
+            alu_rr(ALU_SUB, RAX, RCX);
+            if (pointee_size(lt) != 1) { mov_ri(RCX, pointee_size(lt)); cqo(); idiv_r(RCX); }
+            return ty_int;
+        }
+    }
+    if (op == OP_EQEQ || op == OP_NE || op == '<' || op == '>' || op == OP_LE || op == OP_GE) {
+        if (!(is_scalar(lt) && is_scalar(rt))) { nerr(n, "cannot compare these values"); }
+        alu_rr(ALU_CMP, RAX, RCX);
+        setcc(cc_for(op, lt, rt));
+        return ty_bool;
+    }
+    if (!(is_intlike(lt) && is_intlike(rt))) { nerr(n, "invalid operands to a binary operator"); }
+    let res = int_result(lt, rt);
+    if (op == '+') { alu_rr(ALU_ADD, RAX, RCX); }
+    else if (op == '-') { alu_rr(ALU_SUB, RAX, RCX); }
+    else if (op == '*') { imul_rr(RAX, RCX); }
+    else if (op == '/' || op == '%') {
+        if (is_u64(res)) { alu_rr(ALU_XOR, RDX, RDX); div_r(RCX); } else { cqo(); idiv_r(RCX); }
+        if (op == '%') { mov_rr(RAX, RDX); }
+    }
+    else if (op == '&') { alu_rr(ALU_AND, RAX, RCX); }
+    else if (op == '|') { alu_rr(ALU_OR, RAX, RCX); }
+    else if (op == '^') { alu_rr(ALU_XOR, RAX, RCX); }
+    else if (op == OP_SHL) { shl_cl(RAX); return lt->kind == T_BOOL ? ty_int : (is_u64(lt) ? ty_u64 : ty_int); }
+    else if (op == OP_SHR) { if (is_u64(lt)) { shr_cl(RAX); return ty_u64; } sar_cl(RAX); return ty_int; }
+    else if (op == OP_SHRU) { shr_cl(RAX); return is_u64(lt) ? ty_u64 : ty_int; }
+    else { nerr(n, "internal: unknown binary operator"); }
+    return res;
+}
+
+fn cc_for(op: int, lt: *Type, rt: *Type) -> int {
+    let uns = is_u64(lt) || is_u64(rt) || lt->kind == T_PTR || rt->kind == T_PTR;
+    if (op == OP_EQEQ) { return CC_E; }
+    if (op == OP_NE) { return CC_NE; }
+    if (op == '<') { return uns ? CC_B : CC_L; }
+    if (op == '>') { return uns ? CC_A : CC_G; }
+    if (op == OP_LE) { return uns ? CC_BE : CC_LE; }
+    return uns ? CC_AE : CC_GE;
+}
+
+fn invert_cc(cc: int) -> int { return cc ^ 1; }
+
+fn is_cmp_op(op: int) -> bool {
+    return op == OP_EQEQ || op == OP_NE || op == '<' || op == '>' || op == OP_LE || op == OP_GE;
+}
+
+/// operands: rax = left, rcx = right. Returns both types.
+var op_lt: *Type;
+var op_rt: *Type;
+/// "simple" operands need no code that clobbers other registers: literals, constants and scalar locals
+fn simple_operand(n: *Node) -> bool {
+    if (opt_on == 0) { return false; }
+    if (n->kind == N_INT || n->kind == N_BOOL || n->kind == N_NULL) { return true; }
+    if (n->kind == N_ID) {
+        let s = local_find(n->name);
+        if (s != null) { return is_scalar(s->ty); }
+        if (map_get(syms, n->name) == null && const_find(n->name) != null) { return true; }
+    }
+    return false;
+}
+
+fn simple_type(n: *Node) -> *Type {
+    if (n->kind == N_BOOL) { return ty_bool; }
+    if (n->kind == N_NULL) { return ty_voidp; }
+    if (n->kind == N_ID) { let s = local_find(n->name); if (s != null) { return s->ty; } }
+    return ty_int;
+}
+
+fn load_simple(n: *Node, reg: int) {
+    if (n->kind == N_INT || n->kind == N_BOOL) { mov_ri(reg, n->ival); return; }
+    if (n->kind == N_NULL) { mov_ri(reg, 0); return; }
+    let s = local_find(n->name);
+    if (s != null) { load(reg, RBP, s->off, st_size(s->ty), ld_sgn(s->ty)); return; }
+    mov_ri(reg, const_find(n->name)->ival);
+}
+
+fn gen_operands(n: *Node) {
+    if (simple_operand(n->b)) {
+        let lt = gen_val(n->a);
+        load_simple(n->b, RCX);
+        op_lt = lt; op_rt = simple_type(n->b);
+        return;
+    }
+    if (n->a->kind == N_INT || n->a->kind == N_BOOL) {            // literal on the left: evaluate the right side first
+        let rt = gen_val(n->b);
+        mov_rr(RCX, RAX);
+        load_simple(n->a, RAX);
+        op_lt = simple_type(n->a); op_rt = rt;
+        return;
+    }
+    let lt = gen_val(n->a);
+    push_rax();
+    let rt = gen_val(n->b);
+    mov_rr(RCX, RAX);
+    pop_reg(RAX);
+    op_lt = lt; op_rt = rt;
+}
+
+/// emit `cmp` for a comparison node and return its condition code
+fn gen_cmp(n: *Node) -> int {
+    let r = n->b;
+    if (opt_on != 0 && r->kind == N_INT && r->ival >= -2147483648 && r->ival <= 2147483647) {
+        let lt = gen_val(n->a);
+        if (!is_scalar(lt)) { nerr(n, "cannot compare these values"); }
+        if (lt->kind == T_FLT) { mov_ri(RCX, r->ival); return float_cmp(n->op, lt, ty_int, n); }
+        if (r->ival == 0) { test_rr(RAX, RAX); } else { alu_ri(ALU_CMP, RAX, r->ival); }
+        return cc_for(n->op, lt, ty_int);
+    }
+    if (opt_on != 0 && r->kind == N_NULL) {
+        let lt = gen_val(n->a);
+        if (!is_scalar(lt)) { nerr(n, "cannot compare these values"); }
+        test_rr(RAX, RAX);
+        return cc_for(n->op, lt, ty_voidp);
+    }
+    gen_operands(n);
+    let lt = op_lt; let rt = op_rt;
+    if (!(is_scalar(lt) && is_scalar(rt))) { nerr(n, "cannot compare these values"); }
+    if (lt->kind == T_FLT || rt->kind == T_FLT) { return float_cmp(n->op, lt, rt, n); }
+    alu_rr(ALU_CMP, RAX, RCX);
+    return cc_for(n->op, lt, rt);
+}
+// ------------------------------------------------------------------ conditions
+/// Jump to `lab` when the condition is false.
+fn gen_jump_false(n: *Node, lab: int) {
+    if (n->kind == N_LOGIC) {
+        if (n->op == OP_ANDAND) { gen_jump_false(n->a, lab); gen_jump_false(n->b, lab); return; }
+        let ok = label_new();
+        gen_jump_true(n->a, ok);
+        gen_jump_false(n->b, lab);
+        label_bind(ok);
+        return;
+    }
+    if (n->kind == N_UNARY && n->op == '!') { gen_jump_true(n->a, lab); return; }
+    if (n->kind == N_BIN && is_cmp_op(n->op)) {
+        jcc(invert_cc(gen_cmp(n)), lab);
+        return;
+    }
+    if (n->kind == N_BOOL || n->kind == N_INT) { if (n->ival == 0) { jmp(lab); } return; }
+    let t = gen_val(n);
+    test_rr(RAX, RAX);
+    jcc(CC_E, lab);
+}
+
+fn gen_jump_true(n: *Node, lab: int) {
+    if (n->kind == N_LOGIC) {
+        if (n->op == OP_OROR) { gen_jump_true(n->a, lab); gen_jump_true(n->b, lab); return; }
+        let no = label_new();
+        gen_jump_false(n->a, no);
+        gen_jump_true(n->b, lab);
+        label_bind(no);
+        return;
+    }
+    if (n->kind == N_UNARY && n->op == '!') { gen_jump_false(n->a, lab); return; }
+    if (n->kind == N_BIN && is_cmp_op(n->op)) {
+        jcc(gen_cmp(n), lab);
+        return;
+    }
+    if (n->kind == N_BOOL || n->kind == N_INT) { if (n->ival != 0) { jmp(lab); } return; }
+    let t = gen_val(n);
+    test_rr(RAX, RAX);
+    jcc(CC_NE, lab);
+}
+
+// ------------------------------------------------------------------ expressions
+/// true when `n` is a constant tree that cannot involve variables (so it may be folded at compile time)
+fn fold_safe(n: *Node) -> bool {
+    if (opt_on == 0) { return false; }
+    let k = n->kind;
+    if (k == N_INT || k == N_BOOL) { return true; }
+    if (k == N_ID) { return local_find(n->name) == null && map_get(syms, n->name) == null && const_find(n->name) != null; }
+    if (k == N_FIELD) {
+        if (n->op != 0 || n->a->kind != N_ID) { return false; }
+        if (local_find(n->a->name) != null || map_get(syms, n->a->name) != null) { return false; }
+        return const_find(qualified(n->a->name, n->name)) != null;
+    }
+    if (k == N_SIZEOF || k == N_ALIGNOF) { return true; }
+    if (k == N_UNARY) { return (n->op == '-' || n->op == '~' || n->op == '!') && fold_safe(n->a); }
+    if (k == N_BIN || k == N_LOGIC) { return fold_safe(n->a) && fold_safe(n->b); }
+    if (k == N_TERN) { return fold_safe(n->a) && fold_safe(n->b) && fold_safe(n->c); }
+    if (k == N_CAST) { return (n->ty->kind == T_INT || n->ty->kind == T_BOOL) && !is_u64(n->ty) && fold_safe(n->a); }
+    return false;
+}
+
+fn fold_type(n: *Node) -> *Type {
+    if (n->kind == N_CAST) { return n->ty; }
+    if (n->kind == N_LOGIC || (n->kind == N_UNARY && n->op == '!')) { return ty_bool; }
+    if (n->kind == N_BIN && is_cmp_op(n->op)) { return ty_bool; }
+    return ty_int;
+}
+
+fn pow2_shift(v: int) -> int {
+    if (v <= 0) { return -1; }
+    if ((v & (v - 1)) != 0) { return -1; }
+    var s = 0;
+    var x = v;
+    while (x > 1) { x = x >> 1; s++; }
+    return s;
+}
+
+/// `expr <op> literal` for arithmetic / bitwise / shift operators with an immediate operand; null when not applicable
+fn try_imm_binop(n: *Node) -> *Type {
+    if (opt_on == 0) { return null; }
+    let r = n->b;
+    if (r->kind != N_INT || r->ival < -2147483648 || r->ival > 2147483647) { return null; }
+    let op = n->op;
+    let v = r->ival;
+    if (!(op == '+' || op == '-' || op == '&' || op == '|' || op == '^' || op == '*' || op == '/' || op == '%' ||
+          op == OP_SHL || op == OP_SHR || op == OP_SHRU)) { return null; }
+    let lt = gen_val(n->a);
+    if (lt->kind == T_FLT) { mov_ri(RCX, v); return float_binop(op, lt, ty_int, n); }
+    if (lt->kind == T_PTR && (op == '+' || op == '-')) {
+        let d = v * pointee_size(lt);
+        if (d < -2147483648 || d > 2147483647) { nerr(n, "pointer offset too large"); }
+        if (op == '+') { alu_ri(ALU_ADD, RAX, d); } else { alu_ri(ALU_SUB, RAX, d); }
+        return lt;
+    }
+    if (!is_intlike(lt)) { nerr(n, "invalid operands to a binary operator"); }
+    let res = int_result(lt, ty_int);
+    if (op == '+') { alu_ri(ALU_ADD, RAX, v); }
+    else if (op == '-') { alu_ri(ALU_SUB, RAX, v); }
+    else if (op == '&') { alu_ri(ALU_AND, RAX, v); }
+    else if (op == '|') { alu_ri(ALU_OR, RAX, v); }
+    else if (op == '^') { alu_ri(ALU_XOR, RAX, v); }
+    else if (op == '*') { let s = pow2_shift(v); if (s >= 0) { if (s > 0) { shl_i(RAX, s); } } else { imul_ri(RAX, v); } }
+    else if (op == '/' || op == '%') {
+        let s = pow2_shift(v);
+        if (is_u64(res) && s >= 0) {
+            if (op == '/') { if (s > 0) { shr_i(RAX, s); } } else { alu_ri(ALU_AND, RAX, v - 1); }
+        } else {
+            mov_ri(RCX, v);
+            if (is_u64(res)) { alu_rr(ALU_XOR, RDX, RDX); div_r(RCX); } else { cqo(); idiv_r(RCX); }
+            if (op == '%') { mov_rr(RAX, RDX); }
+        }
+    }
+    else if (op == OP_SHL) { shl_i(RAX, v & 63); return is_u64(lt) ? ty_u64 : ty_int; }
+    else if (op == OP_SHR) { if (is_u64(lt)) { shr_i(RAX, v & 63); return ty_u64; } sar_i(RAX, v & 63); return ty_int; }
+    else { shr_i(RAX, v & 63); return is_u64(lt) ? ty_u64 : ty_int; }
+    return res;
+}
+
+fn gen_expr(n: *Node) -> *Type {
+    let k = n->kind;
+    if (k == N_INT) { mov_ri(RAX, n->ival); return ty_int; }
+    if (k == N_BOOL) { mov_ri(RAX, n->ival); return ty_bool; }
+    if (k == N_FLT) { if (isa != 0) { rv_needfp(); } mov_ri(RAX, wsz == 4 ? d2f_bits(n->ival) : n->ival); return ty_f64; }
+    if (k == N_NULL) { mov_ri(RAX, 0); return ty_voidp; }
+    if (k == N_STR) {
+        let off = str_literal(n->name, n->slen);
+        let at = lea_rip(RAX);
+        add_reloc(SEC_TEXT, at, REL_PC32, SEC_RODATA, off, null, -4);
+        return ty_u8p;
+    }
+    if (k == N_ID) {
+        let s = local_find(n->name);
+        var t: *Type;
+        if (s == null) {
+            let g = map_get(syms, n->name) as *Sym;
+            if (g == null) {
+                let c = const_find(n->name);
+                if (c == null) { undefined_name_error(n, "undefined name '", n->name, "name"); }
+                mov_ri(RAX, c->ival);
+                return ty_int;
+            }
+            if (g->kind == S_FUNC) {
+                if (g->is_ext != 0) { nerr(n, "the address of an imported function is not supported"); }
+                g->used = 1;
+                let at = lea_rip(RAX);
+                if (n_fa >= 16384) { die("too many function addresses"); }
+                fa_at[n_fa] = at; fa_sym[n_fa] = g as int; n_fa++;
+                return fn_type_of(g);
+            }
+        }
+        t = gen_addr_d(n);
+        return load_pending(t);
+    }
+    if (k == N_STRLIT) {
+        let t = n->ty;
+        if (t->sd->defined == 0) { nerr(n, "use of an incomplete struct type"); }
+        let off = alloc_slot(t->size, t->align);
+        zero_slot(off, t->size);
+        var fi = n->a;
+        while (fi != null) {
+            let f = find_field(t->sd, fi->name);
+            if (f == null) { undefined_field_error(fi, t->sd, fi->name); }
+            gen_local_init(f->ty, off + f->off, fi->a);
+            fi = fi->next;
+        }
+        lea(RAX, RBP, off);
+        return t;
+    }
+    if (k == N_SIZEOF) { mov_ri(RAX, tsize(n->ty, n)); return ty_int; }
+    if (k == N_ALIGNOF) { mov_ri(RAX, n->ty->align); return ty_int; }
+    if (k == N_OFFSETOF) {
+        fold_ok = 1;
+        let v = fold(n);
+        if (fold_ok == 0) { nerr(n, "offsetof needs a struct and one of its fields"); }
+        mov_ri(RAX, v);
+        return ty_int;
+    }
+    if (k == N_FIELD && n->a->kind == N_ID && n->op == 0 && local_find(n->a->name) == null && map_get(syms, n->a->name) == null) {
+        let c = const_find(qualified(n->a->name, n->name));
+        if (c != null) { mov_ri(RAX, c->ival); return ty_int; }
+    }
+    if (k == N_FIELD || k == N_INDEX) {
+        let t = gen_addr_d(n);
+        return load_pending(t);
+    }
+    if (k == N_UNARY || k == N_BIN || k == N_LOGIC || k == N_TERN || k == N_CAST) {
+        if (fold_safe(n)) {
+            fold_ok = 1;
+            let v = fold(n);
+            if (fold_ok != 0) { mov_ri(RAX, v); return fold_type(n); }
+        }
+    }
+    if (k == N_UNARY) { return gen_unary(n); }
+    if (k == N_BIN) {
+        if (is_cmp_op(n->op)) {
+            let cc = gen_cmp(n);
+            setcc(cc);
+            return ty_bool;
+        }
+        let rt0 = try_imm_binop(n);
+        if (rt0 != null) { return rt0; }
+        gen_operands(n);
+        let lt = op_lt; let rt = op_rt;
+        return emit_binop(n->op, lt, rt, n);
+    }
+    if (k == N_LOGIC) {
+        let lf = label_new();
+        let le = label_new();
+        gen_jump_false(n, lf);
+        mov_ri(RAX, 1);
+        jmp(le);
+        label_bind(lf);
+        mov_ri(RAX, 0);
+        label_bind(le);
+        return ty_bool;
+    }
+    if (k == N_TERN) {
+        let lf = label_new();
+        let le = label_new();
+        gen_jump_false(n->a, lf);
+        let t1 = gen_val(n->b);
+        jmp(le);
+        label_bind(lf);
+        let t2 = gen_val(n->c);
+        label_bind(le);
+        if ((t1->kind == T_FLT) != (t2->kind == T_FLT)) { nerr(n, "the branches of ?: mix floating-point and integer values; cast one of them"); }
+        if (t1->kind == T_FLT) { return ty_f64; }
+        if (t1->kind == T_PTR) { return t1; }
+        if (t2->kind == T_PTR) { return t2; }
+        return int_result(t1, t2);
+    }
+    if (k == N_CLOSURE) { return gen_closure(n); }
+    if (k == N_SLICE) { return gen_slice(n); }
+    if (k == N_VARPACK) {                                      // the extra arguments of a ...rest call: packed into a stack array, passed as a pointer
+        let et = n->ty;
+        if (!is_scalar(et) || (et->kind == T_FLT && et->size == 4)) { nerr(n, "...rest parameters hold integers, booleans, doubles, pointers and functions"); }
+        let es = et->size;
+        let cnt = n->ival;
+        let off = alloc_slot((cnt > 0 ? cnt : 1) * es, 8);
+        var a = n->a;
+        var ai = 0;
+        while (a != null) {
+            let t = gen_val(a);
+            check_assign(et, t, a);
+            gen_convert(t, et, a);
+            store(RBP, off + ai * es, RAX, es);
+            a = a->next; ai++;
+        }
+        lea(RAX, RBP, off);
+        return ptr_to(et);
+    }
+    if (k == N_COALESCE) {                                     // a ?? b : a unless it is null (zero), evaluated once
+        let le = label_new();
+        let t1 = gen_val(n->a);
+        if (t1->kind == T_FLT || t1->kind == T_STRUCT || t1->kind == T_VOID) { nerr(n, "?? needs a pointer or an integer on the left"); }
+        test_rr(RAX, RAX);
+        jcc(CC_NE, le);
+        let t2 = gen_val(n->b);
+        check_assign(t1->kind == T_PTR ? t1 : t2, t1->kind == T_PTR ? t2 : t1, n->b);
+        label_bind(le);
+        if (t1->kind == T_PTR && t1->base->kind == T_VOID && t2->kind == T_PTR) { return t2; }
+        return t1;
+    }
+    if (k == N_MATCH) { return gen_match(n, 1); }
+    if (k == N_CAST) {
+        let srct = gen_val(n->a);
+        let to = n->ty;
+        if (to->kind == T_ARR || to->kind == T_STRUCT || to->kind == T_VOID) { nerr(n, "invalid cast target"); }
+        gen_convert(srct, to, n);
+        return to;
+    }
+    if (k == N_ASSIGN) { return gen_assign(n, 0); }
+    if (k == N_INCDEC) { return gen_incdec(n, 0); }
+    if (k == N_CALL) { return gen_call(n); }
+    if (k == N_ARRLIT) { nerr(n, "array literals are only allowed as initializers"); }
+    if (k == N_STR) { nerr(n, "internal"); }
+    nerr(n, "unsupported expression");
+    return null;
+}
+
+fn gen_unary(n: *Node) -> *Type {
+    let op = n->op;
+    if (op == '&' && n->a->kind == N_ID && local_find(n->a->name) == null && map_get(syms, n->a->name) != null && (map_get(syms, n->a->name) as *Sym)->kind == S_FUNC) {
+        return gen_expr(n->a);
+    }
+    if (op == '&') {
+        let t = gen_addr(n->a);
+        return ptr_to(t);
+    }
+    if (op == '*') {
+        let t = gen_addr_d(n);
+        return load_pending(t);
+    }
+    let t = gen_val(n->a);
+    if (op == '-' && t->kind == T_FLT) { btc63(RAX); return t; }
+    if (op == '!' && t->kind == T_FLT) { nerr(n, "! needs an integer or bool; compare the float instead"); }
+    if (op == '!') {
+        setz_rax();
+        return ty_bool;
+    }
+    if (!is_intlike(t)) { nerr(n, "invalid operand to a unary operator"); }
+    if (op == '-') { neg_r(RAX); }
+    else if (op == '~') { not_r(RAX); }
+    if (is_u64(t)) { return ty_u64; }
+    return ty_int;
+}
+
+fn gen_store_rax_to(addr_reg: int, t: *Type, n: *Node) {
+    if (t->kind == T_STRUCT || t->kind == T_ARR) { nerr(n, "internal: aggregate store"); }
+    store(addr_reg, 0, RAX, st_size(t));
+}
+
+fn gen_assign(n: *Node, unused: int) -> *Type {
+    let op = n->op;
+    if (op == '=') {
+        let lt = gen_addr_d(n->a);
+        if (lt->kind == T_ARR) { nerr(n, "cannot assign to an array"); }
+        if (lt->kind == T_STRUCT) {
+            addr_flush();
+            push_rax();
+            let rt = gen_struct_addr(n->b);
+            if (rt->kind != T_STRUCT || rt->sd != lt->sd) { conv_error(rt, lt, n); }
+            mov_rr(RSI, RAX);
+            pop_reg(RDI);
+            mov_ri(RCX, lt->size);
+            rep_movsb();
+            mov_rr(RAX, RDI);
+            return lt;
+        }
+        let sz = st_size(lt);
+        let d = ad_disp;
+        if (ad_base == RBP) {
+            let rt = gen_val(n->b);
+            check_assign(lt, rt, n->b);
+            to_bool_if(lt, rt);
+            store(RBP, d, RAX, sz);
+            return lt;
+        }
+        push_rax();
+        let rt = gen_val(n->b);
+        check_assign(lt, rt, n->b);
+        to_bool_if(lt, rt);
+        pop_reg(RCX);
+        store(RCX, d, RAX, sz);
+        return lt;
+    }
+    // compound assignment: lhs = lhs <op> rhs
+    var bop = 0;
+    if (op == OP_PLUSEQ) { bop = '+'; } else if (op == OP_MINUSEQ) { bop = '-'; } else if (op == OP_MULEQ) { bop = '*'; }
+    else if (op == OP_DIVEQ) { bop = '/'; } else if (op == OP_MODEQ) { bop = '%'; } else if (op == OP_ANDEQ) { bop = '&'; }
+    else if (op == OP_OREQ) { bop = '|'; } else if (op == OP_XOREQ) { bop = '^'; } else if (op == OP_SHLEQ) { bop = OP_SHL; }
+    else if (op == OP_SHREQ) { bop = OP_SHR; } else { bop = OP_SHRU; }
+    let lt = gen_addr_d(n->a);
+    if (!is_scalar(lt)) { nerr(n, "invalid left side of a compound assignment"); }
+    let sz = st_size(lt);
+    let d = ad_disp;
+    let b = ad_base;
+    if (opt_on != 0 && unused != 0 && lt->kind == T_INT && lt->size == wsz && n->b->kind == N_INT && (op == OP_PLUSEQ || op == OP_MINUSEQ) &&
+        n->b->ival >= -2147483648 && n->b->ival <= 2147483647) {
+        var base = b;
+        if (b == RAX) { mov_rr(RDX, RAX); base = RDX; }
+        alu_mem_i(op == OP_PLUSEQ ? ALU_ADD : ALU_SUB, base, d, n->b->ival);
+        return lt;
+    }
+    if (b == RBP) {
+        let rt = gen_val(n->b);
+        mov_rr(RCX, RAX);
+        load(RAX, RBP, d, sz, ld_sgn(lt));
+        let res = emit_binop(bop, lt, rt, n);
+        store(RBP, d, RAX, sz);
+        return lt;
+    }
+    push_rax();                                   // address
+    load(RAX, RAX, d, sz, ld_sgn(lt));
+    push_rax();                                   // old value
+    let rt = gen_val(n->b);
+    mov_rr(RCX, RAX);
+    pop_reg(RAX);
+    let res = emit_binop(bop, lt, rt, n);
+    pop_reg(RDX);
+    store(RDX, d, RAX, sz);
+    return lt;
+}
+/// like gen_addr but accepts any lvalue of struct type (used by struct copies)
+/// rax = address of a struct value: an lvalue, a struct literal or the result of a call (held in a frame temporary)
+fn gen_struct_addr(n: *Node) -> *Type {
+    if (is_lvalue_kind(n)) { return gen_addr(n); }
+    if (n->kind == N_STRLIT || n->kind == N_CALL) {
+        let t = gen_expr(n);
+        if (t->kind != T_STRUCT) { nerr(n, "a struct value was expected"); }
+        return t;
+    }
+    nerr(n, "a struct value must come from a variable, field, element, call or struct literal");
+    return null;
+}
+
+fn copy_struct_rax_to_slot(t: *Type, off: int) {
+    mov_rr(RSI, RAX);
+    lea(RDI, RBP, off);
+    mov_ri(RCX, t->size);
+    rep_movsb();
+}
+fn gen_incdec(n: *Node, unused: int) -> *Type {
+    let t = gen_addr_d(n->a);
+    if (!(is_intlike(t) || t->kind == T_PTR)) { nerr(n, "++/-- needs an integer or pointer"); }
+    var b = ad_base;
+    let d = ad_disp;
+    if (b == RAX) { mov_rr(RDX, RAX); b = RDX; }
+    let sz = st_size(t);
+    let sg = ld_sgn(t);
+    if (opt_on != 0 && unused != 0 && t->kind == T_INT && t->size == wsz) {
+        if (n->op == OP_INC) { inc_mem(b, d); } else { dec_mem(b, d); }
+        return t;
+    }
+    load(RAX, b, d, sz, sg);
+    var step = 1;
+    if (t->kind == T_PTR) { step = pointee_size(t); }
+    mov_rr(RCX, RAX);
+    if (n->op == OP_INC) { alu_ri(ALU_ADD, RCX, step); } else { alu_ri(ALU_SUB, RCX, step); }
+    store(b, d, RCX, sz);
+    if (n->flag != 0) { load(RAX, b, d, sz, sg); }
+    return t;
+}
+// ------------------------------------------------------------------ calls and intrinsics
+var iofs: int[8];
+
+var intr_flt: int;                                            // set by the float intrinsics: integer arguments are converted
+fn intr_args(n: *Node, want_min: int, want_max: int) -> int {
+    if (n->ival < want_min || n->ival > want_max) { nerr(n, "wrong number of arguments to an intrinsic"); }
+    var a = n->b;
+    var i = 0;
+    while (a != null) {
+        let t = gen_val(a);
+        if (intr_flt != 0 && t->kind != T_FLT) { gen_convert(t, ty_f64, a); }
+        iofs[i] = alloc_slot(8, 8);
+        store(RBP, iofs[i], RAX, 8);
+        a = a->next;
+        i++;
+    }
+    return i;
+}
+
+fn is_name(n: *Node, s: *u8) -> bool { return streq(n->name, s); }
+
+
+/// the number of a CSR argument: a literal or a named constant
+fn csr_num(a: *Node) -> int {
+    if (a->kind == N_INT) { return a->ival; }
+    if (a->kind == N_ID) { let c = const_find(a->name); if (c != null) { return c->ival; } }
+    nerr(a, "a CSR number must be a constant");
+    return 0;
+}
+
+
+/// intrinsics of the AArch64 targets
+fn gen_intrinsic_a64(n: *Node) -> *Type {
+    let c = n->a;
+    let mark = frame_cur;
+    var res: *Type = ty_int;
+    if (is_name(c, "syscall")) {
+        if (out_kind != OUT_EXE) { nerr(n, "syscall exists only for aarch64 Linux programs (use --target=aarch64)"); }
+        let cnt = intr_args(n, 1, 7);
+        for (k in 1..cnt) {
+            var r = RDI;
+            if (k == 1) { r = RDI; } else if (k == 2) { r = RSI; } else if (k == 3) { r = RDX; }
+            else if (k == 4) { r = R10; } else if (k == 5) { r = R8; } else { r = R9; }
+            load(r, RBP, iofs[k], 8, 0);
+        }
+        load(RAX, RBP, iofs[0], 8, 0);
+        syscall_();
+    }
+    else if (is_name(c, "inb") || is_name(c, "inw") || is_name(c, "inl") || is_name(c, "outb") || is_name(c, "outw") || is_name(c, "outl")) { nerr(n, "this intrinsic belongs to x86-64 (AArch64 uses memory-mapped I/O through pointers)"); }
+    else if (is_name(c, "cli") || is_name(c, "irq_disable")) { intr_args(n, 0, 0); ar_w(0xD50342DF); res = ty_void; }      // msr daifset, #2
+    else if (is_name(c, "sti") || is_name(c, "irq_enable")) { intr_args(n, 0, 0); ar_w(0xD50342FF); res = ty_void; }       // msr daifclr, #2
+    else if (is_name(c, "hlt") || is_name(c, "wfi")) { intr_args(n, 0, 0); ar_w(0xD503207F); res = ty_void; }
+    else if (is_name(c, "wfe")) { intr_args(n, 0, 0); ar_w(0xD503205F); res = ty_void; }
+    else if (is_name(c, "pause")) { intr_args(n, 0, 0); ar_w(0xD503203F); res = ty_void; }                                   // yield
+    else if (is_name(c, "nop")) { intr_args(n, 0, 0); ar_w(0xD503201F); res = ty_void; }
+    else if (is_name(c, "int3") || is_name(c, "ebreak") || is_name(c, "ud2")) { intr_args(n, 0, 0); ar_w(0xD4200000); res = ty_void; }
+    else if (is_name(c, "mfence") || is_name(c, "fence")) { intr_args(n, 0, 0); ar_w(0xD5033FBF); res = ty_void; }             // dmb sy
+    else if (is_name(c, "isb")) { intr_args(n, 0, 0); ar_w(0xD5033FDF); res = ty_void; }
+    else if (is_name(c, "rdtsc")) { intr_args(n, 0, 0); ar_sysreg_read(ar(RAX), 0xDF02); }                                  // mrs rax, cntvct_el0
+    else if (is_name(c, "icache_sync")) {                                                                                  // make the 32 bytes at p executable after they were written
+        intr_args(n, 1, 1);
+        load(RAX, RBP, iofs[0], 8, 0);
+        for (k in 0..2) {
+            if (k == 1) { ar_w(0x91000000 | (31 << 10) | (ar(RAX) << 5) | ar(RAX)); }                                    // add rax, rax, #31
+            ar_w(0xD50B7B20 | ar(RAX));                                                                                  // dc cvau, rax
+            ar_w(0xD5033B9F);                                                                                            // dsb ish
+            ar_w(0xD50B7520 | ar(RAX));                                                                                  // ic ivau, rax
+            ar_w(0xD5033B9F);
+        }
+        ar_w(0xD5033FDF);                                                                                                // isb
+        res = ty_void;
+    }
+    else if (is_name(c, "sysreg_read")) {
+        if (n->ival != 1) { nerr(n, "sysreg_read takes the system register id (op0:op1:CRn:CRm:op2 as 16 bits, e.g. 0xC600 for VBAR_EL1)"); }
+        ar_sysreg_read(ar(RAX), csr_num(n->b));
+    } else if (is_name(c, "sysreg_write")) {
+        if (n->ival != 2) { nerr(n, "sysreg_write takes the system register id and a value"); }
+        let id = csr_num(n->b);
+        let vt = gen_val(n->b->next);
+        if (!(is_intlike(vt) || vt->kind == T_PTR)) { nerr(n, "the value of a system register write must be an integer"); }
+        ar_sysreg_write(id, ar(RAX));
+        res = ty_void;
+    } else if (is_name(c, "atomic_xchg") || is_name(c, "atomic_add") || is_name(c, "atomic_cas")) {
+        if (is_name(c, "atomic_cas")) {
+            intr_args(n, 3, 3);
+            load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0); load(RDX, RBP, iofs[2], 8, 0);
+            ar_w(0xC85F7C00 | (ar(RCX) << 5) | AR_T3);                         // ldxr x16, [x3]
+            ar_w(0xEB00001F | (ar(RAX) << 16) | (AR_T3 << 5));                 // cmp x16, rax
+            ar_w(0x54000001 | (3 << 5));                                       // b.ne done
+            ar_w(0xC8007C00 | (AR_T5 << 16) | (ar(RCX) << 5) | ar(RDX));       // stxr w15, rdx, [x3]
+            ar_w(0x35000000 | (((0 - 16) >> 2) & 0x7FFFF) << 5 | AR_T5);       // cbnz w15, retry
+            ar_mov(ar(RAX), AR_T3);
+        } else {
+            intr_args(n, 2, 2);
+            load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0);
+            ar_w(0xC85F7C00 | (ar(RCX) << 5) | AR_T3);                         // retry: ldxr x16, [x3]
+            if (is_name(c, "atomic_xchg")) {
+                ar_w(0xC8007C00 | (AR_T5 << 16) | (ar(RCX) << 5) | ar(RAX));   // stxr w15, rax, [x3]
+                ar_w(0x35000000 | ((((0 - 8) >> 2) & 0x7FFFF) << 5) | AR_T5);
+            } else {
+                ar_w(0x8B000000 | (ar(RAX) << 16) | (AR_T3 << 5) | AR_T4);     // add x17, x16, rax
+                ar_w(0xC8007C00 | (AR_T5 << 16) | (ar(RCX) << 5) | AR_T4);
+                ar_w(0x35000000 | ((((0 - 12) >> 2) & 0x7FFFF) << 5) | AR_T5);
+            }
+            ar_mov(ar(RAX), AR_T3);
+        }
+    } else { return null; }
+    frame_cur = mark;
+    return res;
+}
+
+/// intrinsics of the RISC-V targets; returns null for names it does not own (the common ones follow in gen_intrinsic)
+fn gen_intrinsic_rv(n: *Node) -> *Type {
+    if (isa == ISA_A64) { return gen_intrinsic_a64(n); }
+    let c = n->a;
+    let mark = frame_cur;
+    var res: *Type = ty_int;
+    if (is_name(c, "syscall")) {
+        if (isa != ISA_RV64 || out_kind != OUT_EXE) { nerr(n, "syscall exists only for riscv64 Linux programs (use --target=riscv64)"); }
+        let cnt = intr_args(n, 1, 7);
+        for (k in 1..cnt) {
+            var r = RDI;
+            if (k == 1) { r = RDI; } else if (k == 2) { r = RSI; } else if (k == 3) { r = RDX; }
+            else if (k == 4) { r = R10; } else if (k == 5) { r = R8; } else { r = R9; }
+            load(r, RBP, iofs[k], 8, 0);
+        }
+        load(RAX, RBP, iofs[0], 8, 0);
+        syscall_();
+    }
+    else if (is_name(c, "inb") || is_name(c, "inw") || is_name(c, "inl") || is_name(c, "outb") || is_name(c, "outw") || is_name(c, "outl") ||
+             false) { nerr(n, "this intrinsic belongs to x86-64 (RISC-V uses memory-mapped I/O through pointers)"); }
+    else if (is_name(c, "cli") || is_name(c, "irq_disable")) { intr_args(n, 0, 0); rv_csr(7, 0, 0x300, 8); res = ty_void; }       // csrci mstatus, MIE
+    else if (is_name(c, "sti") || is_name(c, "irq_enable")) { intr_args(n, 0, 0); rv_csr(6, 0, 0x300, 8); res = ty_void; }        // csrsi mstatus, MIE
+    else if (is_name(c, "hlt") || is_name(c, "wfi")) { intr_args(n, 0, 0); rv_w(0x10500073); res = ty_void; }
+    else if (is_name(c, "pause")) { intr_args(n, 0, 0); rv_w(0x0100000F); res = ty_void; }
+    else if (is_name(c, "nop")) { intr_args(n, 0, 0); rv_w(0x00000013); res = ty_void; }
+    else if (is_name(c, "int3") || is_name(c, "ebreak")) { intr_args(n, 0, 0); rv_w(0x00100073); res = ty_void; }
+    else if (is_name(c, "ud2")) { intr_args(n, 0, 0); rv_w(0x00000000); res = ty_void; }
+    else if (is_name(c, "ecall")) { intr_args(n, 0, 0); rv_w(0x00000073); res = ty_void; }
+    else if (is_name(c, "mfence") || is_name(c, "fence")) { intr_args(n, 0, 0); rv_w(0x0FF0000F); res = ty_void; }
+    else if (is_name(c, "fence_i")) { intr_args(n, 0, 0); rv_w(0x0000100F); res = ty_void; }
+    else if (is_name(c, "icache_sync")) { intr_args(n, 1, 1); rv_w(0x0000100F); res = ty_void; }
+    else if (is_name(c, "rdtsc")) { intr_args(n, 0, 0); rv_csr(2, rvr(RAX), 0xC00, 0); }                                         // csrr rax, cycle
+    else if (is_name(c, "csr_read")) {
+        if (n->ival != 1) { nerr(n, "csr_read takes the CSR number"); }
+        rv_csr(2, rvr(RAX), csr_num(n->b), 0);
+    } else if (is_name(c, "csr_write") || is_name(c, "csr_set") || is_name(c, "csr_clear")) {
+        if (n->ival != 2) { nerr(n, "csr_write / csr_set / csr_clear take the CSR number and a value"); }
+        let csr = csr_num(n->b);
+        let vt = gen_val(n->b->next);
+        if (!(is_intlike(vt) || vt->kind == T_PTR)) { nerr(n, "the value of a CSR write must be an integer"); }
+        if (is_name(c, "csr_write")) { rv_csr(1, 0, csr, rvr(RAX)); res = ty_void; }
+        else if (is_name(c, "csr_set")) { rv_csr(2, rvr(RAX), csr, rvr(RAX)); }                                                   // returns the old value
+        else { rv_csr(3, rvr(RAX), csr, rvr(RAX)); }
+    } else if (is_name(c, "atomic_xchg") || is_name(c, "atomic_add") || is_name(c, "atomic_cas")) {
+        if (rv_ext_a == 0) { nerr(n, "atomic instructions need the A extension (add 'a' to -march, e.g. -march=rv32ima)"); }
+        if (is_name(c, "atomic_cas")) {
+            intr_args(n, 3, 3);
+            load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0); load(RDX, RBP, iofs[2], 8, 0);
+            rv_lr(RV_T3, rvr(RCX));
+            rv_B(1, RV_T3, rvr(RAX), 12);
+            rv_sc(RV_T4, rvr(RCX), rvr(RDX));
+            rv_B(1, RV_T4, RV_ZERO, -12);
+            rv_mv(rvr(RAX), RV_T3);
+        } else {
+            intr_args(n, 2, 2);
+            load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0);
+            rv_amo(is_name(c, "atomic_xchg") ? 1 : 0, rvr(RAX), rvr(RCX), rvr(RAX));
+        }
+    } else { return null; }
+    frame_cur = mark;
+    return res;
+}
+
+fn gen_intrinsic(n: *Node) -> *Type {
+    if (isa != 0) { let rvr_t = gen_intrinsic_rv(n); if (rvr_t != null) { return rvr_t; } }
+    let c = n->a;
+    let mark = frame_cur;
+    var res: *Type = ty_int;
+    if (is_name(c, "syscall")) {
+        if (win64 != 0) { nerr(n, "syscall is a Linux intrinsic; it does not exist on Windows"); }
+        let cnt = intr_args(n, 1, 7);
+        for (k in 1..cnt) {
+            var r = RDI;
+            if (k == 1) { r = RDI; } else if (k == 2) { r = RSI; } else if (k == 3) { r = RDX; }
+            else if (k == 4) { r = R10; } else if (k == 5) { r = R8; } else { r = R9; }
+            load(r, RBP, iofs[k], 8, 0);
+        }
+        load(RAX, RBP, iofs[0], 8, 0);
+        if (out_kind == OUT_MACHO || out_kind == OUT_DYLIB) { mov_ri(R11, 0x2000000); alu_rr(ALU_OR, RAX, R11); }   // BSD syscall class
+        syscall_();
+    } else if (is_name(c, "inb") || is_name(c, "inw") || is_name(c, "inl")) {
+        intr_args(n, 1, 1);
+        load(RDX, RBP, iofs[0], 8, 0);
+        mov_ri(RAX, 0);
+        if (is_name(c, "inb")) { xb(0xEC); } else if (is_name(c, "inw")) { xb(0x66); xb(0xED); } else { xb(0xED); }
+    } else if (is_name(c, "outb") || is_name(c, "outw") || is_name(c, "outl")) {
+        intr_args(n, 2, 2);
+        load(RDX, RBP, iofs[0], 8, 0);
+        load(RAX, RBP, iofs[1], 8, 0);
+        if (is_name(c, "outb")) { xb(0xEE); } else if (is_name(c, "outw")) { xb(0x66); xb(0xEF); } else { xb(0xEF); }
+        res = ty_void;
+    } else if (is_name(c, "fsqrt")) {
+        intr_flt = 1;
+        intr_args(n, 1, 1);
+        intr_flt = 0;
+        load_x(0, RBP, iofs[0]);
+        sse_rr(0xF2, 0x51, 0, 0);
+        movq_rx(RAX, 0);
+        res = ty_f64;
+    } else if (is_name(c, "fabs")) {
+        intr_flt = 1;
+        intr_args(n, 1, 1);
+        intr_flt = 0;
+        load(RAX, RBP, iofs[0], 8, 0);
+        btr63(RAX);
+        res = ty_f64;
+    } else if (is_name(c, "cli")) { intr_args(n, 0, 0); xb(0xFA); res = ty_void; }
+    else if (is_name(c, "sti")) { intr_args(n, 0, 0); xb(0xFB); res = ty_void; }
+    else if (is_name(c, "hlt")) { intr_args(n, 0, 0); xb(0xF4); res = ty_void; }
+    else if (is_name(c, "pause")) { intr_args(n, 0, 0); xb(0xF3); xb(0x90); res = ty_void; }
+    else if (is_name(c, "int3")) { intr_args(n, 0, 0); xb(0xCC); res = ty_void; }
+    else if (is_name(c, "ud2")) { intr_args(n, 0, 0); xb(0x0F); xb(0x0B); res = ty_void; }
+    else if (is_name(c, "mfence")) { intr_args(n, 0, 0); xb(0x0F); xb(0xAE); xb(0xF0); res = ty_void; }
+    else if (is_name(c, "rdtsc")) { intr_args(n, 0, 0); xb(0x0F); xb(0x31); shl_i(RDX, 32); alu_rr(ALU_OR, RAX, RDX); }
+    else if (is_name(c, "atomic_xchg")) {
+        intr_args(n, 2, 2);
+        load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0);
+        xb(0x48); xb(0x87); xb(0x01);
+    } else if (is_name(c, "atomic_add")) {
+        intr_args(n, 2, 2);
+        load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0);
+        xb(0xF0); xb(0x48); xb(0x0F); xb(0xC1); xb(0x01);
+    } else if (is_name(c, "atomic_cas")) {
+        intr_args(n, 3, 3);
+        load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0); load(RDX, RBP, iofs[2], 8, 0);
+        xb(0xF0); xb(0x48); xb(0x0F); xb(0xB1); xb(0x11);
+    } else if (is_name(c, "fnaddr")) {
+        if (n->ival != 1 || n->b->kind != N_ID) { nerr(n, "fnaddr takes the name of a function"); }
+        let f = map_get(syms, n->b->name) as *Sym;
+        if (f == null || f->kind != S_FUNC || f->is_ext != 0) { nerr(n, "fnaddr needs a function defined in this program"); }
+        f->used = 1;
+        let at = lea_rip(RAX);
+        if (n_fa >= 16384) { die("too many fnaddr uses"); }
+        fa_at[n_fa] = at; fa_sym[n_fa] = f as int; n_fa++;
+    } else if (is_name(c, "callp")) {
+        let cnt = intr_args(n, 1, 7);
+        for (k in 1..cnt) { if (k - 1 < nregs) { load(argreg[k - 1], RBP, iofs[k], 8, 0); } }
+        load(R11, RBP, iofs[0], 8, 0);
+        if (cnt > nregs + 1) { nerr(n, "callp takes at most the register arguments of the target ABI"); }
+        let extra = (depth % 2 != 0 ? 8 : 0) + (win64 != 0 ? 32 : 0);
+        if (extra != 0) { alu_ri(ALU_SUB, RSP, extra); }
+        call_r11();
+        if (extra != 0) { alu_ri(ALU_ADD, RSP, extra); }
+    } else { nerr(c, "undefined function"); }
+    frame_cur = mark;
+    return res;
+}
+
+fn is_intrinsic(name: *u8) -> bool {
+    return streq(name, "syscall") || streq(name, "inb") || streq(name, "inw") || streq(name, "inl") || streq(name, "outb") ||
+           streq(name, "outw") || streq(name, "outl") || streq(name, "cli") || streq(name, "sti") || streq(name, "hlt") ||
+           streq(name, "pause") || streq(name, "int3") || streq(name, "ud2") || streq(name, "mfence") || streq(name, "rdtsc") ||
+           streq(name, "atomic_xchg") || streq(name, "atomic_add") || streq(name, "atomic_cas") || streq(name, "fnaddr") ||
+           streq(name, "callp") || streq(name, "fsqrt") || streq(name, "fabs") ||
+           (isa != 0 && (streq(name, "wfi") || streq(name, "nop") || streq(name, "ecall") || streq(name, "ebreak") || streq(name, "fence") ||
+                         streq(name, "fence_i") || streq(name, "icache_sync") || streq(name, "sysreg_read") || streq(name, "sysreg_write") || streq(name, "isb") || streq(name, "wfe") || streq(name, "csr_read") || streq(name, "csr_write") || streq(name, "csr_set") ||
+                         streq(name, "csr_clear") || streq(name, "irq_enable") || streq(name, "irq_disable")));
+}
+
+fn node_at(kind: int, src: *Node) -> *Node {
+    let m = alloc(sizeof(Node)) as *Node;
+    m->kind = kind; m->line = src->line; m->col = src->col; m->file = src->file;
+    return m;
+}
+
+/// Type of an expression, found by generating its code and discarding it.
+fn expr_type(n: *Node) -> *Type {
+    let sv_len = tx->len; let sv_fix = n_fixups; let sv_lab = n_labels; let sv_dep = depth; let sv_fr = frame_cur;
+    let sv_rel = m_relocs->len; let sv_calls = n_calls; let sv_fa = n_fa; let sv_loc = loc_n; let sv_bind = last_bind;
+    let t = gen_expr(n);
+    tx->len = sv_len; n_fixups = sv_fix; n_labels = sv_lab; depth = sv_dep; frame_cur = sv_fr;
+    m_relocs->len = sv_rel; n_calls = sv_calls; n_fa = sv_fa; loc_n = sv_loc; last_bind = sv_bind;
+    return t;
+}
+
+fn type_key(t: *Type) -> *u8 {
+    if (t->kind == T_PTR && t->base == ty_u8) { return intern("string"); }
+    if (t->kind == T_STRUCT) { return t->sd->name; }
+    if (t->name != null) { return t->name; }
+    return intern(type_str(t));
+}
+
+/// receiver.method(args) and Type.func(args): rewritten into a direct call of "Type.method"
+fn gen_method_call(n: *Node) -> *Type {
+    let c = n->a;
+    let recv = c->a;
+    var fname: *u8 = null;
+    var args: *Node = n->b;
+    var cnt = n->ival;
+    if (recv->kind == N_ID && local_find(recv->name) == null && map_get(syms, recv->name) == null && map_get(type_map, recv->name) != null) {
+        fname = qualified(recv->name, c->name);                 // static call: Type.func(args)
+    } else {
+        var rt = expr_type(recv);
+        var obj = recv;
+        if (rt->kind == T_PTR && rt->base->kind == T_STRUCT) { rt = rt->base; }
+        let key = type_key(rt);
+        fname = qualified(key, c->name);
+        let f = map_get(syms, fname) as *Sym;
+        if (f == null || f->kind != S_FUNC) {
+            // a field holding data is not callable
+            nerr(c, "no such method");
+        }
+        // the first parameter decides how the receiver is passed
+        if (f->params != null && f->params->ty->kind == T_PTR && rt->kind == T_STRUCT && expr_type(recv)->kind == T_STRUCT) {
+            let amp = node_at(N_UNARY, recv);
+            amp->op = '&'; amp->a = recv;
+            obj = amp;
+        }
+        let first = node_at(N_EXPR, n);
+        memcpy8(first as *u8, obj as *u8, sizeof(Node));
+        first->next = n->b;
+        args = first;
+        cnt = n->ival + 1;
+    }
+    let id = node_at(N_ID, c);
+    id->name = fname;
+    let call = node_at(N_CALL, n);
+    call->a = id; call->b = args; call->ival = cnt;
+    if (map_get(syms, fname) == null) { nerr(c, "no such function or method"); }
+    return gen_call(call);
+}
+
+fn fn_type_of(f: *Sym) -> *Type {
+    let ps = alloc(64 * 8) as *int;
+    var np = 0;
+    var p = f->params;
+    while (p != null) { ps[np] = p->ty as int; np++; p = p->next; }
+    return fn_type(f->ty, np, ps);
+}
+
+/// the function type of a callee expression when it is a function-pointer value, else null
+fn callee_fn_type(c: *Node) -> *Type {
+    if (c->kind == N_ID) {
+        let s = local_find(c->name);
+        if (s != null) { return s->ty->kind == T_FN ? s->ty : null; }
+        let g = map_get(syms, c->name) as *Sym;
+        if (g != null && g->kind == S_GLOBAL && g->ty->kind == T_FN) { return g->ty; }
+        return null;
+    }
+    if (c->kind == N_FIELD) {
+        if (c->a->kind == N_ID && local_find(c->a->name) == null && map_get(syms, c->a->name) == null) { return null; }   // Type.func(...)
+        var rt = expr_type(c->a);
+        if (rt->kind == T_PTR) { rt = rt->base; }
+        if (rt->kind != T_STRUCT) { return null; }
+        let f = find_field(rt->sd, c->name);
+        if (f != null && f->ty->kind == T_FN) { return f->ty; }
+        return null;
+    }
+    if (c->kind == N_INDEX || c->kind == N_CALL || (c->kind == N_UNARY && c->op == '*')) {
+        let t = expr_type(c);
+        return t->kind == T_FN ? t : null;
+    }
+    return null;
+}
+
+// ------------------------------------------------------------------ built-ins that look at argument types (print, str, len, f-strings ...)
+// builtins.kc supplies the __bi_* helpers; here a call such as print(a, "x", 2.5) is rewritten into a chain of helper calls chosen by the
+// static type of every argument.  A program's own function of the same name always takes precedence (gen_call looks it up first).
+fn is_magic(name: *u8) -> bool {
+    return streq(name, "print") || streq(name, "println") || streq(name, "str") || streq(name, "len") || streq(name, "typeof") ||
+           streq(name, "int") || streq(name, "float") || streq(name, "assert") || streq(name, "assert_eq") ||
+           streq(name, "__fs_new") || streq(name, "__fs_add") || streq(name, "__fs_end") ||
+           streq(name, "printf") || streq(name, "sprintf") || streq(name, "format") || streq(name, "eprintf") ||
+           streq(name, "qsort") || streq(name, "bsearch") || streq(name, "sum") || streq(name, "any") || streq(name, "all") ||
+           streq(name, "find") || streq(name, "find_index") || streq(name, "each") || streq(name, "reduce");
+}
+
+/// built-ins of the interpreter that return or grow dynamic arrays and objects: kcs has fixed arrays only
+fn is_dynamic_builtin(name: *u8) -> bool {
+    return streq(name, "map") || streq(name, "filter") || streq(name, "zip") || streq(name, "sorted") || streq(name, "keys") ||
+           streq(name, "values") || streq(name, "items") || streq(name, "has") || streq(name, "push") || streq(name, "range");
+}
+
+fn is_str_ty(t: *Type) -> bool { return t->kind == T_PTR && (t->base == ty_u8 || t->base == ty_i8); }
+
+fn copy_node(n: *Node) -> *Node {
+    let m = alloc(sizeof(Node)) as *Node;
+    memcpy8(m as *u8, n as *u8, sizeof(Node));
+    m->next = null;
+    return m;
+}
+
+fn mk_str(src: *Node, s: *u8) -> *Node { let m = node_at(N_STR, src); m->name = s; m->slen = slen(s); return m; }
+fn mk_int(src: *Node, v: int) -> *Node { let m = node_at(N_INT, src); m->ival = v; return m; }
+
+/// helper(a1, a2, ...) as an AST call node; the argument nodes are copied so that their `next` links stay intact
+fn mk_call5(src: *Node, name: *u8, a1: *Node, a2: *Node, a3: *Node, a4: *Node, a5: *Node) -> *Node {
+    let id = node_at(N_ID, src);
+    id->name = intern(name);
+    let call = node_at(N_CALL, src);
+    call->a = id;
+    var last: *Node = null;
+    var args: int[5];
+    args[0] = a1 as int; args[1] = a2 as int; args[2] = a3 as int; args[3] = a4 as int; args[4] = a5 as int;
+    for (i in 0..5) {
+        let a = args[i] as *Node;
+        if (a == null) { continue; }
+        let c = copy_node(a);
+        if (last == null) { call->b = c; } else { last->next = c; }
+        last = c;
+        call->ival++;
+    }
+    return call;
+}
+fn mk_call2(src: *Node, name: *u8, a1: *Node, a2: *Node) -> *Node { return mk_call5(src, name, a1, a2, null, null, null); }
+fn mk_call1(src: *Node, name: *u8, a1: *Node) -> *Node { return mk_call5(src, name, a1, null, null, null, null); }
+
+fn is_place(a: *Node) -> bool {
+    return a->kind == N_ID || a->kind == N_FIELD || a->kind == N_INDEX || (a->kind == N_UNARY && a->op == '*');
+}
+
+/// the declared type of a place expression (arrays keep their array type; an ordinary expression is typed by generating it)
+fn place_type(a: *Node) -> *Type {
+    if (a->kind == N_ID) {
+        let s = local_find(a->name);
+        if (s != null) { return s->ty; }
+        let g = map_get(syms, a->name) as *Sym;
+        if (g != null && g->kind == S_GLOBAL) { return g->ty; }
+    } else if (a->kind == N_FIELD) {
+        var bt = place_type(a->a);
+        if (bt->kind == T_PTR) { bt = bt->base; }
+        if (bt->kind == T_STRUCT) {
+            let fl = find_field(bt->sd, a->name);
+            if (fl != null) { return fl->ty; }
+        }
+    } else if (a->kind == N_INDEX) {
+        let bt = place_type(a->a);
+        if (bt->kind == T_ARR) { return bt->base; }
+    }
+    return expr_type(a);
+}
+
+/// `f` is an expression yielding the formatter; the result is an expression that appends `a` to it and yields the formatter again
+fn lower_fmt(f: *Node, a: *Node, depth_: int) -> *Node {
+    let vsp = var_param_of(a);
+    if (vsp != null) {
+        let ve = vsp->ty->base;
+        if (ve->kind == T_INT || ve->kind == T_BOOL || ve->kind == T_FLT) { return mk_call5(a, "__bi_farr", f, a, var_count_node(a), mk_int(a, ve->size), mk_int(a, elem_kind(ve))); }
+    }
+    let t = place_type(a);
+    if (t->kind == T_INT) {
+        if (is_u64(t)) { return mk_call2(a, "__bi_fuint", f, a); }
+        return mk_call2(a, "__bi_fint", f, a);
+    }
+    if (t->kind == T_BOOL) { return mk_call2(a, "__bi_fbool", f, a); }
+    if (t->kind == T_FLT) { return mk_call2(a, "__bi_fflt", f, a); }
+    if (t->kind == T_PTR) {
+        if (t->base == ty_u8 || t->base == ty_i8) { return mk_call2(a, "__bi_fstr", f, a); }
+        return mk_call2(a, "__bi_fptr", f, a);
+    }
+    if (t->kind == T_FN) { return mk_call2(a, "__bi_fstr", f, mk_str(a, "<fn>")); }
+    if (t->kind == T_ARR) {
+        let e = t->base;
+        if (e == ty_u8 || e == ty_i8) { return mk_call3(a, "__bi_fstrn", f, a, mk_int(a, t->len)); }
+        if (e->kind == T_INT || e->kind == T_BOOL || e->kind == T_FLT) {
+            var kind = 0;
+            if (e->kind == T_INT && e->sgn == 0) { kind = 1; }
+            if (e->kind == T_FLT) { kind = e->size == 4 ? 3 : 2; }
+            if (e->kind == T_BOOL) { kind = 4; }
+            return mk_call5(a, "__bi_farr", f, a, mk_int(a, t->len), mk_int(a, e->size), mk_int(a, kind));
+        }
+        if (!is_place(a)) { nerr(a, "print: an array of structs or arrays must be a variable"); }
+        if (depth_ > 3 || t->len > 64) { nerr(a, "print: array or struct nested too deeply or too long to print"); }
+        var r = mk_call2(a, "__bi_fstr", f, mk_str(a, "["));
+        for (i in 0..t->len) {
+            if (i > 0) { r = mk_call2(a, "__bi_fstr", r, mk_str(a, ", ")); }
+            let ix = node_at(N_INDEX, a);
+            ix->a = a; ix->b = mk_int(a, i);
+            r = lower_fmt(r, ix, depth_ + 1);
+        }
+        return mk_call2(a, "__bi_fstr", r, mk_str(a, "]"));
+    }
+    if (t->kind == T_STRUCT) {
+        if (!is_place(a)) { nerr(a, "print: a struct value must be a variable (assign it to one first)"); }
+        if (depth_ > 3) { nerr(a, "print: structs nested too deeply to print"); }
+        if (t->sd->defined == 0) { nerr(a, "print: incomplete struct type"); }
+        if (t->sd->is_union != 0) { return mk_call2(a, "__bi_fstr", f, mk_str(a, "<union>")); }
+        let head = buf_new();
+        put_str(head, t->sd->name); put_str(head, " { "); put8(head, 0);
+        var r = mk_call2(a, "__bi_fstr", f, mk_str(a, head->p));
+        var fl = t->sd->fields;
+        var first = true;
+        while (fl != null) {
+            let lb = buf_new();
+            if (!first) { put_str(lb, ", "); }
+            put_str(lb, fl->name); put_str(lb, ": "); put8(lb, 0);
+            r = mk_call2(a, "__bi_fstr", r, mk_str(a, lb->p));
+            let fa = node_at(N_FIELD, a);
+            fa->a = a; fa->name = fl->name;
+            r = lower_fmt(r, fa, depth_ + 1);
+            first = false;
+            fl = fl->next;
+        }
+        return mk_call2(a, "__bi_fstr", r, mk_str(a, " }"));
+    }
+    nerr(a, "a void value cannot be printed or formatted");
+    return null;
+}
+fn mk_call3(src: *Node, name: *u8, a1: *Node, a2: *Node, a3: *Node) -> *Node { return mk_call5(src, name, a1, a2, a3, null, null); }
+
+fn type_word(t: *Type) -> *u8 {
+    if (t->kind == T_INT) { return "int"; }
+    if (t->kind == T_BOOL) { return "bool"; }
+    if (t->kind == T_FLT) { return "float"; }
+    if (t->kind == T_PTR) { if (t->base == ty_u8 || t->base == ty_i8) { return "string"; } return "pointer"; }
+    if (t->kind == T_ARR) { return "array"; }
+    if (t->kind == T_FN) { return "fn"; }
+    if (t->kind == T_STRUCT) { return t->sd->name; }
+    return "void";
+}
+
+
+/// `&a[0]` for an array expression
+fn mk_elem_addr(src: *Node, a: *Node) -> *Node {
+    let ix = node_at(N_INDEX, src);
+    ix->a = copy_node(a);
+    ix->b = mk_int(src, 0);
+    let u = node_at(N_UNARY, src);
+    u->op = '&';
+    u->a = ix;
+    return u;
+}
+
+/// push one printf argument onto the pending argument block, by its static type
+fn push_pf(pf: *Node, a: *Node) -> *Node {
+    let t = place_type(a);
+    if (t->kind == T_INT) {
+        if (is_u64(t)) { return mk_call2(a, "__bi_pf_u", pf, a); }
+        return mk_call2(a, "__bi_pf_i", pf, a);
+    }
+    if (t->kind == T_BOOL) { return mk_call2(a, "__bi_pf_b", pf, a); }
+    if (t->kind == T_FLT) { return mk_call2(a, "__bi_pf_f", pf, a); }
+    if (t->kind == T_PTR) {
+        if (is_str_ty(t)) { return mk_call2(a, "__bi_pf_s", pf, a); }
+        return mk_call2(a, "__bi_pf_p", pf, a);
+    }
+    // arrays, structs, functions: their text form (what print shows), as a temporary string
+    return mk_call2(a, "__bi_pf_ts", pf, mk_call1(a, "__bi_fend", lower_fmt(mk_call1(a, "__bi_fnew", null), a, 0)));
+}
+
+/// qsort bsearch sum any all find each reduce on a fixed array (its length is known) or on a pointer plus a count
+fn gen_array_builtin(n: *Node, name: *u8, args: *int, na: int) -> *Type {
+    let a0 = args[0] as *Node;
+    let t0 = place_type(a0);
+    var ptr: *Node = null;
+    var cnt: *Node = null;
+    var first = 1;                                         // index of the first argument after the array (or pointer and count)
+    if (t0->kind == T_ARR) { ptr = mk_elem_addr(n, a0); cnt = mk_int(n, t0->len); }
+    else if (t0->kind == T_PTR && na >= 2) { ptr = a0; cnt = args[1] as *Node; first = 2; }
+    else { nerr(a0, name_msg("", name, "() needs an array (or a pointer and an element count) as its first argument")); }
+    let rest = na - first;
+    var fnm = "";
+    var lo = 0;
+    var hi = 0;
+    if (streq(name, "qsort")) { fnm = "__bi_qsort"; lo = 1; hi = 1; }
+    else if (streq(name, "bsearch")) { fnm = "__bi_bsearch"; lo = 2; hi = 2; }
+    else if (streq(name, "sum")) { fnm = "__bi_sum"; lo = 0; hi = 0; }
+    else if (streq(name, "any")) { fnm = "__bi_any"; lo = 1; hi = 1; }
+    else if (streq(name, "all")) { fnm = "__bi_all"; lo = 1; hi = 1; }
+    else if (streq(name, "find")) { fnm = "__bi_find"; lo = 1; hi = 1; }
+    else if (streq(name, "find_index")) { fnm = "__bi_find_index"; lo = 1; hi = 1; }
+    else if (streq(name, "each")) { fnm = "__bi_each"; lo = 1; hi = 1; }
+    else { fnm = "__bi_reduce"; lo = 1; hi = 2; }
+    if (rest < lo || rest > hi) { nerr(n, name_msg("wrong number of arguments to ", name, "()")); }
+    if (streq(name, "reduce") && rest == 1) { fnm = "__bi_reduce0"; }
+    let x1 = rest >= 1 ? (args[first] as *Node) : null;
+    let x2 = rest >= 2 ? (args[first + 1] as *Node) : null;
+    return gen_call(mk_call5(n, fnm, ptr, cnt, x1, x2, null));
+}
+
+/// calls of a few builtins.kc functions that also accept a one-character string where they want a character code (or return a string
+/// when given a string): is* / toupper / tolower / strchr / strrchr.  Returns null when the call is an ordinary one.
+fn overload_call(n: *Node, f: *Sym) -> *Type {
+    let nm = n->a->name;
+    if (n->ival < 1) { return null; }
+    let a0 = n->b;
+    let upl = streq(nm, "toupper") || streq(nm, "tolower");
+    let isf = streq(nm, "isupper") || streq(nm, "islower") || streq(nm, "isdigit") || streq(nm, "isspace") || streq(nm, "ispunct") ||
+              streq(nm, "isxdigit") || streq(nm, "iscntrl") || streq(nm, "isprint") || streq(nm, "isgraph") || streq(nm, "isalpha") || streq(nm, "isalnum");
+    if ((upl || isf) && n->ival == 1 && is_str_ty(place_type(a0))) {
+        if (upl) { return gen_call(mk_call1(n, streq(nm, "toupper") ? "__bi_toupper_s" : "__bi_tolower_s", a0)); }
+        return gen_call_sym(mk_call1(n, nm, mk_call1(n, "__bi_ch1", a0)), f);
+    }
+    if ((streq(nm, "strchr") || streq(nm, "strrchr")) && n->ival == 2) {
+        let a1 = a0->next;
+        if (is_str_ty(place_type(a1))) { return gen_call_sym(mk_call2(n, nm, a0, mk_call1(n, "__bi_ch1", a1)), f); }
+    }
+    return null;
+}
+
+fn gen_magic(n: *Node) -> *Type {
+    let name = n->a->name;
+    if (map_get(syms, intern("__bi_fnew")) == null) {
+        nerr(n->a, name_msg("the built-in '", name, "' needs the runtime (builtins.kc): drop -ffreestanding / -nostdlib, or add import \"builtins.kc\";"));
+    }
+    var args: int[16];
+    var na = 0;
+    var a = n->b;
+    while (a != null && na < 16) { args[na] = a as int; na++; a = a->next; }
+    if (streq(name, "print") || streq(name, "println")) {
+        var f = mk_call1(n, "__bi_fnew", null);
+        for (i in 0..na) {
+            if (i > 0) { f = mk_call2(n, "__bi_fstr", f, mk_str(n, " ")); }
+            f = lower_fmt(f, args[i] as *Node, 0);
+        }
+        return gen_call(mk_call1(n, "__bi_fprint", f));
+    }
+    if (streq(name, "__fs_new")) { return gen_call(mk_call1(n, "__bi_fnew", null)); }
+    if (streq(name, "__fs_add")) { return gen_call(lower_fmt(args[0] as *Node, args[1] as *Node, 0)); }
+    if (streq(name, "__fs_end")) { return gen_call(mk_call1(n, "__bi_fend", args[0] as *Node)); }
+
+    if (streq(name, "printf") || streq(name, "sprintf") || streq(name, "format") || streq(name, "eprintf")) {
+        let fx = args[0] as *Node;
+        if (!is_str_ty(place_type(fx))) { nerr(fx, name_msg("", name, "(): the format must be a string")); }
+        var pf = mk_call2(n, "__bi_pf_new", fx, mk_str(n, name));
+        for (i in 1..na) { pf = push_pf(pf, args[i] as *Node); }
+        var runner = "__bi_pf_str";
+        if (streq(name, "printf")) { runner = "__bi_pf_print"; } else if (streq(name, "eprintf")) { runner = "__bi_pf_eprint"; }
+        return gen_call(mk_call1(n, runner, pf));
+    }
+    if (streq(name, "qsort") || streq(name, "bsearch") || streq(name, "sum") || streq(name, "any") || streq(name, "all") ||
+        streq(name, "find") || streq(name, "find_index") || streq(name, "each") || streq(name, "reduce")) { return gen_array_builtin(n, name, args, na); }
+    if (na < 1) { nerr(n, name_msg("'", name, "' needs an argument")); }
+    let x = args[0] as *Node;
+    let t = place_type(x);
+    if (streq(name, "str")) {
+        if (na != 1) { nerr(n, "str takes exactly 1 argument"); }
+        if (t->kind == T_PTR && (t->base == ty_u8 || t->base == ty_i8)) { return gen_val(x); }
+        return gen_call(mk_call1(n, "__bi_fend", lower_fmt(mk_call1(n, "__bi_fnew", null), x, 0)));
+    }
+    if (streq(name, "len")) {
+        if (na != 1) { nerr(n, "len takes exactly 1 argument"); }
+        if (var_param_of(x) != null) { return gen_val(var_count_node(x)); }
+        if (t->kind == T_ARR) { mov_ri(RAX, t->len); return ty_int; }
+        if (t->kind == T_PTR && (t->base == ty_u8 || t->base == ty_i8)) { return gen_call(mk_call1(n, "__bi_strlen", x)); }
+        nerr(n, "len needs a string or an array (a pointer does not know its length)");
+    }
+    if (streq(name, "typeof")) {
+        if (na != 1) { nerr(n, "typeof takes exactly 1 argument"); }
+        return gen_val(mk_str(n, type_word(t)));
+    }
+    if (streq(name, "int") || streq(name, "float")) {
+        if (na != 1) { nerr(n, name_msg("", name, " takes exactly 1 argument")); }
+        let isint = streq(name, "int");
+        if (t->kind == T_PTR && (t->base == ty_u8 || t->base == ty_i8)) { return gen_call(mk_call1(n, isint ? "__bi_atoi" : "__bi_atof", x)); }
+        if (!is_scalar(t) || t->kind == T_PTR || t->kind == T_FN) { nerr(x, name_msg("cannot convert this value with ", name, "()")); }
+        let c = node_at(N_CAST, n);
+        c->a = x; c->ty = isint ? ty_int : ty_f64;
+        return gen_val(c);
+    }
+    if (streq(name, "assert")) {
+        if (na < 1 || na > 2) { nerr(n, "assert takes a condition and an optional message"); }
+        let msg = na == 2 ? (args[1] as *Node) : mk_str(n, "");
+        return gen_call(mk_call5(n, "__bi_assert", x, msg, mk_str(n, n->file), mk_int(n, n->line), null));
+    }
+    if (streq(name, "assert_eq")) {
+        if (na < 2 || na > 3) { nerr(n, "assert_eq takes two values and an optional message"); }
+        let y = args[1] as *Node;
+        let msg = na == 3 ? (args[2] as *Node) : mk_str(n, "");
+        var fnm = "__bi_asserteq_i";
+        if (t->kind == T_FLT) { fnm = "__bi_asserteq_f"; }
+        else if (t->kind == T_PTR && (t->base == ty_u8 || t->base == ty_i8)) { fnm = "__bi_asserteq_s"; }
+        else if (!is_intlike(t)) { nerr(x, "assert_eq compares integers, booleans, floats and strings"); }
+        return gen_call(mk_call5(n, fnm, x, y, msg, mk_str(n, n->file), mk_int(n, n->line)));
+    }
+    undefined_name_error(n, "undefined function '", name, "function");
+    return null;
+}
+
+fn gen_map_find(name: *u8) -> *u8 { return map_get(gen_map, name); }
+
+fn gen_call(n: *Node) -> *Type {
+    let c = n->a;
+    if (c->kind == N_FIELD || c->kind == N_ID || c->kind == N_INDEX || c->kind == N_CALL || c->kind == N_UNARY) {
+        let ft = callee_fn_type(c);
+        if (ft != null) {
+            // call through a function pointer: synthesise a signature and call via r11
+            let sf = alloc(sizeof(Sym)) as *Sym;
+            sf->kind = S_FUNC; sf->ty = ft->base; sf->nparams = ft->len; sf->sec = 77;
+            var last: *Node = null;
+            for (i in 0..ft->len) {
+                let pn = node_at(N_PARAM, n);
+                pn->ty = ft->params[i] as *Type;
+                if (last == null) { sf->params = pn; } else { last->next = pn; }
+                last = pn;
+            }
+            let ct = gen_val(c);
+            sf->off = alloc_slot(8, 8);
+            store(RBP, sf->off, RAX, 8);
+            return gen_call_sym(n, sf);
+        }
+    }
+    if (c->kind == N_FIELD) { return gen_method_call(n); }
+    if (c->kind != N_ID) { nerr(n, "this expression cannot be called"); }
+    var f = map_get(syms, c->name) as *Sym;
+    if (f == null && local_find(c->name) == null && is_intrinsic(c->name)) { return gen_intrinsic(n); }
+    if (f == null && local_find(c->name) == null && is_magic(c->name) && gen_map_find(c->name) == null) { return gen_magic(n); }
+    if (f != null && f->kind == S_FUNC && f->node != null && f->node->weak != 0 && local_find(c->name) == null) {
+        let ov = overload_call(n, f);
+        if (ov != null) { return ov; }
+    }
+    if (f == null && is_dynamic_builtin(c->name) && gen_map_find(c->name) == null && local_find(c->name) == null) {
+        nerr(c, name_msg("the built-in '", c->name, "' builds dynamic arrays or objects, which kcs does not have (fixed arrays only): use a loop; printf, qsort, bsearch, sum, any, all, find, each and reduce work on fixed arrays"));
+    }
+    if (f == null) { f = generic_instance(n); }
+    if (f == null) { undefined_name_error(c, "undefined function '", c->name, "function"); }
+    if (f->kind != S_FUNC) { nerr(c, "this expression cannot be called"); }
+    return gen_call_sym(n, f);
+}
+
+fn unify(pat: *Type, act: *Type, phs: *int, binds: *int, nt: int) {
+    for (i in 0..nt) {
+        if (pat == (phs[i] as *Type)) { if (binds[i] == 0) { binds[i] = act as int; } return; }
+    }
+    if (pat->kind == T_PTR && act->kind == T_PTR) { unify(pat->base, act->base, phs, binds, nt); return; }
+    if (pat->kind == T_ARR && act->kind == T_ARR) { unify(pat->base, act->base, phs, binds, nt); return; }
+    if (pat->kind == T_FN && act->kind == T_FN && pat->len == act->len) {
+        unify(pat->base, act->base, phs, binds, nt);
+        for (i in 0..pat->len) { unify(pat->params[i] as *Type, act->params[i] as *Type, phs, binds, nt); }
+    }
+    if (pat->kind == T_STRUCT && act->kind == T_STRUCT && pat->sd->gen != null && pat->sd->gen == act->sd->gen) {      // Pair<T> against Pair<int>
+        for (i in 0..pat->sd->nargs) { unify(pat->sd->args[i] as *Type, act->sd->args[i] as *Type, phs, binds, nt); }
+    }
+}
+
+fn register_fn(n: *Node) -> *Sym {
+    let s = alloc(sizeof(Sym)) as *Sym;
+    s->kind = S_FUNC; s->name = n->name; s->ty = n->ty; s->nparams = n->ival; s->params = n->a;
+    s->is_static = n->flag; s->is_ext = n->op; s->defined = 1; s->node = n;
+    map_put(syms, n->name, s as *u8);
+    sym_chain(s);
+    n->sym = s;
+    return s;
+}
+
+/// call of a generic function: infer the type arguments from the argument types, instantiate, return the instance
+fn generic_instance(n: *Node) -> *Sym {
+    let name = n->a->name;
+    let gf = map_get(gen_map, name) as *GenFn;
+    if (gf == null) { return null; }
+    let phs = alloc(16 * 8) as *int;
+    for (i in 0..gf->nt) {
+        let ph = new_type(T_STRUCT, 0, 1);
+        ph->sd = alloc(sizeof(SDef)) as *SDef;
+        ph->sd->name = gf->tnames[i] as *u8;
+        phs[i] = ph as int;
+    }
+    let sig = parse_generic_sig(gf, phs);
+    if (n->ival != sig->ival) { nerr(n, "wrong number of arguments"); }
+    let binds = alloc(16 * 8) as *int;
+    var a = n->b;
+    var p = sig->a;
+    while (a != null) {
+        let at = expr_type(a);
+        unify(p->ty, at, phs, binds, gf->nt);
+        a = a->next; p = p->next;
+    }
+    let mb = buf_new();
+    put_str(mb, name); put8(mb, '<');
+    for (i in 0..gf->nt) {
+        if (binds[i] == 0) { nerr(n, "cannot infer a type parameter from the arguments"); }
+        if (i > 0) { put8(mb, ','); }
+        type_name_buf(mb, binds[i] as *Type);
+    }
+    put8(mb, '>'); put8(mb, 0);
+    let mangled = intern(mb->p);
+    let have = map_get(syms, mangled) as *Sym;
+    if (have != null) { return have; }
+    let node = instantiate_generic(gf, binds, mangled);
+    return register_fn(node);
+}
+
+var cl_kind: int[72];
+var cl_idx: int[72];
+var cl_nxmm: int;
+
+/// ABI placement of the arguments: kind 0 = integer register, 1 = xmm register, 2 = stack (cl_idx = register number).
+/// A hidden struct-result pointer, when present, occupies position 0. Returns the number of stack arguments.
+fn classify(nargs: int, params: *Node, first: int) -> int {
+    var ni = 0;
+    var nx = 0;
+    var ns = 0;
+    var p = params;
+    for (k in 0..nargs + first) {
+        var isf = false;
+        if (k >= first) { isf = p->ty->kind == T_FLT; p = p->next; }
+        var kind = 2;
+        var idx = 0;
+        if (win64 != 0) {
+            if (k < 4) { kind = isf ? 1 : 0; idx = k; }
+        } else if (isf) {
+            if (nx < 8) { kind = 1; idx = nx; nx++; }
+        } else if (ni < 6) { kind = 0; idx = ni; ni++; }
+        if (kind == 1 && win64 != 0) { nx = nx + 1; }
+        if (kind == 2) { ns++; }
+        cl_kind[k] = kind;
+        cl_idx[k] = idx;
+    }
+    cl_nxmm = nx;
+    return ns;
+}
+
+fn gen_call_sym(n: *Node, f: *Sym) -> *Type {
+    let c = n->a;
+    f->used = 1;
+    if (n->flag != 99 && f->params != null) {
+        // a function with a ...rest parameter: the extra arguments become a pointer and a count
+        var vp = f->params;
+        var vi = 0;
+        while (vp != null && vp->flag != 2) { vp = vp->next; vi++; }
+        if (vp != null) {
+            if (n->ival < vi) { nerr(n, "wrong number of arguments"); }
+            let n2 = copy_node(n);
+            n2->flag = 99;
+            n2->b = null;
+            var last: *Node = null;
+            let pk = node_at(N_VARPACK, n);
+            pk->ty = vp->ty->base;
+            var lastp: *Node = null;
+            var a0 = n->b;
+            var ai = 0;
+            while (a0 != null) {
+                let cp = copy_node(a0);
+                if (ai < vi) {
+                    if (last == null) { n2->b = cp; } else { last->next = cp; }
+                    last = cp;
+                } else {
+                    if (lastp == null) { pk->a = cp; } else { lastp->next = cp; }
+                    lastp = cp;
+                    pk->ival++;
+                }
+                a0 = a0->next; ai++;
+            }
+            let cn = mk_int(n, pk->ival);
+            if (last == null) { n2->b = pk; } else { last->next = pk; }
+            pk->next = cn;
+            n2->ival = vi + 2;
+            return gen_call_sym(n2, f);
+        }
+    }
+    if (n->ival < f->nparams && f->sec != 77 && f->is_ext == 0) {
+        // arguments left out take the parameters' default values (an expression written at the declaration, evaluated here)
+        var p0 = f->params;
+        for (i in 0..n->ival) { if (p0 != null) { p0 = p0->next; } }
+        if (p0 != null && p0->a != null) {
+            let n2 = copy_node(n);
+            var last: *Node = null;
+            var a0 = n->b;
+            n2->b = null;
+            while (a0 != null) {
+                let cp = copy_node(a0);
+                if (last == null) { n2->b = cp; } else { last->next = cp; }
+                last = cp;
+                a0 = a0->next;
+            }
+            var cnt = n->ival;
+            while (p0 != null) {
+                if (p0->a == null) { nerr(n, "wrong number of arguments"); }
+                let dv = copy_node(p0->a);
+                if (last == null) { n2->b = dv; } else { last->next = dv; }
+                last = dv;
+                cnt++;
+                p0 = p0->next;
+            }
+            n2->ival = cnt;
+            return gen_call_sym(n2, f);
+        }
+    }
+    if (n->ival != f->nparams) { nerr(n, "wrong number of arguments"); }
+    if (n->ival > 64) { nerr(n, "too many arguments"); }
+    var first = 0;
+    var sret_off = 0;
+    if (f->ty->kind == T_STRUCT) { first = 1; sret_off = alloc_slot(f->ty->size, f->ty->align); }
+    let mark = frame_cur;
+    var offs: int[64];
+    var akind: int[64];
+    var anode: int[64];
+    var lk: int[72];
+    var lx: int[72];
+    var nstack = classify(n->ival, f->params, first);
+    for (k in 0..n->ival + first) { lk[k] = cl_kind[k]; lx[k] = cl_idx[k]; }
+    let nxmm = cl_nxmm;
+    var a = n->b;
+    var p = f->params;
+    var i = 0;
+    while (a != null) {
+        anode[i] = a as int;
+        if (opt_on != 0 && lk[i + first] == 0 && p->ty->kind != T_BOOL && p->ty->kind != T_STRUCT && p->ty->kind != T_FLT && (a->kind == N_INT || a->kind == N_NULL)) {
+            check_assign(p->ty, a->kind == N_INT ? ty_int : ty_voidp, a);
+            akind[i] = 1;                                         // constant: loaded straight into its register
+        } else if (opt_on != 0 && lk[i + first] == 0 && a->kind == N_STR && p->ty->kind == T_PTR) {
+            check_assign(p->ty, ty_u8p, a);
+            akind[i] = 2;
+        } else {
+            if (p->ty->kind == T_STRUCT) {
+                let st = gen_struct_addr(a);
+                if (st->kind != T_STRUCT || st->sd != p->ty->sd) { conv_error(st, p->ty, a); }
+                let tmp = alloc_slot(st->size, st->align);
+                copy_struct_rax_to_slot(st, tmp);
+                lea(RAX, RBP, tmp);
+            } else {
+                let t = gen_val(a);
+                check_assign(p->ty, t, a);
+                to_bool_if(p->ty, t);
+            }
+            if (opt_on != 0 && i == n->ival - 1 && lk[i + first] == 0) { akind[i] = 3; }  // the last argument simply stays in rax
+            else { akind[i] = 0; offs[i] = alloc_slot(8, 8); store(RBP, offs[i], RAX, 8); }
+        }
+        a = a->next; p = p->next; i++;
+    }
+    let nargs = i;
+    var pad = 0;
+    if ((depth + nstack) % 2 != 0) { pad = 1; alu_ri(ALU_SUB, RSP, 8); depth++; }
+    var k = nargs - 1;
+    while (k >= 0) { if (lk[k + first] == 2) { push_mem(RBP, offs[k]); depth++; } k--; }
+    var shadow = 0;
+    if (win64 != 0) { shadow = 4; alu_ri(ALU_SUB, RSP, 32); depth = depth + 4; }
+    var ptyp = f->params;
+    for (j in 0..nargs) {
+        let pos = j + first;
+        let an = anode[j] as *Node;
+        if (lk[pos] == 0) {
+            if (akind[j] == 0) { load(argreg[lx[pos]], RBP, offs[j], 8, 0); }
+            else if (akind[j] == 1) { mov_ri(argreg[lx[pos]], an->kind == N_INT ? an->ival : 0); }
+            else if (akind[j] == 2) {
+                let so = str_literal(an->name, an->slen);
+                let sat = lea_rip(argreg[lx[pos]]);
+                add_reloc(SEC_TEXT, sat, REL_PC32, SEC_RODATA, so, null, -4);
+            }
+        } else if (lk[pos] == 1) {
+            load_x(lx[pos], RBP, offs[j]);
+            if (ptyp->ty->size == 4) { cvtsd2ss(lx[pos], lx[pos]); }
+        }
+        ptyp = ptyp->next;
+    }
+    for (j in 0..nargs) { if (lk[j + first] == 0 && akind[j] == 3) { mov_rr(argreg[lx[j + first]], RAX); } }
+    if (first != 0) { lea(argreg[0], RBP, sret_off); }
+    if (f->is_ext != 0 && win64 == 0) { mov_ri(RAX, nxmm); }               // variadic callees read the xmm count from al
+    if (f->is_ext != 0) {
+        if (out_kind == OUT_OBJ) {
+            let at = call_rel();
+            ext_register(f);
+            add_reloc(SEC_TEXT, at, REL_EXT_CALL, 0, 0, f, -4);
+        } else if (out_kind == OUT_SO || out_kind == OUT_PEEXE || out_kind == OUT_PEDLL || out_kind == OUT_MACHO || out_kind == OUT_DYLIB) {
+            let at = call_mem_rip();
+            ext_register(f);
+            add_reloc(SEC_TEXT, at, REL_EXT_GOT, 0, 0, f, -4);
+        } else { nerr(n, "imports (extern fn) need an object, shared-library or Windows output"); }
+    } else if (f->sec == 77) {
+        load(R11, RBP, f->off, 8, 0);
+        call_r11();
+    } else {
+        let at = call_rel();
+        if (n_calls >= 262144) { die("too many calls"); }
+        call_at[n_calls] = at; call_sym[n_calls] = f as int; n_calls++;
+    }
+    let cleanup = nstack + pad + shadow;
+    if (cleanup > 0) { alu_ri(ALU_ADD, RSP, 8 * cleanup); depth = depth - cleanup; }
+    frame_cur = mark;
+    if (first != 0) { lea(RAX, RBP, sret_off); return f->ty; }
+    if (f->ty->kind == T_FLT) {
+        if (f->ty->size == 4) { cvtss2sd(0, 0); }
+        movq_rx(RAX, 0);
+        return f->ty;
+    }
+    if (f->ty->kind == T_INT && f->ty->size < wsz) { extend(RAX, f->ty->size, f->ty->sgn); }
+    if (f->ty->kind == T_BOOL) { extend(RAX, 1, 0); }
+    return f->ty;
+}
+// ------------------------------------------------------------------ statements
+fn zero_slot(off: int, size: int) {
+    if (size <= 64) {
+        var done = 0;
+        mov_ri(RAX, 0);
+        while (done + 8 <= size) { store(RBP, off + done, RAX, 8); done = done + 8; }
+        while (done < size) { store(RBP, off + done, RAX, 1); done++; }
+        return;
+    }
+    lea(RDI, RBP, off);
+    mov_ri(RCX, size);
+    mov_ri(RAX, 0);
+    rep_stosb();
+}
+
+/// initialise a local object at [rbp+off] of type t srct an initializer node
+fn gen_local_init(t: *Type, off: int, init: *Node) {
+    if (t->kind == T_ARR) {
+        if (init->kind == N_STR && t->base->kind == T_INT && t->base->size == 1) {
+            if (init->slen + 1 > t->len) { nerr(init, "string literal does not fit the array"); }
+            zero_slot(off, t->size);
+            for (i in 0..init->slen + 1) { mov_ri(RAX, init->name[i] as int); store(RBP, off + i, RAX, 1); }
+            return;
+        }
+        if (init->kind != N_ARRLIT) { nerr(init, "an array needs an array literal initializer"); }
+        zero_slot(off, t->size);
+        if (init->op == 1) {
+            for (i in 0..init->ival) { gen_local_init(t->base, off + i * t->base->size, init->a); }
+            return;
+        }
+        if (init->ival > t->len) { nerr(init, "too many initializer elements"); }
+        var e = init->a;
+        var i = 0;
+        while (e != null) { gen_local_init(t->base, off + i * t->base->size, e); e = e->next; i++; }
+        return;
+    }
+    if (t->kind == T_STRUCT) {
+        let st = gen_struct_addr(init);
+        if (st->kind != T_STRUCT || st->sd != t->sd) { conv_error(st, t, init); }
+        mov_rr(RSI, RAX);
+        lea(RDI, RBP, off);
+        mov_ri(RCX, t->size);
+        rep_movsb();
+        return;
+    }
+    let vt = gen_val(init);
+    check_assign(t, vt, init);
+    to_bool_if(t, vt);
+    store(RBP, off, RAX, st_size(t));
+}
+
+fn gen_let(n: *Node) {
+    if (w_shadow != 0 && n->name[0] != '_') {
+        if (local_find_raw(n->name) != null) { warn_at(n->file, n->line, n->col, name_msg("declaration of '", n->name, "' shadows a previous local variable or parameter"), "-Wshadow"); }
+        else if (map_get(syms, n->name) != null) { warn_at(n->file, n->line, n->col, name_msg("declaration of '", n->name, "' shadows a global declaration"), "-Wshadow"); }
+    }
+    var t = n->ty;
+    if (t == null) {
+        if (n->a->kind == N_ARRLIT) { nerr(n, "an array declaration needs an explicit type"); }
+        let vt = gen_expr(n->a);
+        if (vt->kind == T_STRUCT) {
+            let so = alloc_slot(vt->size, vt->align);
+            copy_struct_rax_to_slot(vt, so);
+            local_add(n->name, vt, so, n);
+            return;
+        }
+        val_check(vt, n->a);
+        t = vt;
+        if (t->kind == T_PTR && t->base->kind == T_VOID && n->a->kind == N_NULL) { nerr(n, "cannot infer a type from null; give the variable a type"); }
+        let off = alloc_slot(t->size, t->align);
+        store(RBP, off, RAX, st_size(t));
+        let s = local_add(n->name, t, off, n);
+        return;
+    }
+    if (t->kind == T_VOID) { nerr(n, "a variable cannot be void"); }
+    let sz = tsize(t, n);
+    let off = alloc_slot(sz, t->align);
+    if (n->a == null) { zero_slot(off, sz); }
+    else { gen_local_init(t, off, n->a); }
+    local_add(n->name, t, off, n);
+}
+
+fn run_defers(mark: int) {
+    var i = ndef - 1;
+    let saved = ndef;
+    while (i >= mark) {
+        ndef = i;                                  // a deferred statement does not see itself or later defers
+        gen_stmt(def_node[i] as *Node);
+        i--;
+    }
+    ndef = saved;
+}
+
+fn name_msg(a: *u8, name: *u8, b: *u8) -> *u8 {
+    let m = buf_new();
+    put_str(m, a); put_str(m, name); put_str(m, b); put8(m, 0);
+    return m->p;
+}
+
+/// -Wunused-variable / -Wunused-parameter for the locals declared since `mark`
+fn check_unused(mark: int) {
+    var i = mark;
+    while (i < loc_n) {
+        let s = loc_syms[i] as *Sym;
+        if (s->used == 0 && s->node != null && s->name[0] != '_') {
+            let d = s->node;
+            if (d->kind == N_PARAM) { if (w_unused_param != 0) { warn_at(d->file, d->line, d->col, name_msg("unused parameter '", s->name, "' (a leading underscore silences this)"), "-Wunused-parameter"); } }
+            else if (w_unused_var != 0) { warn_at(d->file, d->line, d->col, name_msg("unused variable '", s->name, "'"), "-Wunused-variable"); }
+        }
+        i++;
+    }
+}
+
+fn gen_block(b: *Node) {
+    let mark_loc = loc_n;
+    let mark_frame = frame_cur;
+    let mark_def = ndef;
+    var s = b->a;
+    while (s != null) { gen_stmt(s); s = s->next; }
+    if (ndef > mark_def) { run_defers(mark_def); ndef = mark_def; }
+    check_unused(mark_loc);
+    loc_n = mark_loc;
+    frame_cur = mark_frame;
+}
+fn loop_push(brk: int, cont: int) {
+    if (loop_n >= 64) { die("loops nested too deeply"); }
+    loop_name[loop_n] = pending_label as int; pending_label = null;
+    brk_stack[loop_n] = brk; cont_stack[loop_n] = cont; loop_def[loop_n] = ndef; loop_try[loop_n] = ntry; loop_n++;
+}
+
+fn lbl_find(name: *u8, n: *Node) -> int {
+    for (i in 0..n_lbl) { if (lbl_name[i] == (name as int)) { return i; } }
+    if (n_lbl >= 256) { nerr(n, "too many labels in one function"); }
+    lbl_name[n_lbl] = name as int;
+    lbl_id[n_lbl] = label_new();
+    lbl_bound[n_lbl] = 0;
+    lbl_ndef[n_lbl] = -1;
+    lbl_ntry[n_lbl] = -1;
+    lbl_node[n_lbl] = n as int;
+    n_lbl++;
+    return n_lbl - 1;
+}
+
+/// index in the loop stack of the loop / switch named `name` (innermost when name is null)
+fn loop_target(n: *Node) -> int {
+    if (n->name == null) {
+        if (loop_n == 0) { nerr(n, n->kind == N_BREAK ? "break outside a loop or switch" : "continue outside a loop"); }
+        return loop_n - 1;
+    }
+    var i = loop_n - 1;
+    while (i >= 0) { if (loop_name[i] == (n->name as int)) { return i; } i--; }
+    nerr(n, name_msg("no enclosing loop or switch labeled '", n->name, "'"));
+    return 0;
+}
+
+/// for (x in array) / for (i, x in array) / for (ch in string): the elements of a fixed array, or the bytes of a string up to its NUL
+// ------------------------------------------------------------------ closures, ...rest parameters, slices, destructuring
+struct ClInfo { n: int, names: int[32], types: int[32], offs: int[32], size: int }
+var cl_info: *Map;
+var cap_loff: int[32];            // frame slots of the captured variables of the lambda being generated
+
+/// the local `...rest` parameter (or destructured rest) that `x` names, or null
+fn var_param_of(x: *Node) -> *Sym {
+    if (x->kind != N_ID) { return null; }
+    let s = local_find_raw(x->name);
+    if (s != null && s->node != null && s->node->flag == 2 && (s->node->kind == N_PARAM || s->node->kind == N_LET)) { return s; }
+    return null;
+}
+
+fn var_count_node(x: *Node) -> *Node {
+    let b = buf_new();
+    put_str(b, "__n_"); put_str(b, x->name); put8(b, 0);
+    let id = node_at(N_ID, x);
+    id->name = intern(b->p);
+    return id;
+}
+
+fn elem_kind(e: *Type) -> int {                      // the `kind` argument of __bi_farr
+    if (e->kind == T_FLT) { return e->size == 4 ? 3 : 2; }
+    if (e->kind == T_BOOL) { return 4; }
+    if (e->kind == T_INT && e->sgn == 0) { return 1; }
+    return 0;
+}
+
+fn is_text_elem(e: *Type) -> bool { return e == ty_u8 || e == ty_i8; }
+
+fn gen_closure(n: *Node) -> *Type {
+    let lname = n->a->name;
+    let lsym = map_get(syms, lname) as *Sym;
+    if (lsym == null) { nerr(n, "internal error: closure function not registered"); }
+    lsym->used = 1;
+    if (map_get(syms, intern("__bi_mkclosure")) == null) { nerr(n, "closures that capture variables need the runtime (builtins.kc): drop -ffreestanding / -nostdlib"); }
+    if (cl_info == null) { cl_info = map_new(256); }
+    var ci = map_get(cl_info, lname) as *ClInfo;
+    if (ci == null) {
+        ci = alloc(sizeof(ClInfo)) as *ClInfo;
+        var c = n->b;
+        var off = 0;
+        while (c != null) {
+            let s = local_find_raw(c->name);
+            if (s != null && s->sec != 99) {
+                let t = s->ty;
+                if (!is_scalar(t)) { nerr(c, name_msg("a closure can only capture integers, booleans, floats, pointers and functions; '", c->name, "' is an array or struct (capture a pointer to it)")); }
+                ci->names[ci->n] = c->name as int;
+                ci->types[ci->n] = (t->kind == T_FLT ? ty_f64 : t) as int;
+                ci->offs[ci->n] = off;
+                off = off + 8;
+                ci->n++;
+            }
+            c = c->next;
+        }
+        ci->size = off;
+        map_put(cl_info, lname, ci as *u8);
+    }
+    let mark_loc = loc_n;
+    let envoff = alloc_slot(8, 8);
+    gen_call(mk_call1(n, "__bi_alloc", mk_int(n, ci->size < 8 ? 8 : ci->size)));
+    store(RBP, envoff, RAX, 8);
+    for (i in 0..ci->n) {                                    // captured by value: copy the current values into the environment
+        let id = node_at(N_ID, n);
+        id->name = ci->names[i] as *u8;
+        gen_val(id);
+        load(RCX, RBP, envoff, 8, 0);
+        store(RCX, ci->offs[i], RAX, 8);
+    }
+    let codeoff = alloc_slot(8, 8);
+    let fid = node_at(N_ID, n);
+    fid->name = lname;
+    let ft = gen_val(fid);
+    store(RBP, codeoff, RAX, 8);
+    local_add(intern("__clc"), ty_voidp, codeoff, null);
+    local_add(intern("__cle"), ty_voidp, envoff, null);
+    let a1 = node_at(N_ID, n); a1->name = intern("__clc");
+    let a2 = node_at(N_ID, n); a2->name = intern("__cle");
+    gen_call(mk_call2(n, "__bi_mkclosure", a1, a2));
+    loc_n = mark_loc;
+    return ft;
+}
+
+fn gen_slice(n: *Node) -> *Type {
+    let bt = place_type(n->a);
+    var strlike = false;
+    var elem: *Type = null;
+    var limit = -1;
+    var hi = n->c;
+    let vs = var_param_of(n->a);
+    if (vs != null) { elem = vs->ty->base; if (hi == null) { hi = var_count_node(n->a); } }
+    else if (bt->kind == T_PTR && is_text_elem(bt->base)) { strlike = true; }
+    else if (bt->kind == T_ARR) {
+        if (is_text_elem(bt->base)) { strlike = true; }
+        else { elem = bt->base; limit = bt->len; if (hi == null) { hi = mk_int(n, bt->len); } }
+    }
+    else if (bt->kind == T_PTR && bt->base->kind != T_VOID) { elem = bt->base; }
+    else { nerr(n, "slices need a string, an array or a pointer"); }
+    let lo = n->b != null ? n->b : mk_int(n, 0);
+    if (strlike) { return gen_call(mk_call3(n, "__bi_substr", n->a, lo, hi != null ? hi : mk_int(n, -1))); }
+    if (hi == null) { nerr(n, "slicing a pointer needs an upper bound: p[lo..hi]"); }
+    let es = elem->size;
+    gen_call(mk_call5(n, "__bi_slice", n->a, lo, hi, mk_int(n, es), mk_int(n, limit)));
+    return ptr_to(elem);
+}
+
+fn gen_destr(n: *Node) {
+    let src = n->a;
+    if (n->op == 0 && src->kind == N_ARRLIT) {              // let [a, b] = [x, y];  all values are computed before any name is declared
+        if (src->op == 1) { nerr(src, "destructuring needs an array literal with listed elements"); }
+        var offs: int[32];
+        var tys: int[32];
+        var it = n->b;
+        var el = src->a;
+        var k = 0;
+        while (it != null) {
+            if (it->ival == 2) { nerr(it, "...rest needs an array variable on the right"); }
+            if (el == null) { nerr(it, "the pattern has more names than the array has elements"); }
+            if (k >= 32) { nerr(it, "pattern too long"); }
+            var t = gen_val(el);
+            val_check(t, el);
+            if (t->kind == T_FLT) { t = ty_f64; }
+            offs[k] = alloc_slot(8, 8);
+            store(RBP, offs[k], RAX, 8);
+            tys[k] = t as int;
+            k++; el = el->next; it = it->next;
+        }
+        it = n->b; k = 0;
+        while (it != null) { if (it->name != null) { local_add(it->name, tys[k] as *Type, offs[k], it); } k++; it = it->next; }
+        return;
+    }
+    let t = place_type(src);
+    let boff = alloc_slot(8, 8);
+    if (n->op == 0) {
+        if (t->kind != T_ARR) { nerr(src, "an array pattern needs a fixed-size array on the right"); }
+        let et = t->base;
+        if (!is_scalar(et)) { nerr(src, "destructuring works on arrays of integers, booleans, floats and pointers"); }
+        gen_val(src);
+        store(RBP, boff, RAX, 8);
+        let es = et->size;
+        var idx = 0;
+        var it = n->b;
+        while (it != null) {
+            if (it->ival == 2) {
+                let fake = node_at(N_LET, it);
+                fake->flag = 2; fake->name = it->name;
+                let po = alloc_slot(8, 8);
+                load(RAX, RBP, boff, 8, 0);
+                if (idx > 0) { alu_ri(ALU_ADD, RAX, idx * es); }
+                store(RBP, po, RAX, 8);
+                local_add(it->name, ptr_to(et), po, fake);
+                let co = alloc_slot(8, 8);
+                mov_ri(RAX, t->len - idx);
+                store(RBP, co, RAX, 8);
+                let cb = buf_new();
+                put_str(cb, "__n_"); put_str(cb, it->name); put8(cb, 0);
+                local_add(intern(cb->p), ty_int, co, null);
+            } else {
+                if (idx >= t->len) { nerr(it, "the pattern has more names than the array has elements"); }
+                if (it->name != null) {
+                    load(RCX, RBP, boff, 8, 0);
+                    load(RAX, RCX, idx * es, es, ld_sgn(et));
+                    let eo = alloc_slot(8, 8);
+                    store(RBP, eo, RAX, 8);
+                    local_add(it->name, et->kind == T_FLT ? ty_f64 : et, eo, it);
+                }
+                idx++;
+            }
+            it = it->next;
+        }
+        return;
+    }
+    var st: *Type = t;
+    if (t->kind == T_STRUCT) { gen_struct_addr(src); }
+    else if (t->kind == T_PTR && t->base->kind == T_STRUCT) { gen_val(src); st = t->base; }
+    else { nerr(src, "a {name, ...} pattern needs a struct (or a pointer to one) on the right"); }
+    store(RBP, boff, RAX, 8);
+    var it = n->b;
+    while (it != null) {
+        if (it->name != null) {
+            let fl = find_field(st->sd, it->b->name);
+            if (fl == null) { nerr(it, name_msg("no field '", it->b->name, "' in this struct")); }
+            if (!is_scalar(fl->ty)) { nerr(it, "destructuring works on integer, boolean, float and pointer fields"); }
+            load(RCX, RBP, boff, 8, 0);
+            load(RAX, RCX, fl->off, fl->ty->size, ld_sgn(fl->ty));
+            let eo = alloc_slot(8, 8);
+            store(RBP, eo, RAX, 8);
+            local_add(it->name, fl->ty->kind == T_FLT ? ty_f64 : fl->ty, eo, it);
+        }
+        it = it->next;
+    }
+}
+
+/// for (x in array) / for (i, x in array) / for (ch in string)...
+fn gen_forin_coll(n: *Node) {
+    let mark_loc = loc_n;
+    let mark_frame = frame_cur;
+    let ct = place_type(n->a);
+    var et: *Type = ty_u8;
+    var is_str = false;
+    let vs = var_param_of(n->a);
+    var cs: *Sym = null;
+    if (vs != null) { et = ct->base; cs = local_find_raw(var_count_node(n->a)->name); }
+    else if (ct->kind == T_ARR) { et = ct->base; }
+    else if (ct->kind == T_PTR && (ct->base == ty_u8 || ct->base == ty_i8)) { is_str = true; et = ct->base; }
+    else { nerr(n->a, "for (x in ...) needs an array or a string (use a range, 0..n, for pointers)"); }
+    if (!(et->kind == T_INT || et->kind == T_BOOL || (et->kind == T_FLT && et->size == ty_f64->size) || et->kind == T_PTR)) { nerr(n->a, "for (x in array): the elements must be integers, booleans, doubles or pointers"); }
+    let cv = gen_val(n->a);
+    let boff = alloc_slot(8, 8);
+    store(RBP, boff, RAX, 8);
+    let ioff = alloc_slot(8, 8);
+    mov_ri(RAX, 0);
+    store(RBP, ioff, RAX, 8);
+    let eoff = alloc_slot(8, 8);
+    local_add(n->name, et, eoff, null);
+    if (n->flag == 2) { local_add(n->b->name, ty_int, ioff, null); }
+    let ltop = label_new();
+    let lcont = label_new();
+    let lend = label_new();
+    label_bind(ltop);
+    load(RAX, RBP, ioff, 8, 0);
+    if (cs != null) { load(RCX, RBP, cs->off, 8, 0); alu_rr(ALU_CMP, RAX, RCX); jcc(CC_GE, lend); }
+    else if (!is_str) { alu_ri_big(ALU_CMP, RAX, ct->len); jcc(CC_GE, lend); }
+    load(RCX, RBP, boff, 8, 0);
+    var sh = 0;
+    while ((1 << sh) < et->size) { sh++; }
+    if (sh > 0) { shl_i(RAX, sh); }
+    alu_rr(ALU_ADD, RCX, RAX);
+    load(RAX, RCX, 0, et->size, ld_sgn(et));
+    if (is_str) { test_rr(RAX, RAX); jcc(CC_E, lend); }
+    store(RBP, eoff, RAX, 8);
+    loop_push(lend, lcont);
+    gen_block(n->c);
+    loop_n--;
+    label_bind(lcont);
+    load(RAX, RBP, ioff, 8, 0);
+    alu_ri(ALU_ADD, RAX, 1);
+    store(RBP, ioff, RAX, 8);
+    jmp(ltop);
+    label_bind(lend);
+    loc_n = mark_loc;
+    frame_cur = mark_frame;
+}
+
+fn gen_stmt(n: *Node) {
+    let k = n->kind;
+    if (k == N_BLOCK) { gen_block(n); return; }
+    if (k == N_EXPR) {
+        let e = n->a;
+        if (e->kind == N_INCDEC) { gen_incdec(e, 1); return; }
+        if (e->kind == N_ASSIGN) { gen_assign(e, 1); return; }
+        if (e->kind == N_MATCH) { gen_match(e, 0); return; }
+        gen_expr(e);
+        return;
+    }
+    if (k == N_LET) { gen_let(n); return; }
+    if (k == N_IF) {
+        let lelse = label_new();
+        gen_jump_false(n->a, lelse);
+        gen_block(n->b);
+        if (n->c != null) {
+            let lend = label_new();
+            jmp(lend);
+            label_bind(lelse);
+            if (n->c->kind == N_BLOCK && n->c->a != null && n->c->a->next == null && n->c->a->kind == N_IF) { gen_stmt(n->c->a); } else { gen_block(n->c); }
+            label_bind(lend);
+        } else { label_bind(lelse); }
+        return;
+    }
+    if (k == N_WHILE) {
+        let ltop = label_new();
+        let lend = label_new();
+        label_bind(ltop);
+        gen_jump_false(n->a, lend);
+        loop_push(lend, ltop);
+        gen_block(n->b);
+        loop_n--;
+        jmp(ltop);
+        label_bind(lend);
+        return;
+    }
+    if (k == N_DOWHILE) {
+        let ltop = label_new();
+        let lcond = label_new();
+        let lend = label_new();
+        label_bind(ltop);
+        loop_push(lend, lcond);
+        gen_block(n->b);
+        loop_n--;
+        label_bind(lcond);
+        gen_jump_true(n->a, ltop);
+        label_bind(lend);
+        return;
+    }
+    if (k == N_FOR) {
+        let mark_loc = loc_n;
+        let mark_frame = frame_cur;
+        var s = n->a;
+        while (s != null) { gen_stmt(s); s = s->next; }
+        let ltop = label_new();
+        let lcont = label_new();
+        let lend = label_new();
+        label_bind(ltop);
+        if (n->b != null) { gen_jump_false(n->b, lend); }
+        loop_push(lend, lcont);
+        gen_block(n->d);
+        loop_n--;
+        label_bind(lcont);
+        var st = n->c;
+        while (st != null) { gen_stmt(st); st = st->next; }
+        jmp(ltop);
+        label_bind(lend);
+        loc_n = mark_loc;
+        frame_cur = mark_frame;
+        return;
+    }
+    if (k == N_DESTR) { gen_destr(n); return; }
+    if (k == N_FORIN && n->flag != 0) { gen_forin_coll(n); return; }
+    if (k == N_FORIN) {
+        let mark_loc = loc_n;
+        let mark_frame = frame_cur;
+        let t1 = gen_val(n->a);
+        if (!is_intlike(t1)) { nerr(n->a, "range bounds must be integers"); }
+        let ioff = alloc_slot(8, 8);
+        store(RBP, ioff, RAX, 8);
+        let t2 = gen_val(n->b);
+        if (!is_intlike(t2)) { nerr(n->b, "range bounds must be integers"); }
+        let hoff = alloc_slot(8, 8);
+        store(RBP, hoff, RAX, 8);
+        local_add(n->name, ty_int, ioff, null);
+        let ltop = label_new();
+        let lcont = label_new();
+        let lend = label_new();
+        label_bind(ltop);
+        load(RAX, RBP, ioff, 8, 0);
+        load(RCX, RBP, hoff, 8, 0);
+        alu_rr(ALU_CMP, RAX, RCX);
+        jcc(CC_GE, lend);
+        loop_push(lend, lcont);
+        gen_block(n->c);
+        loop_n--;
+        label_bind(lcont);
+        load(RAX, RBP, ioff, 8, 0);
+        alu_ri(ALU_ADD, RAX, 1);
+        store(RBP, ioff, RAX, 8);
+        jmp(ltop);
+        label_bind(lend);
+        loc_n = mark_loc;
+        frame_cur = mark_frame;
+        return;
+    }
+    if (k == N_RETURN) {
+        if (n->a == null) {
+            if (cur_ret->kind != T_VOID) { nerr(n, "this function must return a value"); }
+        } else if (cur_ret->kind == T_STRUCT) {
+            let st = gen_struct_addr(n->a);
+            if (st->kind != T_STRUCT || st->sd != cur_ret->sd) { conv_error(st, cur_ret, n->a); }
+            mov_rr(RSI, RAX);
+            load(RDI, RBP, cur_sret, 8, 0);
+            mov_ri(RCX, cur_ret->size);
+            rep_movsb();
+            load(RAX, RBP, cur_sret, 8, 0);
+        } else {
+            if (cur_ret->kind == T_VOID) { nerr(n, "a void function cannot return a value"); }
+            let t = gen_val(n->a);
+            check_assign(cur_ret, t, n->a);
+            to_bool_if(cur_ret, t);
+            if (cur_ret->kind == T_INT && cur_ret->size < wsz) { extend(RAX, cur_ret->size, cur_ret->sgn); }
+            if (cur_ret->kind == T_FLT) { movq_xr(0, RAX); if (cur_ret->size == 4) { cvtsd2ss(0, 0); } }
+        }
+        if (ntry > 0) { pop_handlers_to(0); }
+        if (ndef > 0) { push_rax(); run_defers(0); pop_reg(RAX); }
+        jmp(ret_label);
+        return;
+    }
+    if (k == N_BREAK) {
+        let li = loop_target(n);
+        if (ntry > loop_try[li]) { pop_handlers_to(loop_try[li]); }
+        if (ndef > loop_def[li]) { run_defers(loop_def[li]); }
+        jmp(brk_stack[li]);
+        return;
+    }
+    if (k == N_CONTINUE) {
+        let li = loop_target(n);
+        if (cont_stack[li] < 0) { nerr(n, "continue outside a loop"); }
+        if (ntry > loop_try[li]) { pop_handlers_to(loop_try[li]); }
+        if (ndef > loop_def[li]) { run_defers(loop_def[li]); }
+        jmp(cont_stack[li]);
+        return;
+    }
+    if (k == N_LABEL) {
+        let li = lbl_find(n->name, n);
+        if (lbl_bound[li] != 0) { nerr(n, name_msg("label '", n->name, "' defined twice")); }
+        if (lbl_ndef[li] >= 0 && (lbl_ndef[li] > ndef || lbl_ntry[li] > ntry)) {
+            nerr(n, name_msg("goto to label '", n->name, "' would skip a pending defer or try block; this is not supported"));
+        }
+        lbl_bound[li] = 1; lbl_ndef[li] = ndef; lbl_ntry[li] = ntry;
+        label_bind(lbl_id[li]);
+        if (n->a != null) {
+            let ak = n->a->kind;
+            if (ak == N_WHILE || ak == N_DOWHILE || ak == N_FOR || ak == N_FORIN || ak == N_SWITCH) { pending_label = n->name; }
+            gen_stmt(n->a);
+            pending_label = null;
+        }
+        return;
+    }
+    if (k == N_GOTO) {
+        let li = lbl_find(n->name, n);
+        if (lbl_bound[li] != 0) {                                  // backward jump: unwind what was entered since the label
+            if (ntry > lbl_ntry[li]) { pop_handlers_to(lbl_ntry[li]); }
+            if (ndef > lbl_ndef[li]) { run_defers(lbl_ndef[li]); }
+        } else {
+            if (lbl_ndef[li] < ndef) { lbl_ndef[li] = ndef; }
+            if (lbl_ntry[li] < ntry) { lbl_ntry[li] = ntry; }
+        }   // forward: checked when the label appears
+        jmp(lbl_id[li]);
+        return;
+    }
+    if (k == N_SWITCH) { gen_switch(n); return; }
+    if (k == N_TRY) { gen_try(n); return; }
+    if (k == N_THROW) { gen_throw(n); return; }
+    if (k == N_DEFER) {
+        if (ndef >= 256) { nerr(n, "too many pending defers"); }
+        def_node[ndef] = n->a as int;
+        ndef++;
+        return;
+    }
+    nerr(n, "unsupported statement");
+}
+
+/// match (x) { 1 => a, 2 | 3 => { ... }, _ => b }  as a statement (want = 0) or an expression (want = 1)
+fn gen_match(n: *Node, want: int) -> *Type {
+    let mark_frame = frame_cur;
+    let t = gen_val(n->a);
+    if (!is_intlike(t)) { nerr(n->a, "match needs an integer, character or enum"); }
+    let soff = alloc_slot(8, 8);
+    store(RBP, soff, RAX, 8);
+    let lend = label_new();
+    var labels: int[128];
+    var na = 0;
+    var deflab = -1;
+    var arm = n->b;
+    while (arm != null) {
+        if (na >= 128) { nerr(arm, "too many match arms"); }
+        labels[na] = label_new();
+        if (arm->a == null) { deflab = labels[na]; }
+        else {
+            var pt = arm->a;
+            while (pt != null) {
+                let v = const_expr(pt, "a match pattern must be a constant");
+                load(RAX, RBP, soff, 8, 0);
+                alu_ri_big(ALU_CMP, RAX, v);
+                jcc(CC_E, labels[na]);
+                pt = pt->next;
+            }
+        }
+        na++;
+        arm = arm->next;
+    }
+    if (deflab >= 0) { jmp(deflab); }
+    else {
+        if (want != 0) { nerr(n, "a match used as a value needs a `_` arm"); }
+        jmp(lend);
+    }
+    var rt: *Type = ty_void;
+    arm = n->b;
+    var i = 0;
+    while (arm != null) {
+        label_bind(labels[i]);
+        if (arm->flag == 1) {
+            if (want != 0) { nerr(arm, "a block arm cannot produce a value; use an expression"); }
+            gen_block(arm->b);
+        } else if (want != 0) {
+            let at = gen_val(arm->b);
+            if (rt->kind == T_VOID) { rt = at; }
+        } else {
+            gen_expr(arm->b);
+        }
+        jmp(lend);
+        arm = arm->next; i++;
+    }
+    label_bind(lend);
+    frame_cur = mark_frame;
+    return rt;
+}
+
+/// the two words of exception state: [0] = innermost handler frame, [8] = the thrown value
+fn exc_cells() -> *Sym {
+    if (exc_sym == null) {
+        let s = alloc(sizeof(Sym)) as *Sym;
+        s->kind = S_GLOBAL; s->name = intern("__exc"); s->ty = arr_of(ty_int, 2); s->is_static = 1;
+        s->sec = SEC_BSS; s->off = bss_alloc(16, 8);
+        exc_sym = s;
+    }
+    return exc_sym;
+}
+
+/// drop the handler frame at [rbp+frame] (uses rdx/rcx only: rax may hold a return value)
+fn pop_handler(frame: int) {
+    let c = exc_cells();
+    let at = lea_rip(RDX);
+    add_reloc(SEC_TEXT, at, REL_PC32, c->sec, c->off, null, -4);
+    load(RCX, RBP, frame, 8, 0);
+    store(RDX, 0, RCX, 8);
+}
+
+fn pop_handlers_to(mark: int) {
+    var i = ntry - 1;
+    while (i >= mark) { pop_handler(tr_frame[i]); i--; }
+}
+
+fn gen_try(n: *Node) {
+    let mark_frame = frame_cur;
+    let c = exc_cells();
+    if (ntry >= 64) { nerr(n, "try blocks nested too deeply"); }
+    let frame = alloc_slot(opt_o1 != 0 ? 72 : 32, 8);
+    let lcatch = label_new();
+    let lend = label_new();
+    global_addr(c);                                         // rax = &__exc
+    load(RCX, RAX, 0, 8, 0);
+    store(RBP, frame, RCX, 8);                              // previous handler
+    store(RBP, frame + 8, RSP, 8);
+    store(RBP, frame + 16, RBP, 8);
+    lea_label(RCX, lcatch);
+    store(RBP, frame + 24, RCX, 8);
+    if (opt_o1 != 0) { save_callee(frame + 32); }         // -O1 code keeps values in callee-saved registers: a throw must not lose them
+    lea(RCX, RBP, frame);
+    store(RAX, 0, RCX, 8);                                  // install
+    tr_frame[ntry] = frame; ntry++;
+    gen_block(n->a);
+    ntry--;
+    pop_handler(frame);
+    jmp(lend);
+    label_bind(lcatch);
+    if (opt_o1 != 0) { restore_callee(frame + 32); }
+    pop_handler(frame);
+    let mark_loc = loc_n;
+    global_addr(c);
+    load(RCX, RAX, 8, 8, 0);
+    let eoff = alloc_slot(8, 8);
+    store(RBP, eoff, RCX, 8);
+    if (n->name != null) { local_add(n->name, ty_int, eoff, null); }
+    gen_block(n->b);
+    loc_n = mark_loc;
+    label_bind(lend);
+    frame_cur = mark_frame;
+}
+
+fn gen_throw(n: *Node) {
+    let c = exc_cells();
+    let t = gen_val(n->a);
+    if (!is_intlike(t) && t->kind != T_PTR) { nerr(n->a, "throw needs an integer or pointer value"); }
+    mov_rr(RCX, RAX);
+    global_addr(c);
+    store(RAX, 8, RCX, 8);
+    load(RDX, RAX, 0, 8, 0);
+    let lun = label_new();
+    test_rr(RDX, RDX);
+    jcc(CC_E, lun);
+    load(RSP, RDX, 8, 8, 0);
+    load(RBP, RDX, 16, 8, 0);
+    jmp_mem(RDX, 24);
+    label_bind(lun);
+    if (out_kind == OUT_EXE || out_kind == OUT_SO || out_kind == OUT_OBJ) {
+        let msg = "uncaught exception\n";
+        let so = str_literal(msg, slen(msg));
+        let at = lea_rip(RSI);
+        add_reloc(SEC_TEXT, at, REL_PC32, SEC_RODATA, so, null, -4);
+        mov_ri(RDI, 2); mov_ri(RDX, slen(msg)); mov_ri(RAX, isa != 0 ? 64 : 1); syscall_();
+        mov_ri(RDI, 70); mov_ri(RAX, isa != 0 ? 94 : 231); syscall_();
+    }
+    ud2_();
+}
+
+fn gen_switch(n: *Node) {
+    let mark_frame = frame_cur;
+    let t = gen_val(n->a);
+    if (!is_intlike(t)) { nerr(n->a, "switch needs an integer"); }
+    let soff = alloc_slot(8, 8);
+    store(RBP, soff, RAX, 8);
+    let lend = label_new();
+    var labels: int[256];
+    var nc = 0;
+    var deflab = -1;
+    var c = n->b;
+    while (c != null) {
+        if (nc >= 256) { nerr(c, "too many cases"); }
+        labels[nc] = label_new();
+        if (c->flag != 0) { deflab = labels[nc]; }
+        else {
+            let v = const_expr(c->a, "case value must be a constant");
+            load(RAX, RBP, soff, 8, 0);
+            alu_ri_big(ALU_CMP, RAX, v);
+            jcc(CC_E, labels[nc]);
+        }
+        nc++;
+        c = c->next;
+    }
+    if (deflab >= 0) { jmp(deflab); } else { jmp(lend); }
+    var prev_cont = -1;
+    if (loop_n > 0) { prev_cont = cont_stack[loop_n - 1]; }
+    loop_push(lend, prev_cont);
+    c = n->b;
+    var i = 0;
+    while (c != null) {
+        label_bind(labels[i]);
+        let mark_loc = loc_n;
+        var s = c->b;
+        while (s != null) { gen_stmt(s); s = s->next; }
+        loc_n = mark_loc;
+        c = c->next; i++;
+    }
+    loop_n--;
+    label_bind(lend);
+    frame_cur = mark_frame;
+}
+
+// ------------------------------------------------------------------ functions and globals
+fn gen_function_stock(f: *Node) {
+    let s = f->sym;
+    if (isa == 0) { while (tx->len % 16 != 0) { xb(0xCC); } }
+    s->off = tx->len;
+    s->defined = 1;
+    cur_fn = f;
+    cur_ret = f->ty;
+    frame_cur = 0; frame_max = 0; depth = 0; loc_n = 0; loop_n = 0; ndef = 0; ntry = 0; n_lbl = 0; pending_label = null;
+    ret_label = label_new();
+    var patch_at = 0;
+    let isr = isa != 0 && (starts_with(f->name, "isr_") || streq(f->name, "trap_handler"));
+    if (isr) { np_isr_save(); }
+    if (isa != 0) {
+        patch_at = np_prologue();
+    } else {
+    push_r(RBP);
+    mov_rr(RBP, RSP);
+    if (win64 != 0) {
+        // Windows commits stack pages one at a time: touch every page of a big frame in order (like __chkstk)
+        xb(0x41); xb(0xBB); patch_at = tx->len; xd(0);                         // mov r11d, frame
+        xb(0x49); xb(0x81); xb(0xFB); xd(4096);                                // L: cmp r11, 4096
+        xb(0x76); xb(0x15);                                                    //    jbe done
+        xb(0x48); xb(0x81); xb(0xEC); xd(4096);                                //    sub rsp, 4096
+        xb(0x48); xb(0x83); xb(0x0C); xb(0x24); xb(0x00);                      //    or qword [rsp], 0
+        xb(0x49); xb(0x81); xb(0xEB); xd(4096);                                //    sub r11, 4096
+        xb(0xEB); xb(0xE2);                                                    //    jmp L
+        xb(0x4C); xb(0x29); xb(0xDC);                                          // done: sub rsp, r11
+        xb(0x48); xb(0x83); xb(0x0C); xb(0x24); xb(0x00);                      //    or qword [rsp], 0
+    } else {
+        rex(1, 0, RSP, 0); xb(0x81); modrm_rr(5, RSP);
+        patch_at = tx->len;
+        xd(0);
+    }
+    }
+    if (win64 != 0) {                                       // rsi and rdi are callee-saved on Win64
+        let sv = alloc_slot(16, 8);
+        store(RBP, sv, RSI, 8);
+        store(RBP, sv + 8, RDI, 8);
+    }
+    var envoff = 0;
+    if (f->weak != 0 && cl_info != null && map_get(cl_info, f->name) != null) {          // a capturing lambda: the environment pointer arrives in r10
+        envoff = alloc_slot(8, 8);
+        store(RBP, envoff, R10, 8);
+    }
+    var first = 0;
+    if (f->ty->kind == T_STRUCT) {                          // a struct result comes back through a hidden pointer in the first register
+        first = 1;
+        cur_sret = alloc_slot(8, 8);
+        store(RBP, cur_sret, argreg[0], 8);
+    }
+    let nstack_params = classify(f->ival, f->a, first);
+    var pk: int[72];
+    var px: int[72];
+    for (k in 0..f->ival + first) { pk[k] = cl_kind[k]; px[k] = cl_idx[k]; }
+    var p = f->a;
+    var i = 0;
+    var sidx = 0;
+    while (p != null) {
+        if (p->ty->kind == T_ARR || p->ty->kind == T_VOID) { nerr(p, "parameters must be scalars or structs (pass arrays by pointer)"); }
+        let ri = i + first;
+        var s: *Sym;
+        if (pk[ri] == 0) {
+            let off = alloc_slot(8, 8);
+            store(RBP, off, argreg[px[ri]], p->ty->kind == T_STRUCT || p->ty->kind == T_PTR || p->ty->kind == T_FN ? 8 : p->ty->size);
+            s = local_add(p->name, p->ty, off, p);
+        } else if (pk[ri] == 1) {
+            let off = alloc_slot(8, 8);
+            if (p->ty->size == 4) { store_ss(RBP, off, px[ri]); } else { store_x(RBP, off, px[ri]); }
+            s = local_add(p->name, p->ty, off, p);
+        } else {
+            s = local_add(p->name, p->ty, (win64 != 0 ? 48 : 16) + 8 * sidx, p);
+            sidx++;
+        }
+        if (p->ty->kind == T_STRUCT) { s->sec = 99; }      // the slot holds a pointer to the caller's private copy
+        p = p->next; i++;
+    }
+    if (envoff != 0) {
+        let ci = map_get(cl_info, f->name) as *ClInfo;
+        for (ci_i in 0..ci->n) {
+            let ct = ci->types[ci_i] as *Type;
+            let lo = alloc_slot(8, 8);
+            load(RCX, RBP, envoff, 8, 0);
+            load(RAX, RCX, ci->offs[ci_i], 8, 0);
+            store(RBP, lo, RAX, 8);
+            let ls = local_add(ci->names[ci_i] as *u8, ct, lo, null);
+            ls->used = 1;
+            cap_loff[ci_i] = lo;
+        }
+    }
+    gen_block(f->c);
+    check_unused(0);
+    for (li in 0..n_lbl) { if (lbl_bound[li] == 0) { nerr(lbl_node[li] as *Node, name_msg("label '", lbl_name[li] as *u8, "' used but not defined")); } }
+    mov_ri(RAX, 0);
+    label_bind(ret_label);
+    if (envoff != 0) {                                        // keep what the closure changed: copy the captured variables back into its environment
+        let ci2 = map_get(cl_info, f->name) as *ClInfo;
+        for (wi in 0..ci2->n) {
+            load(R8, RBP, cap_loff[wi], 8, 0);
+            load(RCX, RBP, envoff, 8, 0);
+            store(RCX, ci2->offs[wi], R8, 8);
+        }
+    }
+    if (win64 != 0) { load(RSI, RBP, -16, 8, 0); load(RDI, RBP, -8, 8, 0); }
+    leave_();
+    if (isr) { np_isr_restore(); } else { ret_(); }
+    patch_frame(patch_at, align_up(frame_max, 16));
+    labels_resolve();
+}
+
+fn write_scalar(buf: *Buf, off: int, size: int, v: int) {
+    for (i in 0..size) { buf->p[off + i] = ((v >> (8 * i)) & 255) as u8; }
+}
+
+/// write the constant initializer `init` for an object of type t at offset `off` of .data
+fn init_data(t: *Type, off: int, init: *Node) {
+    if (t->kind == T_ARR) {
+        if (init->kind == N_STR && t->base->kind == T_INT && t->base->size == 1) {
+            if (init->slen + 1 > t->len) { nerr(init, "string literal does not fit the array"); }
+            for (i in 0..init->slen) { m_data->p[off + i] = init->name[i]; }
+            return;
+        }
+        if (init->kind != N_ARRLIT) { nerr(init, "an array needs an array literal initializer"); }
+        if (init->op == 1) {
+            for (i in 0..init->ival) { init_data(t->base, off + i * t->base->size, init->a); }
+            return;
+        }
+        if (init->ival > t->len) { nerr(init, "too many initializer elements"); }
+        var e = init->a;
+        var i = 0;
+        while (e != null) { init_data(t->base, off + i * t->base->size, e); e = e->next; i++; }
+        return;
+    }
+    if (t->kind == T_STRUCT) { nerr(init, "struct globals cannot have initializers in kcs"); }
+    if (t->kind == T_PTR) {
+        if (init->kind == N_STR) {
+            let so = str_literal(init->name, init->slen);
+            add_reloc(SEC_DATA, off, abs_reloc_kind(), SEC_RODATA, so, null, 0);
+            return;
+        }
+        if (init->kind == N_UNARY && init->op == '&' && init->a->kind == N_ID) {
+            let g = map_get(syms, init->a->name) as *Sym;
+            if (g == null || g->kind != S_GLOBAL) { nerr(init, "the address of a global is expected here"); }
+            add_reloc(SEC_DATA, off, abs_reloc_kind(), g->sec, g->off, null, 0);
+            return;
+        }
+        if (init->kind == N_ID && map_get(syms, init->name) != null && (map_get(syms, init->name) as *Sym)->kind == S_GLOBAL && (map_get(syms, init->name) as *Sym)->ty->kind == T_ARR) {
+            let g = map_get(syms, init->name) as *Sym;
+            add_reloc(SEC_DATA, off, abs_reloc_kind(), g->sec, g->off, null, 0);
+            return;
+        }
+    }
+    if (t->kind == T_FLT) {
+        var bits = 0;
+        if (init->kind == N_FLT) { bits = init->ival; }
+        else { fold_ok = 1; let iv = fold(init); if (fold_ok == 0) { nerr(init, "a float global needs a literal initializer"); } bits = int_to_double_bits(iv); }
+        if (t->size == 4) { write_scalar(m_data, off, 4, d2f_bits(bits)); } else { write_scalar(m_data, off, 8, bits); }
+        return;
+    }
+    fold_ok = 1;
+    let v = fold(init);
+    if (fold_ok == 0) { nerr(init, "a global initializer must be a constant"); }
+    write_scalar(m_data, off, t->kind == T_PTR ? wsz : t->size, v);
+}
+
+fn infer_global_type(init: *Node) -> *Type {
+    if (init->kind == N_STR) { return ty_u8p; }
+    if (init->kind == N_FLT) { return ty_f64; }
+    if (init->kind == N_BOOL) { return ty_bool; }
+    if (init->kind == N_NULL) { return ty_voidp; }
+    if (init->kind == N_CAST) { return init->ty; }
+    return ty_int;
+}
+
+fn register_decls() {
+    register_pass(0);
+    register_pass(1);
+    decls_registered = 1;
+}
+
+fn register_pass(weak: int) {
+    var n = prog_head;
+    while (n != null) {
+        if (n->weak != weak) { n = n->next; continue; }
+        if (weak != 0 && (n->kind == N_FN || n->kind == N_GLOBAL) && map_get(syms, n->name) != null) {
+            n->done = 1;                           // the program defines this name itself: its own definition wins
+            n = n->next;
+            continue;
+        }
+        if (n->kind == N_FN) {
+            let have = map_get(syms, n->name) as *Sym;
+            if (have != null) {
+                if (have->kind != S_FUNC || (have->defined != 0 && n->op == 0) ) { nerr(n, "name defined twice"); }
+                n->sym = have;
+            } else {
+                let s = alloc(sizeof(Sym)) as *Sym;
+                s->kind = S_FUNC; s->name = n->name; s->ty = n->ty; s->nparams = n->ival; s->params = n->a;
+                s->is_static = n->flag; s->is_ext = n->op;
+                if (n->b != null) { s->lib = n->b->name; }
+                map_put(syms, n->name, s as *u8);
+                sym_chain(s);
+                n->sym = s;
+            }
+            if (n->ty->kind == T_ARR) { nerr(n, "functions cannot return arrays (return a pointer)"); }
+            if (n->op == 0) { n->sym->node = n; n->sym->defined = 1; }
+        } else if (n->kind == N_GLOBAL) {
+            if (map_get(syms, n->name) != null) { nerr(n, "name defined twice"); }
+            var t = n->ty;
+            if (t == null) { t = infer_global_type(n->a); }
+            let sz = tsize(t, n);
+            let s = alloc(sizeof(Sym)) as *Sym;
+            s->kind = S_GLOBAL; s->name = n->name; s->ty = t; s->is_static = n->flag;
+            if (n->a == null) { s->sec = SEC_BSS; s->off = bss_alloc(sz, t->align); }
+            else {
+                s->sec = SEC_DATA;
+                s->off = data_alloc(sz, t->align);
+                map_put(syms, n->name, s as *u8);
+                init_data(t, s->off, n->a);
+            }
+            map_put(syms, n->name, s as *u8);
+            sym_chain(s);
+        }
+        n = n->next;
+    }
+    // every named but undefined struct must exist
+    n = prog_head;
+}
+
+// -fgc-functions (executables only): functions that main cannot reach are not put into the binary.
+// Every function is still generated and checked (errors and warnings in unused code are reported), but the unreachable ones are
+// generated LAST, after the reachable closure is complete, so their code, data, relocations, calls and imports sit after a boundary
+// that is cut off again afterwards.
+var gc_funcs: int;                   // 1: drop the functions that are not reachable from main (set by the driver for executables)
+var gc_report: int;                  // -fgc-report: say what was dropped
+var gc_dropped: int;                 // how many functions were dropped
+var gc_bytes: int;                   // how many bytes of code (functions and what only they used)
+var gc_names: *Buf;
+
+/// is this function generated while the reachable closure is built?  (main, whatever was used by generated code, and everything when not pruning)
+fn gc_live(n: *Node) -> bool {
+    if (n->weak != 0) { return n->sym != null && n->sym->used != 0; }          // a built-in or an instance: only when used (as always)
+    if (gc_funcs == 0) { return true; }
+    if (n->sym == null || streq(n->name, "main")) { return true; }
+    return n->sym->used != 0;
+}
+
+fn gen_all() {
+    // Program functions are always generated (and checked); a built-in (weak) function only when something that was generated calls it.
+    var progress = 1;
+    while (progress != 0) {
+        progress = 0;
+        var n = prog_head;
+        while (n != null) {
+            if (n->kind == N_FN && n->op == 0 && n->done == 0 && gc_live(n)) {
+                n->done = 1;
+                gen_function(n);
+                progress = 1;
+            }
+            n = n->next;
+        }
+    }
+    if (gc_funcs != 0) {
+        // the reachable closure is complete: what is generated from here on is checked, then thrown away
+        let s_text = m_text->len; let s_ro = m_ro->len; let s_data = m_data->len; let s_bss = m_bss; let s_rel = m_relocs->len;
+        let s_calls = n_calls; let s_fa = n_fa; let s_ext = m_nexts;
+        gc_names = buf_new();
+        progress = 1;
+        while (progress != 0) {
+            progress = 0;
+            var n = prog_head;
+            while (n != null) {
+                if (n->kind == N_FN && n->op == 0 && n->done == 0 && (n->weak == 0 || (n->sym != null && n->sym->used != 0))) {
+                    n->done = 1;
+                    gen_function(n);
+                    if (n->weak == 0) { gc_dropped++; if (gc_report != 0) { put_str(gc_names, "  "); put_str(gc_names, n->name); put_str(gc_names, "\n"); } }
+                    progress = 1;
+                }
+                n = n->next;
+            }
+        }
+        gc_bytes = m_text->len - s_text;
+        m_text->len = s_text; m_ro->len = s_ro; m_data->len = s_data; m_bss = s_bss; m_relocs->len = s_rel;
+        n_calls = s_calls; n_fa = s_fa; m_nexts = s_ext;
+        if (gc_report != 0) {
+            put_err("kcs: -fgc-functions removed "); put_err(int_str(gc_dropped)); put_err(gc_dropped == 1 ? " unused function (" : " unused functions (");
+            put_err(int_str(gc_bytes)); put_err(" bytes of code)");
+            if (gc_dropped > 0) { put8(gc_names, 0); put_err(":\n"); put_err(gc_names->p); } else { put_err("\n"); }
+        }
+    }
+    if (w_unused_fn != 0) {
+        var u = prog_head;
+        while (u != null) {
+            if (u->kind == N_FN && u->op == 0 && u->flag != 0 && u->sym != null && u->sym->used == 0 && u->name[0] != '_' && !streq(u->name, "main")) {
+                warn_at(u->file, u->line, u->col, name_msg("static function '", u->name, "' is defined but never used"), "-Wunused-function");
+            }
+            u = u->next;
+        }
+    }
+    // resolve calls
+    for (i in 0..n_calls) {
+        let f = call_sym[i] as *Sym;
+        if (f->defined == 0) { die_at("kcc", 0, 0, "call to a function that is declared but never defined"); }
+        patch_call(call_at[i], f->off);
+    }
+    for (i in 0..n_fa) {
+        let f = fa_sym[i] as *Sym;
+        add_reloc(SEC_TEXT, fa_at[i], REL_PC32, SEC_TEXT, f->off, null, -4);
+    }
+}
+
+/// process entry stub for executables: _start -> main(argc, argv, envp) -> exit(status)
+fn emit_start() -> int {
+    let m = map_get(syms, intern("main")) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("an executable needs a `fn main`"); }
+    let at0 = tx->len;
+    xb(0x31); xb(0xED);                                           // xor ebp, ebp
+    xb(0x48); xb(0x8B); xb(0x3C); xb(0x24);                       // mov rdi, [rsp]
+    xb(0x48); xb(0x8D); xb(0x74); xb(0x24); xb(0x08);             // lea rsi, [rsp+8]
+    xb(0x48); xb(0x8D); xb(0x54); xb(0xFE); xb(0x08);             // lea rdx, [rsi+rdi*8+8]
+    xb(0x48); xb(0x83); xb(0xE4); xb(0xF0);                       // and rsp, -16
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    xb(0x89); xb(0xC7);                                           // mov edi, eax
+    xb(0xB8); xd(out_kind == OUT_MACHO ? 0x2000001 : 60);         // mov eax, exit
+    xb(0x0F); xb(0x05);                                           // syscall
+    xb(0x0F); xb(0x0B);                                           // ud2
+    return at0;
+}
+
+/// Windows x64 process entry: __getmainargs(&argc,&argv,&envp,0,&si); exit(main(argc, argv, envp))
+fn emit_win_start() -> int {
+    let m = map_get(syms, intern("main")) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("an executable needs a `fn main`"); }
+    let gm = ext_make("__getmainargs", "msvcrt.dll");
+    let ex = ext_make("exit", "msvcrt.dll");
+    let at0 = tx->len;
+    xb(0x48); xb(0x83); xb(0xEC); xb(0x58);                                  // sub rsp, 0x58
+    xb(0x48); xb(0xC7); xb(0x44); xb(0x24); xb(0x48); xd(0);                 // mov qword [rsp+0x48], 0
+    xb(0x48); xb(0x8D); xb(0x4C); xb(0x24); xb(0x30);                        // lea rcx, [rsp+0x30]
+    xb(0x48); xb(0x8D); xb(0x54); xb(0x24); xb(0x38);                        // lea rdx, [rsp+0x38]
+    xb(0x4C); xb(0x8D); xb(0x44); xb(0x24); xb(0x40);                        // lea r8,  [rsp+0x40]
+    xb(0x45); xb(0x31); xb(0xC9);                                            // xor r9d, r9d
+    xb(0x48); xb(0x8D); xb(0x44); xb(0x24); xb(0x48);                        // lea rax, [rsp+0x48]
+    xb(0x48); xb(0x89); xb(0x44); xb(0x24); xb(0x20);                        // mov [rsp+0x20], rax
+    let a1 = call_mem_rip();
+    add_reloc(SEC_TEXT, a1, REL_EXT_GOT, 0, 0, gm, -4);
+    xb(0x8B); xb(0x4C); xb(0x24); xb(0x30);                                  // mov ecx, [rsp+0x30]
+    xb(0x48); xb(0x8B); xb(0x54); xb(0x24); xb(0x38);                        // mov rdx, [rsp+0x38]
+    xb(0x4C); xb(0x8B); xb(0x44); xb(0x24); xb(0x40);                        // mov r8,  [rsp+0x40]
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    xb(0x89); xb(0xC1);                                                      // mov ecx, eax
+    let a2 = call_mem_rip();
+    add_reloc(SEC_TEXT, a2, REL_EXT_GOT, 0, 0, ex, -4);
+    xb(0xCC);
+    return at0;
+}
+
+/// RISC-V Linux process entry (riscv64): _start -> main(argc, argv, envp) -> exit(status)
+fn emit_rv_linux_start() -> int {
+    let m = map_get(syms, intern("main")) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("an executable needs a `fn main`"); }
+    let at0 = tx->len;
+    rv_mv(RV_S0, RV_ZERO);
+    rv_I(0x03, RV_A0, 3, RV_SP, 0);                  // ld a0, 0(sp)           argc
+    rv_addi(11, RV_SP, 8);                           // a1 = argv
+    rv_I(0x13, RV_T3, 1, RV_A0, 3);                  // slli t3, a0, 3
+    rv_add(12, 11, RV_T3);                           // a2 = argv + 8 * argc
+    rv_addi(12, 12, 8);                              // a2 = envp
+    rv_I(0x13, RV_SP, 7, RV_SP, -16);                // andi sp, sp, -16
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    rv_li(RV_A7, 93);                                // exit(a0)
+    rv_w(0x00000073);
+    rv_w(0x00000000);
+    return at0;
+}
+
+/// RISC-V bare-metal entry: sp, (copy .data from ROM, clear .bss when --ram is used), mtvec, call the entry function, wfi loop
+fn emit_rv_flat_start() -> int {
+    var m = map_get(syms, intern(flat_entry)) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) {
+        let alt = streq(flat_entry, "main") ? "kmain" : "main";
+        m = map_get(syms, intern(alt)) as *Sym;
+    }
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("the bare-metal target needs an entry function (`fn main`, or name it with --entry)"); }
+    let at0 = tx->len;
+    rv_li(RV_SP, flat_stack);
+    rv_mv(RV_S0, RV_ZERO);
+    if (ram_base != 0) {
+        var a = lea_rip(RDI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATALMA, 0, null, -4);       // a0 = .data image in ROM
+        a = lea_rip(RSI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATA, 0, null, -4);               // a1 = .data in RAM
+        a = lea_rip(RDX); st_dend_reloc = reloc_count(); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATA, 0, null, -4);   // a2 = end of .data
+        rv_B(7, 11, 12, 24);                         // L: bgeu a1, a2, done
+        rv_I(0x03, RV_T3, 2, 10, 0);                 //    lw t3, 0(a0)
+        rv_S(2, 11, RV_T3, 0);                       //    sw t3, 0(a1)
+        rv_addi(10, 10, 4);
+        rv_addi(11, 11, 4);
+        rv_w(rv_Jw(RV_ZERO, -20));                   //    j L
+        a = lea_rip(RSI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_BSS, 0, null, -4);                // clear .bss
+        a = lea_rip(RDX); st_bend_reloc = reloc_count(); add_reloc(SEC_TEXT, a, REL_PC32, SEC_BSS, 0, null, -4);
+        rv_B(7, 11, 12, 16);                         // L: bgeu a1, a2, done
+        rv_S(2, 11, RV_ZERO, 0);                     //    sw zero, 0(a1)
+        rv_addi(11, 11, 4);
+        rv_w(rv_Jw(RV_ZERO, -12));                   //    j L
+    }
+    let th = map_get(syms, intern("trap_handler")) as *Sym;
+    if (th != null && th->kind == S_FUNC && th->defined != 0) {                                  // mtvec = trap_handler
+        th->used = 1;
+        let at = lea_rip(RAX);
+        fa_at[n_fa] = at; fa_sym[n_fa] = th as int; n_fa++;
+        rv_csr(1, 0, 0x305, rvr(RAX));
+    }
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    rv_w(0x10500073);                                // wfi
+    rv_w(rv_Jw(RV_ZERO, -4));                        // j wfi
+    return at0;
+}
+
+var callee_regs: int[5] = [3, 12, 13, 14, 15];
+fn save_callee(off: int) { for (k in 0..5) { store(RBP, off + 8 * k, callee_regs[k], 8); } }
+fn restore_callee(off: int) { for (k in 0..5) { load(callee_regs[k], RBP, off + 8 * k, 8, 0); } }
+
+/// AArch64 Linux process entry: _start -> main(argc, argv, envp) -> exit(status)
+fn emit_a64_linux_start() -> int {
+    let m = map_get(syms, intern("main")) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("an executable needs a `fn main`"); }
+    let at0 = tx->len;
+    ar_w(0xD280001D);                                // mov x29, #0
+    ar_w(0xF94003E0);                                // ldr x0, [sp]            argc
+    ar_w(0x910023E1);                                // add x1, sp, #8          argv
+    ar_w(0x8B000C22);                                // add x2, x1, x0, lsl #3
+    ar_w(0x91002042);                                // add x2, x2, #8          envp
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    ar_li(8, 93);                                    // exit(x0)
+    ar_w(0xD4000001);
+    ar_w(0xD4200000);
+    return at0;
+}
+
+/// AArch64 bare-metal entry (EL1): park the other cores, enable the FPU, sp, (copy .data / clear .bss with --ram), optional vector
+/// table, call the entry function, wfi loop
+fn emit_a64_flat_start() -> int {
+    var m = map_get(syms, intern(flat_entry)) as *Sym;
+    if (m == null || m->kind != S_FUNC || m->defined == 0) {
+        let alt = streq(flat_entry, "main") ? "kmain" : "main";
+        m = map_get(syms, intern(alt)) as *Sym;
+    }
+    if (m == null || m->kind != S_FUNC || m->defined == 0) { die("the bare-metal target needs an entry function (`fn main`, or name it with --entry)"); }
+    let at0 = tx->len;
+    ar_sysreg_read(9, 0xC005);                       // mrs x9, mpidr_el1
+    ar_w(0xD3401C00 | (9 << 5) | 9);                 // uxtb x9, x9
+    ar_w(0xB4000000 | (3 << 5) | 9);                 // cbz x9, +12
+    ar_w(0xD503205F);                                // wfe
+    ar_w(0x17FFFFFF);                                // b -4
+    ar_movz(9, 0x30, 1);                             // x9 = 3 << 20
+    ar_sysreg_write(0xC082, 9);                      // msr cpacr_el1, x9      (FP / SIMD not trapped)
+    ar_w(0xD5033FDF);                                // isb
+    ar_li(AR_T3, flat_stack);
+    ar_mov(AR_SP, AR_T3);
+    ar_w(0xD280001D);                                // mov x29, #0
+    if (ram_base != 0) {
+        var a = lea_rip(RDI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATALMA, 0, null, -4);
+        a = lea_rip(RSI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATA, 0, null, -4);
+        a = lea_rip(RDX); st_dend_reloc = reloc_count(); add_reloc(SEC_TEXT, a, REL_PC32, SEC_DATA, 0, null, -4);
+        ar_w(0xEB00001F | (2 << 16) | (1 << 5));     // L: cmp x1, x2
+        ar_w(0x54000000 | (4 << 5) | 2);             //    b.hs done   (16 bytes from this instruction)
+        ar_w(0xB8404410);                            //    ldr w16, [x0], #4
+        ar_w(0xB8004430);                            //    str w16, [x1], #4
+        ar_w(0x14000000 | (((0 - 16) >> 2) & 0x3FFFFFF));
+        a = lea_rip(RSI); add_reloc(SEC_TEXT, a, REL_PC32, SEC_BSS, 0, null, -4);
+        a = lea_rip(RDX); st_bend_reloc = reloc_count(); add_reloc(SEC_TEXT, a, REL_PC32, SEC_BSS, 0, null, -4);
+        ar_w(0xEB00001F | (2 << 16) | (1 << 5));
+        ar_w(0x54000000 | (3 << 5) | 2);
+        ar_w(0xB800443F);                            //    str wzr, [x1], #4
+        ar_w(0x14000000 | (((0 - 12) >> 2) & 0x3FFFFFF));
+    }
+    let th = map_get(syms, intern("trap_handler")) as *Sym;
+    let has_th = th != null && th->kind == S_FUNC && th->defined != 0;
+    var adr_at = 0;
+    if (has_th) {
+        th->used = 1;
+        adr_at = tx->len;
+        ar_w(0x10000000 | 9);                        // adr x9, vector_table (patched below)
+        ar_sysreg_write(0xC600, 9);                  // msr vbar_el1, x9
+        ar_w(0xD5033FDF);
+    }
+    let c = call_rel();
+    call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
+    ar_w(0xD503207F);                                // wfi
+    ar_w(0x17FFFFFF);                                // b wfi
+    if (has_th) {                                    // 16 vector entries of 128 bytes, each a branch to trap_handler; the table is 2 KiB aligned
+        while (tx->len % 2048 != 0) { put8(tx, 0); }
+        let tbl = tx->len;
+        let off = tbl - adr_at;
+        patch32(tx, adr_at, 0x10000000 | 9 | ((off & 3) << 29) | (((off >> 2) & 0x7FFFF) << 5));
+        for (e in 0..16) {
+            let b = tx->len;
+            call_at[n_calls] = b; call_sym[n_calls] = th as int; n_calls++;
+            ar_w(0x14000000);
+            while (tx->len < b + 128) { put8(tx, 0); }
+        }
+    }
+    return at0;
+}

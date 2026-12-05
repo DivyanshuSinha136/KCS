@@ -1,0 +1,591 @@
+// rt.kc -- freestanding runtime for kcs, the self-hosted KingCobra compiler.
+// Author: Divyanshu Sinha (MIT License)
+//
+// Everything here sits directly on Linux x86-64 system calls: no libc, no loader, no std.* modules.
+// The compiler is written in the same native subset it compiles, so this file is also valid input for kcs.
+
+#ifdef __MACOS__
+// macOS (BSD system calls; the compiler adds the 0x2000000 class and turns the carry-flag error into -errno)
+const SYS_READ = 3;
+const SYS_WRITE = 4;
+const SYS_OPEN = 5;
+const SYS_CLOSE = 6;
+const SYS_LSEEK = 199;
+const SYS_MMAP = 197;
+const SYS_CHMOD = 15;
+const SYS_EXIT = 1;
+const OS_O_WCT = 0x601;            // O_WRONLY | O_CREAT | O_TRUNC
+const OS_O_WCA = 0x209;            // O_WRONLY | O_CREAT | O_APPEND
+const OS_O_DIR = 0x100000;         // O_DIRECTORY
+const OS_MAP_ANON = 0x1002;        // MAP_PRIVATE | MAP_ANON
+const OS_EINTR = 4;
+const OS_EAGAIN = 35;
+const OS_ETIMEDOUT = 60;
+const OS_ECONNREFUSED = 61;
+#else
+const SYS_READ = 0;
+const SYS_WRITE = 1;
+const SYS_OPEN = 2;
+const SYS_CLOSE = 3;
+const SYS_LSEEK = 8;
+const SYS_MMAP = 9;
+const SYS_CHMOD = 90;
+const SYS_EXIT = 60;
+const OS_O_WCT = 0x241;            // O_WRONLY | O_CREAT | O_TRUNC
+const OS_O_WCA = 0x441;            // O_WRONLY | O_CREAT | O_APPEND
+const OS_O_DIR = 0x10000;          // O_DIRECTORY
+const OS_MAP_ANON = 0x22;          // MAP_PRIVATE | MAP_ANONYMOUS
+const OS_EINTR = 4;
+const OS_EAGAIN = 11;
+const OS_ETIMEDOUT = 110;
+const OS_ECONNREFUSED = 111;
+#endif
+
+var arena_cur: *u8;
+var arena_end: *u8;
+var g_argc: int;
+var g_argv: **u8;
+
+#ifdef __WINDOWS__
+// Windows: the C runtime that ships with every system (msvcrt.dll); no Linux system calls.
+extern fn _open(path: *u8, flags: int, mode: int) -> int from "msvcrt.dll";
+extern fn _read(fd: int, buf: *u8, n: int) -> int from "msvcrt.dll";
+extern fn _write(fd: int, buf: *u8, n: int) -> int from "msvcrt.dll";
+extern fn _close(fd: int) -> int from "msvcrt.dll";
+extern fn _chdir(path: *u8) -> int from "msvcrt.dll";
+extern fn _getcwd(buf: *u8, n: int) -> *u8 from "msvcrt.dll";
+extern fn GetFileAttributesA(path: *u8) -> int from "kernel32.dll";
+extern fn CreateDirectoryA(path: *u8, sec: *u8) -> int from "kernel32.dll";
+/// msvcrt / kernel32 return a 32-bit `int` in eax; KingCobra's int is 64 bits, so -1 arrives as 4294967295 -- sign-extend it
+fn sx32(v: int) -> int {
+    let w = v & 0xFFFFFFFF;
+    if (w >= 0x80000000) { return w - 0x100000000; }
+    return w;
+}
+extern fn calloc(n: int, size: int) -> *u8 from "msvcrt.dll";
+extern fn exit(code: int) from "msvcrt.dll";
+fn sys_write(fd: int, p: *u8, n: int) -> int { return sx32(_write(fd, p, n)); }
+fn sys_exit(code: int) { exit(code); }
+#else
+fn sys_write(fd: int, p: *u8, n: int) -> int { return syscall(SYS_WRITE, fd, p, n); }
+fn sys_exit(code: int) { syscall(SYS_EXIT, code); }
+
+// ---- the system-call layer shared by Linux and macOS: one function per call, with the numbers, flags and conventions of each
+fn os_getpid() -> int {
+#ifdef __MACOS__
+    return syscall(20);
+#else
+    return syscall(39);
+#endif
+}
+fn os_getppid() -> int {
+#ifdef __MACOS__
+    return syscall(39);
+#else
+    return syscall(110);
+#endif
+}
+/// fork: the child's pid in the parent, 0 in the child, -errno on failure.
+/// (macOS hands both sides the pid in rax and tells them apart in rdx, which a plain syscall() cannot see: the child is the process whose
+///  own pid or whose parent's pid is that number.)
+fn os_fork() -> int {
+#ifdef __MACOS__
+    let r = syscall(2);
+    if (r < 0) { return r; }
+    if (r == syscall(20) || r == syscall(39)) { return 0; }
+    return r;
+#else
+    return syscall(57);
+#endif
+}
+fn os_dup2(a: int, b: int) -> int {
+#ifdef __MACOS__
+    return syscall(90, a, b);
+#else
+    return syscall(33, a, b);
+#endif
+}
+fn os_execve(path: *u8, argv: *int, envp: **u8) -> int { return syscall(59, path, argv, envp); }
+fn os_wait4(pid: int, status: *int, options: int) -> int {
+#ifdef __MACOS__
+    return syscall(7, pid, status, options, 0);
+#else
+    return syscall(61, pid, status, options, 0);
+#endif
+}
+fn os_chdir(path: *u8) -> int {
+#ifdef __MACOS__
+    return syscall(12, path);
+#else
+    return syscall(80, path);
+#endif
+}
+fn os_kill(pid: int, sig: int) -> int {
+#ifdef __MACOS__
+    return syscall(37, pid, sig);
+#else
+    return syscall(62, pid, sig);
+#endif
+}
+fn os_setpgid() -> int {
+#ifdef __MACOS__
+    return syscall(82, 0, 0);
+#else
+    return syscall(109, 0, 0);
+#endif
+}
+fn os_mkdir(path: *u8, mode: int) -> int {
+#ifdef __MACOS__
+    return syscall(136, path, mode);
+#else
+    return syscall(83, path, mode);
+#endif
+}
+fn os_unlink(path: *u8) -> int {
+#ifdef __MACOS__
+    return syscall(10, path);
+#else
+    return syscall(87, path);
+#endif
+}
+fn os_rmdir(path: *u8) -> int {
+#ifdef __MACOS__
+    return syscall(137, path);
+#else
+    return syscall(84, path);
+#endif
+}
+fn os_msleep(ms: int) {
+    var ts: int[2];
+#ifdef __MACOS__
+    ts[0] = ms / 1000; ts[1] = (ms % 1000) * 1000;           // select(0, 0, 0, 0, &timeval)
+    syscall(93, 0, 0, 0, 0, &ts[0]);
+#else
+    ts[0] = ms / 1000; ts[1] = (ms % 1000) * 1000000;
+    syscall(35, &ts[0], 0);                                  // nanosleep
+#endif
+}
+/// microseconds: monotonic on Linux, the wall clock on macOS (which has no monotonic system call)
+fn os_clock_us() -> int {
+    var ts: int[2];
+#ifdef __MACOS__
+    syscall(116, &ts[0], 0, 0);
+    return ts[0] * 1000000 + (ts[1] & 0xFFFFFFFF);
+#else
+    syscall(228, 1, &ts[0]);
+    return ts[0] * 1000000 + ts[1] / 1000;
+#endif
+}
+#endif
+
+fn slen(s: *u8) -> int {
+    var n = 0;
+    while (s[n] != 0) { n++; }
+    return n;
+}
+
+fn put_err(s: *u8) { sys_write(2, s, slen(s)); }
+
+fn put_err_int(v: int) {
+    var tmp: u8[24];
+    var i = 23;
+    var neg = false;
+    var u = v;
+    if (v < 0) { neg = true; u = 0 - v; }
+    tmp[i] = 0;
+    if (u == 0) { i--; tmp[i] = '0'; }
+    while (u > 0) { i--; tmp[i] = (u % 10 + '0') as u8; u = u / 10; }
+    if (neg) { i--; tmp[i] = '-'; }
+    put_err(&tmp[i]);
+}
+
+// ------------------------------------------------------------------ diagnostics (GCC style)
+var diag_color: int;               // 1: ANSI colours
+var diag_nowarn: int;              // -w
+var diag_werror: int;              // -Werror
+var err_count: int;
+var warn_count: int;
+var src_map: *Map;                 // file name -> source text, for the quoted line and caret
+var prog_name: *u8 = "kcs";
+
+fn src_register(file: *u8, text: *u8) {
+    if (src_map == null) { src_map = map_new(1024); }
+    map_put(src_map, file, text);
+}
+
+fn put_col(code: *u8) { if (diag_color != 0) { put_err(code); } }
+
+fn put_spaces(n: int) { for (i in 0..n) { put_err(" "); } }
+
+/// the quoted source line and a caret under the column, like gcc
+fn diag_snippet(file: *u8, line: int, col: int) {
+    if (src_map == null || line < 1) { return; }
+    let text = map_get(src_map, file);
+    if (text == null) { return; }
+    var p = text;
+    var l = 1;
+    while (l < line && p[0] != 0) {
+        if (p[0] == '\n') { l++; }
+        p = p + 1;
+    }
+    if (l != line) { return; }
+    var n = 0;
+    while (p[n] != 0 && p[n] != '\n' && p[n] != '\r') { n++; }
+    if (n == 0) { return; }
+    var digits = 1;
+    var t = line;
+    while (t >= 10) { digits++; t = t / 10; }
+    var w = digits;
+    if (w < 4) { w = 4; }
+    put_spaces(w - digits);
+    put_err_int(line);
+    put_err(" | ");
+    for (i in 0..n) {
+        var c = p[i];
+        if (c == '\t') { c = ' '; }
+        sys_write(2, &c, 1);
+    }
+    put_err("\n");
+    put_spaces(w);
+    put_err(" | ");
+    var cc = col - 1;
+    if (cc > n) { cc = n; }
+    if (cc < 0) { cc = 0; }
+    put_spaces(cc);
+    put_col("\x1b[1;32m");
+    put_err("^");
+    put_col("\x1b[0m");
+    put_err("\n");
+}
+
+fn diag_emit(kind: *u8, kcolor: *u8, file: *u8, line: int, col: int, msg: *u8, flag: *u8) {
+    var rec: *u8 = null;
+    var code: *u8 = null;
+    if (flag == null && kind[0] == 'e') {                          // an error: find its stable code (diag.kc)
+        let ci = diag_classify(msg);
+        if (ci >= 0) { rec = diag_get(ci); code = rec_field(rec, 1); }
+    }
+    if (diag_format == 1) {
+        diag_json(kind, file, line, col, msg, flag, code, rec);
+        diag_suggest = null; diag_subject = null; diag_extra_hint = null;
+        return;
+    }
+    put_col("\x1b[1m");
+    if (file != null && line > 0) { put_err(file); put_err(":"); put_err_int(line); put_err(":"); put_err_int(col); put_err(": "); }
+    else if (file != null) { put_err(file); put_err(": "); }
+    else { put_err(prog_name); put_err(": "); }
+    put_col(kcolor); put_err(kind); put_err(":"); put_col("\x1b[0m\x1b[1m");
+    put_err(" "); put_err(msg);
+    if (flag != null) { put_err(" ["); put_err(flag); put_err("]"); }
+    else if (code != null) { put_err(" ["); put_err(code); put_err("]"); }
+    put_col("\x1b[0m");
+    put_err("\n");
+    diag_snippet(file, line, col);
+    if (kind[0] == 'e' || diag_suggest != null) { diag_help_lines(rec, code); }
+    diag_suggest = null; diag_subject = null; diag_extra_hint = null;
+}
+
+fn die(msg: *u8) {
+    diag_emit("error", "\x1b[1;31m", null, 0, 0, msg, null);
+    sys_exit(cli_exit_err);
+}
+
+fn die_at(file: *u8, line: int, col: int, msg: *u8) {
+    diag_emit("error", "\x1b[1;31m", file, line, col, msg, null);
+    sys_exit(cli_exit_err);
+}
+
+/// A warning; with -Werror it is reported as an error (compilation continues, then fails before writing output).
+fn warn_at(file: *u8, line: int, col: int, msg: *u8, flag: *u8) {
+    if (diag_nowarn != 0) { return; }
+    if (diag_werror != 0) {
+        let b = buf_new();
+        put_str(b, "-Werror="); put_str(b, flag + 2); put8(b, 0);
+        diag_emit("error", "\x1b[1;31m", file, line, col, msg, b->p);
+        err_count++;
+        return;
+    }
+    diag_emit("warning", "\x1b[1;35m", file, line, col, msg, flag);
+    warn_count++;
+}
+
+/// is fd a terminal? (Linux: ioctl TCGETS)
+fn is_tty(fd: int) -> bool {
+#ifdef __WINDOWS__
+    return false;
+#else
+    var buf: u8[128];
+#ifdef __MACOS__
+    return syscall(54, fd, 0x40487413, &buf[0]) == 0;        // ioctl(fd, TIOCGETA, &termios)
+#else
+    return syscall(16, fd, 0x5401, &buf[0]) == 0;
+#endif
+#endif
+}
+
+fn file_exists(path: *u8) -> bool {
+#ifdef __WINDOWS__
+    return (GetFileAttributesA(path) & 0xFFFFFFFF) != 0xFFFFFFFF;       // INVALID_FILE_ATTRIBUTES: no such file or directory
+#else
+    let fd = syscall(SYS_OPEN, path, 0, 0);
+    if (fd < 0) { return false; }
+    sys_close(fd);
+    return true;
+#endif
+}
+
+/// Zero-filled bump allocation from mmap'd chunks; nothing is ever freed (the compiler is a short-lived process).
+fn alloc(n0: int) -> *u8 {
+    let n = (n0 + 15) & -16;
+    if (arena_cur == null || arena_cur + n > arena_end) {
+        var chunk = 64 * 1024 * 1024;
+        if (n + 4096 > chunk) { chunk = n + 4096; }
+#ifdef __WINDOWS__
+        let p = calloc(1, chunk) as int;
+        if (p == 0) { die("out of memory"); }
+#else
+        let p = syscall(SYS_MMAP, 0, chunk, 3, OS_MAP_ANON, -1, 0);
+        if (p < 0 && p > -4096) { die("out of memory"); }
+#endif
+        arena_cur = p as *u8;
+        arena_end = arena_cur + chunk;
+    }
+    let r = arena_cur;
+    arena_cur = arena_cur + n;
+    return r;
+}
+
+fn memcpy8(dst: *u8, src: *u8, n: int) {
+    for (i in 0..n) { dst[i] = src[i]; }
+}
+
+fn memzero(dst: *u8, n: int) {
+    for (i in 0..n) { dst[i] = 0; }
+}
+
+fn streq(a: *u8, b: *u8) -> bool {
+    var i = 0;
+    while (a[i] != 0 && a[i] == b[i]) { i++; }
+    return a[i] == b[i];
+}
+
+fn mem_eq(a: *u8, b: *u8, n: int) -> bool {
+    for (i in 0..n) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+fn str_dup(s: *u8) -> *u8 {
+    let n = slen(s);
+    let p = alloc(n + 1);
+    memcpy8(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+fn ends_with(s: *u8, suffix: *u8) -> bool {
+    let a = slen(s);
+    let b = slen(suffix);
+    if (b > a) { return false; }
+    return streq(s + (a - b), suffix);
+}
+
+// ------------------------------------------------------------------ growable byte buffer
+struct Buf { p: *u8, len: int, cap: int }
+
+fn buf_new() -> *Buf {
+    let b = alloc(sizeof(Buf)) as *Buf;
+    b->cap = 256;
+    b->p = alloc(256);
+    b->len = 0;
+    return b;
+}
+
+fn buf_grow(b: *Buf, need: int) {
+    if (b->len + need <= b->cap) { return; }
+    var nc = b->cap * 2;
+    while (nc < b->len + need) { nc = nc * 2; }
+    let np = alloc(nc);
+    memcpy8(np, b->p, b->len);
+    b->p = np;
+    b->cap = nc;
+}
+
+fn put8(b: *Buf, v: int) {
+    buf_grow(b, 1);
+    b->p[b->len] = v as u8;
+    b->len = b->len + 1;
+}
+fn put16(b: *Buf, v: int) { put8(b, v & 255); put8(b, (v >> 8) & 255); }
+fn put32(b: *Buf, v: int) { put16(b, v & 65535); put16(b, (v >> 16) & 65535); }
+fn put64(b: *Buf, v: int) { put32(b, v & 0xFFFFFFFF); put32(b, (v >>> 32) & 0xFFFFFFFF); }
+
+fn put_bytes(b: *Buf, p: *u8, n: int) {
+    buf_grow(b, n);
+    memcpy8(b->p + b->len, p, n);
+    b->len = b->len + n;
+}
+
+fn put_str(b: *Buf, s: *u8) { put_bytes(b, s, slen(s)); }
+fn put_cstr(b: *Buf, s: *u8) { put_bytes(b, s, slen(s) + 1); }
+
+fn put_zero(b: *Buf, n: int) {
+    buf_grow(b, n);
+    for (i in 0..n) { b->p[b->len + i] = 0; }
+    b->len = b->len + n;
+}
+
+fn pad_to(b: *Buf, align: int) {
+    while (b->len % align != 0) { put8(b, 0); }
+}
+
+fn patch8(b: *Buf, at: int, v: int) { b->p[at] = v as u8; }
+fn patch32(b: *Buf, at: int, v: int) {
+    b->p[at] = (v & 255) as u8; b->p[at + 1] = ((v >> 8) & 255) as u8;
+    b->p[at + 2] = ((v >> 16) & 255) as u8; b->p[at + 3] = ((v >> 24) & 255) as u8;
+}
+fn patch64(b: *Buf, at: int, v: int) { patch32(b, at, v & 0xFFFFFFFF); patch32(b, at + 4, (v >>> 32) & 0xFFFFFFFF); }
+fn get32(b: *Buf, at: int) -> int {
+    return (b->p[at] as int) | ((b->p[at + 1] as int) << 8) | ((b->p[at + 2] as int) << 16) | ((b->p[at + 3] as int) << 24);
+}
+
+fn align_up(v: int, a: int) -> int { return (v + a - 1) / a * a; }
+
+// ------------------------------------------------------------------ files
+fn read_file(path: *u8) -> *Buf {
+#ifdef __WINDOWS__
+    let fd = sx32(_open(path, 0x8000, 0));            // O_RDONLY | O_BINARY
+#else
+    let fd = syscall(SYS_OPEN, path, 0, 0);
+#endif
+    if (fd < 0) { return null; }
+    let b = buf_new();
+    while (true) {
+        buf_grow(b, 65536);
+#ifdef __WINDOWS__
+        let n = sx32(_read(fd, b->p + b->len, 65536));
+#else
+        let n = syscall(SYS_READ, fd, b->p + b->len, 65536);
+#endif
+        if (n < 0) { sys_close(fd); return null; }
+        if (n == 0) { break; }
+        b->len = b->len + n;
+    }
+    sys_close(fd);
+    buf_grow(b, 1);
+    b->p[b->len] = 0;
+    return b;
+}
+
+fn sys_close(fd: int) {
+#ifdef __WINDOWS__
+    _close(fd);
+#else
+    syscall(SYS_CLOSE, fd);
+#endif
+}
+
+fn write_file(path: *u8, b: *Buf, mode: int) -> bool {
+#ifdef __WINDOWS__
+    let fd = sx32(_open(path, 0x8301, 0x180));         // O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IREAD | S_IWRITE
+#else
+    let fd = syscall(SYS_OPEN, path, OS_O_WCT, mode);     // O_WRONLY | O_CREAT | O_TRUNC
+#endif
+    if (fd < 0) { return false; }
+    var off = 0;
+    while (off < b->len) {
+        let n = sys_write_fd(fd, b->p + off, b->len - off);
+        if (n <= 0) { sys_close(fd); return false; }
+        off = off + n;
+    }
+    sys_close(fd);
+#ifndef __WINDOWS__
+    syscall(SYS_CHMOD, path, mode);
+#endif
+    return true;
+}
+
+fn sys_write_fd(fd: int, p: *u8, n: int) -> int { return sys_write(fd, p, n); }
+
+// ------------------------------------------------------------------ interned names
+// Every identifier / string key is interned once, so two names are equal exactly when their pointers are equal.
+const INTERN_CAP = 65536;
+var intern_tab: int[65536];      // addresses of interned strings (a `*u8[N]` would be a pointer to an array)
+var intern_count: int;
+
+fn hash_bytes(p: *u8, n: int) -> int {
+    var h = 5381;
+    for (i in 0..n) { h = (h * 33 + p[i] as int) & 0x7FFFFFFF; }
+    return h;
+}
+
+fn intern_n(p: *u8, n: int) -> *u8 {
+    var h = hash_bytes(p, n) % INTERN_CAP;
+    while (intern_tab[h] != 0) {
+        let q = intern_tab[h] as *u8;
+        if (mem_eq(q, p, n) && q[n] == 0) { return q; }
+        h = (h + 1) % INTERN_CAP;
+    }
+    if (intern_count > INTERN_CAP / 2) { die("too many distinct names"); }
+    let s = alloc(n + 1);
+    memcpy8(s, p, n);
+    s[n] = 0;
+    intern_tab[h] = s as int;
+    intern_count++;
+    return s;
+}
+
+fn intern(s: *u8) -> *u8 { return intern_n(s, slen(s)); }
+
+// ------------------------------------------------------------------ pointer-keyed map (name -> pointer)
+struct Map { keys: **u8, vals: **u8, cap: int, count: int }
+
+fn map_new(cap: int) -> *Map {
+    let m = alloc(sizeof(Map)) as *Map;
+    m->cap = cap;
+    m->count = 0;
+    m->keys = alloc(cap * 8) as **u8;
+    m->vals = alloc(cap * 8) as **u8;
+    return m;
+}
+
+fn map_slot(m: *Map, key: *u8) -> int {
+    var h = ((key as int) >>> 4) % m->cap;
+    while (m->keys[h] != null && m->keys[h] != key) { h = (h + 1) % m->cap; }
+    return h;
+}
+
+fn map_get(m: *Map, key: *u8) -> *u8 {
+    let h = map_slot(m, key);
+    if (m->keys[h] == null) { return null; }
+    return m->vals[h];
+}
+
+fn map_put(m: *Map, key: *u8, val: *u8) {
+    let h = map_slot(m, key);
+    if (m->keys[h] == null) {
+        if (m->count * 2 > m->cap) { die("internal: map full"); }
+        m->count++;
+        m->keys[h] = key;
+    }
+    m->vals[h] = val;
+}
+
+fn put_int_dec(b: *Buf, v: int) {
+    var tmp: u8[24];
+    var i = 23;
+    var u = v;
+    if (v < 0) { put8(b, '-'); u = 0 - v; }
+    tmp[i] = 0;
+    if (u == 0) { i--; tmp[i] = '0'; }
+    while (u > 0) { i--; tmp[i] = (u % 10 + '0') as u8; u = u / 10; }
+    put_str(b, &tmp[i]);
+}
+
+fn sys_write_out(p: *u8, n: int) -> int { return sys_write(1, p, n); }
+fn put_out(s: *u8) { sys_write(1, s, slen(s)); }
+fn put_out_int(v: int) { let b = buf_new(); put_int_dec(b, v); sys_write(1, b->p, b->len); }
+fn starts_with(s: *u8, p: *u8) -> bool {
+    var i = 0;
+    while (p[i] != 0) { if (s[i] != p[i]) { return false; } i++; }
+    return true;
+}

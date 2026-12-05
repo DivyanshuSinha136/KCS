@@ -1,0 +1,274 @@
+// macho.kc -- Mach-O x86-64 writer of kcs: executables (static, or dynamic against libSystem) and dylibs.
+// Author: Divyanshu Sinha (MIT License)
+//   * no imports  -> a static executable (LC_UNIXTHREAD, fixed address, raw BSD syscalls, no dyld)
+//   * imports     -> a PIE executable: LC_MAIN, libSystem, dyld rebase + bind opcodes
+//   * --dylib     -> MH_DYLIB with an export trie and a symbol table
+import "pe.kc";
+
+const MACHO_BASE = 0x100000000;
+
+fn put_uleb(b: *Buf, v0: int) {
+    var v = v0;
+    while (true) {
+        let byte = v & 127;
+        v = v >>> 7;
+        if (v != 0) { put8(b, byte | 128); } else { put8(b, byte); break; }
+    }
+}
+
+fn uleb_len(v0: int) -> int {
+    var v = v0;
+    var n = 1;
+    while ((v >>> 7) != 0) { v = v >>> 7; n++; }
+    return n;
+}
+
+fn put_name16(b: *Buf, s: *u8) {
+    var i = 0;
+    while (i < 16) { if (s[i] != 0 && i < slen(s)) { put8(b, s[i]); } else { put8(b, 0); } i++; }
+}
+
+/// Dependent library for an import: Linux-style names map onto libSystem.
+fn mac_lib(lib: *u8) -> *u8 {
+    if (lib == null) { return "/usr/lib/libSystem.B.dylib"; }
+    var i = 0;
+    while (lib[i] != 0) {
+        if (lib[i] == '.' && lib[i + 1] == 's' && lib[i + 2] == 'o') { return "/usr/lib/libSystem.B.dylib"; }
+        i++;
+    }
+    return lib;
+}
+
+fn seg_cmd(b: *Buf, name: *u8, vmaddr: int, vmsize: int, fileoff: int, filesize: int, prot: int, nsects: int) {
+    put32(b, 0x19); put32(b, 72 + 80 * nsects);
+    put_name16(b, name);
+    put64(b, vmaddr); put64(b, vmsize); put64(b, fileoff); put64(b, filesize);
+    put32(b, prot); put32(b, prot); put32(b, nsects); put32(b, 0);
+}
+
+fn sect_hdr(b: *Buf, sname: *u8, segname: *u8, addr: int, size: int, off: int, align: int, flags: int) {
+    put_name16(b, sname); put_name16(b, segname);
+    put64(b, addr); put64(b, size);
+    put32(b, off); put32(b, align); put32(b, 0); put32(b, 0); put32(b, flags);
+    put32(b, 0); put32(b, 0); put32(b, 0);
+}
+
+fn dylib_cmd(b: *Buf, cmd: int, name: *u8) {
+    let sz = align_up(24 + slen(name) + 1, 8);
+    put32(b, cmd); put32(b, sz); put32(b, 24); put32(b, 2); put32(b, 0x010000); put32(b, 0x010000);
+    put_cstr(b, name);
+    while ((b->len % 8) != 0) { put8(b, 0); }
+}
+
+fn write_macho(path: *u8, start_off: int, is_dylib: int) {
+    let dynamic = is_dylib != 0 || m_nexts > 0;
+    var base = MACHO_BASE;
+    if (is_dylib != 0) { base = 0; }
+    // ---- dependent libraries (ordinal 1 is libSystem)
+    let libs = alloc((m_nexts + 2 + n_extra_libs) * 8) as *int;
+    var nlibs = 0;
+    libs[0] = "/usr/lib/libSystem.B.dylib" as int;
+    nlibs = 1;
+    let lib_of = alloc((m_nexts + 1) * 8) as *int;
+    for (i in 0..m_nexts) {
+        let e = ext_list[i] as *Sym;
+        let ln = mac_lib(e->lib);
+        var found = -1;
+        for (d in 0..nlibs) { if (streq(libs[d] as *u8, ln)) { found = d; } }
+        if (found < 0) { libs[nlibs] = ln as int; found = nlibs; nlibs++; }
+        lib_of[i] = found + 1;
+    }
+    for (x in 0..n_extra_libs) {
+        var seen = false;
+        for (d in 0..nlibs) { if (streq(libs[d] as *u8, extra_libs[x] as *u8)) { seen = true; } }
+        if (!seen) { libs[nlibs] = extra_libs[x]; nlibs++; }
+    }
+    // ---- exports
+    var nexp = 0;
+    var s = m_syms_head;
+    while (s != null) { if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) { nexp++; } s = s->next; }
+    let exp_syms = alloc((nexp + 1) * 8) as *int;
+    var ei = 0;
+    s = m_syms_head;
+    while (s != null) {
+        if (s->is_ext == 0 && s->is_static == 0 && (s->defined != 0 || s->kind == S_GLOBAL)) { exp_syms[ei] = s as int; ei++; }
+        s = s->next;
+    }
+    let hdr_size = 2048;                       // header + load commands live in a fixed 2 KiB area (checked below)
+    // ---- layout
+    let text_off = align_up(hdr_size, 16);
+    let ro_off = align_up(text_off + m_text->len, 16);
+    let seg_text_size = align_up(ro_off + m_ro->len, 4096);
+    let got_size = 8 * m_nexts;
+    let data_in_seg = align_up(got_size, 16);
+    let bss_in_seg = align_up(data_in_seg + m_data->len, 16);
+    let data_file = align_up(data_in_seg + m_data->len, 4096);
+    let data_vm = align_up(bss_in_seg + m_bss, 4096);
+    let seg_data_vm = base + seg_text_size;
+    let link_vm = seg_data_vm + data_vm;
+    let link_off = seg_text_size + data_file;
+    base_text = base + text_off;
+    base_ro = base + ro_off;
+    base_data = seg_data_vm + data_in_seg;
+    base_bss = seg_data_vm + bss_in_seg;
+    let got_vm = seg_data_vm;
+    // ---- relocations
+    let rebase = buf_new();
+    let bind = buf_new();
+    let seg_data_idx = is_dylib != 0 ? 1 : 2;
+    var any_rebase = false;
+    for (i in 0..reloc_count()) {
+        let r = reloc_at(i);
+        if (r->kind == REL_ABS64) {
+            let v = sec_base(r->tsec) + r->toff + r->addend;
+            patch64(m_data, r->off, v);
+            if (dynamic) {
+                if (!any_rebase) { put8(rebase, 0x11); any_rebase = true; }                // REBASE_TYPE_POINTER
+                put8(rebase, 0x20 | seg_data_idx); put_uleb(rebase, data_in_seg + r->off); put8(rebase, 0x51);
+            }
+        } else if (r->kind == REL_EXT_GOT) {
+            let slot = got_vm + 8 * (r->ext->id - 1);
+            patch32(m_text, r->off, slot + r->addend - (base_text + r->off));
+        } else if (r->kind == REL_PC32) {
+            let v = sec_base(r->tsec) + r->toff + r->addend;
+            let buf = r->sec == SEC_TEXT ? m_text : m_data;
+            patch32(buf, r->off, v - (sec_base(r->sec) + r->off));
+        } else { die("internal: relocation kind not valid in a Mach-O image"); }
+    }
+    if (any_rebase) { put8(rebase, 0); }
+    while (rebase->len % 8 != 0) { put8(rebase, 0); }
+    for (i in 0..m_nexts) {
+        let e = ext_list[i] as *Sym;
+        if (lib_of[i] <= 15) { put8(bind, 0x10 | lib_of[i]); } else { put8(bind, 0x20); put_uleb(bind, lib_of[i]); }
+        put8(bind, 0x40);
+        put8(bind, '_'); put_cstr(bind, e->name);
+        put8(bind, 0x51);
+        put8(bind, 0x70 | seg_data_idx); put_uleb(bind, 8 * i);
+        put8(bind, 0x90);
+    }
+    if (m_nexts > 0) { put8(bind, 0); }
+    while (bind->len % 8 != 0) { put8(bind, 0); }
+    // ---- export trie (dylib): a root with one leaf per exported symbol
+    let trie = buf_new();
+    if (is_dylib != 0 && nexp > 0) {
+        let offs = alloc((nexp + 1) * 8) as *int;
+        let leaf_len = alloc((nexp + 1) * 8) as *int;
+        let leaves = buf_new();
+        for (i in 0..nexp) {
+            let e = exp_syms[i] as *Sym;
+            var addr = base_text + e->off;
+            if (e->kind == S_GLOBAL) { addr = sec_base(e->sec) + e->off; }
+            let info = buf_new();
+            put_uleb(info, 0); put_uleb(info, addr - base);
+            leaf_len[i] = leaves->len;
+            put_uleb(leaves, info->len); put_bytes(leaves, info->p, info->len); put8(leaves, 0);
+        }
+        var rsz = 2;
+        for (i in 0..nexp) { rsz = rsz + slen((exp_syms[i] as *Sym)->name) + 2 + 1; }
+        var stable = false;
+        while (!stable) {                                     // the width of each child offset depends on the root's size
+            var tot = 2;
+            for (i in 0..nexp) { tot = tot + slen((exp_syms[i] as *Sym)->name) + 2 + uleb_len(rsz + leaf_len[i]); }
+            if (tot == rsz) { stable = true; } else { rsz = tot; }
+        }
+        put8(trie, 0); put8(trie, nexp);
+        for (i in 0..nexp) { put8(trie, '_'); put_cstr(trie, (exp_syms[i] as *Sym)->name); put_uleb(trie, rsz + leaf_len[i]); }
+        put_bytes(trie, leaves->p, leaves->len);
+        while (trie->len % 8 != 0) { put8(trie, 0); }
+    }
+    // ---- symbol table (exports of a dylib)
+    let symtab = buf_new();
+    let strtab = buf_new();
+    put8(strtab, 0);
+    var nsyms = 0;
+    if (is_dylib != 0) {
+        for (i in 0..nexp) {
+            let e = exp_syms[i] as *Sym;
+            var addr = base_text + e->off;
+            var sect = 1;
+            if (e->kind == S_GLOBAL) { addr = sec_base(e->sec) + e->off; sect = e->sec == SEC_BSS ? 5 : (e->sec == SEC_DATA ? 4 : 2); }
+            put32(symtab, strtab->len);
+            put8(strtab, '_'); put_cstr(strtab, e->name);
+            put8(symtab, 0x0F); put8(symtab, sect); put16(symtab, 0); put64(symtab, addr);
+            nsyms++;
+        }
+    }
+    while (strtab->len % 8 != 0) { put8(strtab, 0); }
+    // ---- __LINKEDIT contents
+    let rebase_off = link_off;
+    let bind_off = rebase_off + rebase->len;
+    let export_off = bind_off + bind->len;
+    let sym_off = export_off + trie->len;
+    let str_off_ = sym_off + symtab->len;
+    let link_size = str_off_ + strtab->len - link_off;
+    // ---- header and commands
+    var ncmds = 0;
+    let h = buf_new();
+    put32(h, 0xFEEDFACF); put32(h, 0x01000007); put32(h, 3);
+    put32(h, is_dylib != 0 ? 6 : 2);
+    let ncmds_at = h->len; put32(h, 0);
+    let socmd_at = h->len; put32(h, 0);
+    var flags = 1;
+    if (dynamic) { flags = 0x85; if (is_dylib == 0) { flags = flags | 0x200000; } }
+    put32(h, flags); put32(h, 0);
+    if (is_dylib == 0) { seg_cmd(h, "__PAGEZERO", 0, MACHO_BASE, 0, 0, 0, 0); ncmds++; }
+    seg_cmd(h, "__TEXT", base, seg_text_size, 0, seg_text_size, 5, 2); ncmds++;
+    sect_hdr(h, "__text", "__TEXT", base_text, m_text->len, text_off, 4, 0x80000400);
+    sect_hdr(h, "__const", "__TEXT", base_ro, m_ro->len, ro_off, 4, 0);
+    seg_cmd(h, "__DATA", seg_data_vm, data_vm, seg_text_size, data_file, 3, 2); ncmds++;
+    sect_hdr(h, "__data", "__DATA", base_data, m_data->len, seg_text_size + data_in_seg, 4, 0);
+    sect_hdr(h, "__bss", "__DATA", base_bss, m_bss, 0, 4, 1);
+    seg_cmd(h, "__LINKEDIT", link_vm, align_up(link_size, 4096), link_off, link_size, 1, 0); ncmds++;
+    if (dynamic) {
+        put32(h, 0x80000022); put32(h, 48);
+        put32(h, any_rebase ? rebase_off : 0); put32(h, any_rebase ? rebase->len : 0);
+        put32(h, m_nexts > 0 ? bind_off : 0); put32(h, m_nexts > 0 ? bind->len : 0);
+        put32(h, 0); put32(h, 0); put32(h, 0); put32(h, 0);
+        put32(h, trie->len > 0 ? export_off : 0); put32(h, trie->len);
+        ncmds++;
+    }
+    put32(h, 2); put32(h, 24); put32(h, sym_off); put32(h, nsyms); put32(h, str_off_); put32(h, strtab->len); ncmds++;
+    put32(h, 0xB); put32(h, 80);
+    put32(h, 0); put32(h, 0); put32(h, 0); put32(h, nsyms); put32(h, nsyms); put32(h, 0);
+    for (z in 0..12) { put32(h, 0); }
+    ncmds++;
+    if (is_dylib != 0) {
+        let iname = buf_new();
+        var bi = slen(path);
+        while (bi > 0 && path[bi - 1] != '/') { bi--; }
+        put_str(iname, "@rpath/"); put_cstr(iname, path + bi);
+        dylib_cmd(h, 0xD, iname->p); ncmds++;
+        for (d in 0..nlibs) { dylib_cmd(h, 0xC, libs[d] as *u8); ncmds++; }
+    } else if (dynamic) {
+        put32(h, 0xE); put32(h, align_up(12 + 14, 8)); put32(h, 12); put_cstr(h, "/usr/lib/dyld");
+        while (h->len % 8 != 0) { put8(h, 0); }
+        ncmds++;
+        put32(h, 0x80000028); put32(h, 24); put64(h, text_off + (map_get(syms, intern("main")) as *Sym)->off); put64(h, 0); ncmds++;
+        for (d in 0..nlibs) { dylib_cmd(h, 0xC, libs[d] as *u8); ncmds++; }
+    } else {
+        put32(h, 5); put32(h, 184); put32(h, 4); put32(h, 42);
+        for (rg in 0..21) { put64(h, rg == 16 ? base_text + start_off : 0); }
+        ncmds++;
+    }
+    put32(h, 0x32); put32(h, 24); put32(h, 1); put32(h, 0x000A0F00); put32(h, 0x000A0F00); put32(h, 0); ncmds++;
+    patch32(h, ncmds_at, ncmds);
+    patch32(h, socmd_at, h->len - 32);
+    if (h->len > text_off) { die("internal: Mach-O load commands do not fit the reserved header space"); }
+    // ---- file
+    let o = buf_new();
+    put_bytes(o, h->p, h->len);
+    while (o->len < text_off) { put8(o, 0); }
+    put_bytes(o, m_text->p, m_text->len);
+    while (o->len < ro_off) { put8(o, 0); }
+    put_bytes(o, m_ro->p, m_ro->len);
+    while (o->len < seg_text_size) { put8(o, 0); }
+    put_zero(o, data_in_seg);
+    put_bytes(o, m_data->p, m_data->len);
+    while (o->len < link_off) { put8(o, 0); }
+    put_bytes(o, rebase->p, rebase->len);
+    put_bytes(o, bind->p, bind->len);
+    put_bytes(o, trie->p, trie->len);
+    put_bytes(o, symtab->p, symtab->len);
+    put_bytes(o, strtab->p, strtab->len);
+    write_out(path, o, 493);
+}

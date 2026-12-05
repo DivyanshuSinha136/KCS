@@ -1,0 +1,466 @@
+// http.kc -- an HTTP/1.1 client, with TLS 1.3 from KTLS (src/tls/, a TLS library written in KingCobra), so kcs needs no curl:
+//
+//     http_get(url, dest)   GET with redirects (https -> http is refused), chunked or length-delimited bodies, written to the file dest
+//     kcs get <url> [-o file]
+//
+//   Certificates are checked against the system roots: Linux /etc/ssl/certs/ca-certificates.crt (and the usual other places),
+//   Windows the "ROOT" certificate store. KCS_CA_FILE (or SSL_CERT_FILE) names a PEM file that REPLACES them: a private CA for a company registry.
+//   KCS_USE_CURL=1 uses the curl program instead (for proxies, which this client does not speak).
+import "tls/ktls.kc" as tls;
+
+var http_err: *u8;                                           // the last error, in words
+var http_status: int;                                        // the last HTTP status (0 when there was none)
+var http_max_body: int = 268435456;                          // 256 MiB
+
+// ------------------------------------------------------------------ roots
+var tls_ctx: int;
+var tls_roots: int;
+
+#ifdef __WINDOWS__
+extern fn CertOpenSystemStoreA(prov: int, name: *u8) -> int from "crypt32.dll";
+extern fn CertEnumCertificatesInStore(store: int, prev: int) -> int from "crypt32.dll";
+extern fn CertCloseStore(store: int, flags: int) -> int from "crypt32.dll";
+
+fn tls_load_system_roots(ctx: int) -> int {
+    let store = CertOpenSystemStoreA(0, "ROOT");
+    if (store == 0) { return 0; }
+    var added = 0;
+    var c = CertEnumCertificatesInStore(store, 0);
+    while (c != 0) {
+        let der = *((c + 8) as **u8);                        // CERT_CONTEXT: pbCertEncoded, cbCertEncoded
+        let len = *((c + 16) as *u32) as int;
+        if (der != null && len > 0) { if (tls.kt_ctx_add_trust_der(ctx as *Ctx, der, len) == 1) { added++; } }
+        c = CertEnumCertificatesInStore(store, c);
+    }
+    CertCloseStore(store, 0);
+    return added;
+}
+#else
+fn tls_load_system_roots(ctx: int) -> int {
+    let paths = "/etc/ssl/certs/ca-certificates.crt|/etc/pki/tls/certs/ca-bundle.crt|/etc/ssl/ca-bundle.pem|/etc/ssl/cert.pem|/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem|/etc/ssl/certs/ca-bundle.crt";
+    var i = 0;
+    while (paths[i] != 0) {
+        var j = i;
+        while (paths[j] != 0 && paths[j] != '|') { j++; }
+        let p = sub_str(paths, i, j);
+        let f = read_file(p);
+        if (f != null) {
+            let n = tls.kt_ctx_add_trust_pem(ctx as *Ctx, f->p, f->len);
+            if (n > 0) { return n; }
+        }
+        if (paths[j] == 0) { break; }
+        i = j + 1;
+    }
+    return 0;
+}
+#endif
+
+/// the TLS context with the trusted roots, made on first use; 0 (and http_err) when there are no roots
+fn tls_context() -> int {
+    if (tls_ctx != 0) { return tls_ctx; }
+    let ctx = tls.kt_ctx_new() as int;
+    var ca = env_get("KCS_CA_FILE");
+    if (ca == null || ca[0] == 0) { ca = env_get("SSL_CERT_FILE"); }
+    var added = 0;
+    if (ca != null && ca[0] != 0) {
+        let f = read_file(ca);
+        if (f == null) { http_err = cat3("cannot read the CA file ", ca, " (KCS_CA_FILE)"); return 0; }
+        added = tls.kt_ctx_add_trust_pem(ctx as *Ctx, f->p, f->len);
+        if (added <= 0) { http_err = cat3("the CA file ", ca, " holds no readable PEM certificate"); return 0; }
+    } else {
+        added = tls_load_system_roots(ctx);
+        if (added <= 0) { http_err = "no trusted root certificates were found on this system; set KCS_CA_FILE to a PEM bundle (or use KCS_USE_CURL=1)"; return 0; }
+    }
+    tls_roots = added;
+    tls_ctx = ctx;
+    return ctx;
+}
+
+// ------------------------------------------------------------------ one connection
+var hc_sock: int;
+var hc_tls: bool;
+var hc_conn: int;
+var hc_buf: *u8;                                             // 17 KiB: one TLS record of ciphertext
+var hc_clean: bool;                                          // the peer closed with close_notify (or plain EOF without TLS)
+
+fn http_fail(msg: *u8) -> bool { if (http_err == null || http_err[0] == 0) { http_err = msg; } return false; }
+
+fn tls_error_text(host: *u8) -> *u8 {
+    let c = hc_conn as *Tls;
+    let vr = tls.kt_conn_verify_result(c);
+    if (vr == 1) { return "the server certificate could not be parsed"; }
+    if (vr == 2) { return "the server certificate has expired (is the system clock right?)"; }
+    if (vr == 3) { return "the server certificate is not valid yet (is the system clock right?)"; }
+    if (vr == 4) { return "the server certificate is not trusted: no path to a trusted root (a private CA needs KCS_CA_FILE=<ca.pem>)"; }
+    if (vr == 5) { return cat3("the server certificate is not valid for '", host, "'"); }
+    if (vr == 6) { return "a signature in the server's certificate chain is bad"; }
+    if (vr == 7 || vr == 8 || vr == 10 || vr == 11) { return "the server certificate chain is not acceptable (not a CA, path length, key usage or critical extension)"; }
+    if (vr == 9) { return "the server certificate uses a key or signature type that is not supported"; }
+    if (vr == 12) { return "the server sent no certificate"; }
+    let e = tls.kt_conn_error(c);
+    if (e >= 0x100) { return cat2("the server sent a TLS alert: ", int_str(e & 255)); }
+    if (e != 0) { return cat2("the TLS handshake failed (alert ", cat2(int_str(e), ")")); }
+    return "the TLS handshake failed";
+}
+
+/// send what the TLS engine has queued
+fn hc_flush() -> bool {
+    let c = hc_conn as *Tls;
+    while (tls.kt_conn_pending(c) > 0) {
+        let n = tls.kt_conn_take(c, hc_buf, 16384);
+        if (n <= 0) { break; }
+        if (net_send(hc_sock, hc_buf, n) < 0) { return http_fail(net_err); }
+    }
+    return true;
+}
+
+/// read ciphertext from the socket into the engine: 1 = fed, 0 = the peer closed the stream, -1 = error
+fn hc_pump() -> int {
+    let c = hc_conn as *Tls;
+    let n = net_recv(hc_sock, hc_buf, 17000);
+    if (n < 0) { http_fail(net_err); return -1; }
+    if (n == 0) { return 0; }
+    if (tls.kt_conn_feed(c, hc_buf, n) < 0) { hc_flush(); return -1; }
+    return 1;
+}
+
+/// open the connection (and do the TLS handshake for https)
+fn hc_open(https: bool, host: *u8, port: int) -> bool {
+    let addr = net_resolve(host);
+    if (addr < 0) { return http_fail(net_err); }
+    hc_sock = net_connect(addr, port);
+    if (hc_sock < 0) { return http_fail(cat3(net_err, " (", cat3(host, ":", cat2(int_str(port), ")")))); }
+    hc_tls = https;
+    hc_clean = false;
+    if (hc_buf == null) { hc_buf = alloc(17408); }
+    if (!https) { return true; }
+    let ctx = tls_context();
+    if (ctx == 0) { net_close(hc_sock); return false; }
+    hc_conn = tls.kt_conn_new(ctx as *Ctx, 0, host, slen(host)) as int;
+    let c = hc_conn as *Tls;
+    tls.kt_conn_start(c);
+    while (true) {
+        if (!hc_flush()) { return false; }
+        if (tls.kt_conn_handshake_done(c) != 0) { return true; }
+        if (tls.kt_conn_state(c) == 22) { http_fail(tls_error_text(host)); return false; }
+        let r = hc_pump();
+        if (r < 0) {
+            if (tls.kt_conn_state(c) == 22) { return http_fail(tls_error_text(host)); }
+            return false;
+        }
+        if (r == 0) { return http_fail("the server closed the connection during the TLS handshake"); }
+    }
+    return false;
+}
+
+fn hc_write(p: *u8, n: int) -> bool {
+    if (!hc_tls) { if (net_send(hc_sock, p, n) < 0) { return http_fail(net_err); } return true; }
+    let c = hc_conn as *Tls;
+    var sent = 0;
+    while (sent < n) {
+        var chunk = n - sent;
+        if (chunk > 16000) { chunk = 16000; }
+        if (tls.kt_conn_write(c, p + sent, chunk) < 0) { return http_fail("cannot send on the TLS connection"); }
+        sent = sent + chunk;
+        if (!hc_flush()) { return false; }
+    }
+    return true;
+}
+
+/// plaintext bytes (> 0), 0 at the end of the stream, -1 on an error
+fn hc_read(out: *u8, cap: int) -> int {
+    if (!hc_tls) {
+        let n = net_recv(hc_sock, out, cap);
+        if (n < 0) { http_fail(net_err); return -1; }
+        if (n == 0) { hc_clean = true; }
+        return n;
+    }
+    let c = hc_conn as *Tls;
+    while (true) {
+        let r = tls.kt_conn_read(c, out, cap);
+        if (r > 0) { return r; }
+        if (r == -1) { hc_clean = true; return 0; }                       // close_notify
+        if (r == -2) { http_fail(tls_error_text("")); return -1; }
+        if (!hc_flush()) { return -1; }
+        let p = hc_pump();
+        if (p == 0) { return 0; }                                         // the stream ended without close_notify (hc_clean stays false)
+        if (p < 0) { if (http_err == null || http_err[0] == 0) { http_fail(tls_error_text("")); } return -1; }
+    }
+    return -1;
+}
+
+fn hc_close() {
+    if (hc_tls && hc_conn != 0) {
+        let c = hc_conn as *Tls;
+        tls.kt_conn_close(c);
+        hc_flush();
+        tls.kt_conn_free(c);
+        hc_conn = 0;
+    }
+    if (hc_sock > 0) { net_close(hc_sock); hc_sock = 0; }
+}
+
+// ------------------------------------------------------------------ a buffered reader over the connection
+var hr_buf: *u8;
+var hr_pos: int;
+var hr_len: int;
+var hr_eof: bool;
+
+fn hr_reset() {
+    if (hr_buf == null) { hr_buf = alloc(65536); }
+    hr_pos = 0; hr_len = 0; hr_eof = false;
+}
+
+/// make sure some bytes are buffered; false at the end of the stream or on an error
+fn hr_fill() -> bool {
+    if (hr_pos < hr_len) { return true; }
+    if (hr_eof) { return false; }
+    let n = hc_read(hr_buf, 65536);
+    if (n < 0) { hr_eof = true; return false; }
+    if (n == 0) { hr_eof = true; return false; }
+    hr_pos = 0; hr_len = n;
+    return true;
+}
+
+/// one line without its line ending; null at the end of the stream or when it is longer than 16 KiB
+fn hr_line() -> *u8 {
+    let b = buf_new();
+    while (true) {
+        if (!hr_fill()) { return null; }
+        let c = hr_buf[hr_pos]; hr_pos++;
+        if (c == '\n') { break; }
+        if (c != 13) { put8(b, c); }
+        if (b->len > 16384) { return null; }
+    }
+    put8(b, 0);
+    return b->p;
+}
+
+/// exactly n bytes into out; false when the stream ends first
+fn hr_copy(n: int, out: *Buf) -> bool {
+    var left = n;
+    while (left > 0) {
+        if (!hr_fill()) { return false; }
+        var take = hr_len - hr_pos;
+        if (take > left) { take = left; }
+        put_bytes(out, hr_buf + hr_pos, take);
+        hr_pos = hr_pos + take;
+        left = left - take;
+        if (out->len > http_max_body) { return http_fail("the response is larger than 256 MiB"); }
+    }
+    return true;
+}
+
+fn hr_rest(out: *Buf) -> bool {
+    while (hr_fill()) {
+        put_bytes(out, hr_buf + hr_pos, hr_len - hr_pos);
+        hr_pos = hr_len;
+        if (out->len > http_max_body) { return http_fail("the response is larger than 256 MiB"); }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ URLs
+struct Url { https: int, host: *u8, port: int, path: *u8 }
+
+fn url_parse(u: *u8) -> *Url {
+    var https = 0;
+    var rest: *u8 = null;
+    if (starts_with(u, "https://")) { https = 1; rest = u + 8; }
+    else if (starts_with(u, "http://")) { rest = u + 7; }
+    else { http_fail(cat3("'", u, "' is not an http:// or https:// URL")); return null; }
+    var e = 0;
+    while (rest[e] != 0 && rest[e] != '/' && rest[e] != '?' && rest[e] != '#') { e++; }
+    let auth = sub_str(rest, 0, e);
+    if (find_char(auth, '@') >= 0) { http_fail("URLs with a user name or password are not supported"); return null; }
+    if (auth[0] == '[') { http_fail("IPv6 addresses are not supported"); return null; }
+    var host = auth;
+    var port = https != 0 ? 443 : 80;
+    let colon = find_char(auth, ':');
+    if (colon >= 0) {
+        host = sub_str(auth, 0, colon);
+        port = 0;
+        var k = colon + 1;
+        if (auth[k] == 0) { http_fail("empty port in the URL"); return null; }
+        while (auth[k] != 0) { if (!is_digit_c(auth[k])) { http_fail("bad port in the URL"); return null; } port = port * 10 + (auth[k] - '0'); k++; if (port > 65535) { http_fail("bad port in the URL"); return null; } }
+    }
+    if (host[0] == 0) { http_fail("the URL has no host"); return null; }
+    var path = rest + e;
+    let h = find_char(path, '#');
+    if (h >= 0) { path = sub_str(path, 0, h); }
+    if (path[0] == 0) { path = "/"; }
+    else if (path[0] == '?') { path = cat2("/", path); }
+    let r = alloc(sizeof(Url)) as *Url;
+    r->https = https; r->host = host; r->port = port; r->path = path;
+    return r;
+}
+
+/// the URL a Location header points to, relative to the URL we asked
+fn url_join(base: *Url, loc: *u8) -> *u8 {
+    if (starts_with(loc, "http://") || starts_with(loc, "https://")) { return loc; }
+    let scheme = base->https != 0 ? "https://" : "http://";
+    let dflt = base->https != 0 ? 443 : 80;
+    let hostport = base->port == dflt ? base->host : cat3(base->host, ":", int_str(base->port));
+    if (starts_with(loc, "//")) { return cat2(base->https != 0 ? "https:" : "http:", loc); }
+    if (loc[0] == '/') { return cat3(scheme, hostport, loc); }
+    // relative: the directory of the current path
+    var d = slen(base->path);
+    let q = find_char(base->path, '?');
+    if (q >= 0) { d = q; }
+    while (d > 0 && base->path[d - 1] != '/') { d--; }
+    return cat3(scheme, hostport, cat2(sub_str(base->path, 0, d), loc));
+}
+
+// ------------------------------------------------------------------ GET
+fn lower(s: *u8) -> *u8 {
+    let r = str_dup(s);
+    var i = 0;
+    while (r[i] != 0) { if (r[i] >= 'A' && r[i] <= 'Z') { r[i] = r[i] + 32; } i++; }
+    return r;
+}
+
+fn http_hex(c: int) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+
+var http_location: *u8;
+
+/// one request on a fresh connection. Returns the status (0 on failure); the body is in `body` unless the status is a redirect
+fn http_once(u: *Url, body: *Buf) -> int {
+    http_location = null;
+    if (!hc_open(u->https != 0, u->host, u->port)) { hc_close(); return 0; }
+    hr_reset();
+    let dflt = u->https != 0 ? 443 : 80;
+    let hostport = u->port == dflt ? u->host : cat3(u->host, ":", int_str(u->port));
+    let req = cat4("GET ", u->path, " HTTP/1.1\r\nHost: ", hostport);
+    let req2 = cat4(req, "\r\nUser-Agent: kcs/", kcs_version, "\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    if (!hc_write(req2, slen(req2))) { hc_close(); return 0; }
+    let status_line = hr_line();
+    if (status_line == null) { http_fail(http_err != null && http_err[0] != 0 ? http_err : "the server closed the connection without answering"); hc_close(); return 0; }
+    if (!starts_with(status_line, "HTTP/1.")) { http_fail("the server did not answer with HTTP"); hc_close(); return 0; }
+    var status = 0;
+    var i = 9;
+    while (is_digit_c(status_line[i])) { status = status * 10 + (status_line[i] - '0'); i++; }
+    if (status < 100) { http_fail("bad HTTP status line"); hc_close(); return 0; }
+    var content_length = -1;
+    var chunked = false;
+    var encoded = false;
+    var nh = 0;
+    while (true) {
+        let h = hr_line();
+        if (h == null) { http_fail("the HTTP headers were cut off"); hc_close(); return 0; }
+        if (h[0] == 0) { break; }
+        nh++;
+        if (nh > 200) { http_fail("too many HTTP headers"); hc_close(); return 0; }
+        let colon = find_char(h, ':');
+        if (colon <= 0) { continue; }
+        let key = lower(sub_str(h, 0, colon));
+        let val = tl_trim(h + colon + 1);
+        if (streq(key, "content-length")) {
+            var n = 0;
+            var k = 0;
+            if (val[0] == 0) { http_fail("bad Content-Length"); hc_close(); return 0; }
+            while (val[k] != 0) { if (!is_digit_c(val[k])) { http_fail("bad Content-Length"); hc_close(); return 0; } n = n * 10 + (val[k] - '0'); if (n > http_max_body) { http_fail("the response is larger than 256 MiB"); hc_close(); return 0; } k++; }
+            content_length = n;
+        } else if (streq(key, "transfer-encoding")) {
+            if (str_contains(lower(val), "chunked")) { chunked = true; } else if (!streq(lower(val), "identity")) { encoded = true; }
+        } else if (streq(key, "content-encoding")) {
+            if (!streq(lower(val), "identity")) { encoded = true; }
+        } else if (streq(key, "location")) { http_location = val; }
+    }
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { hc_close(); return status; }
+    if (status < 200 || status == 204 || status == 304) { hc_close(); return status; }
+    if (encoded) { http_fail("the server sent a compressed or unknown transfer encoding"); hc_close(); return 0; }
+    var ok = true;
+    if (chunked) {
+        while (true) {
+            let sl = hr_line();
+            if (sl == null) { ok = http_fail("the chunked response was cut off"); break; }
+            var size = 0;
+            var k = 0;
+            var any = false;
+            while (http_hex(sl[k]) >= 0) { size = size * 16 + http_hex(sl[k]); any = true; k++; if (size > http_max_body) { break; } }
+            if (!any || size > http_max_body) { ok = http_fail("bad chunk size in the response"); break; }
+            if (size == 0) {                                  // trailers up to the empty line
+                while (true) { let t = hr_line(); if (t == null || t[0] == 0) { break; } }
+                break;
+            }
+            if (!hr_copy(size, body)) { ok = http_fail("the chunked response was cut off"); break; }
+            let crlf = hr_line();
+            if (crlf == null || crlf[0] != 0) { ok = http_fail("bad chunk framing in the response"); break; }
+        }
+    } else if (content_length >= 0) {
+        if (!hr_copy(content_length, body)) { ok = http_fail("the response was cut off (shorter than its Content-Length)"); }
+    } else {
+        hr_rest(body);                                        // until the connection closes: TLS must have said close_notify, or it may be truncated
+        if (hc_tls && !hc_clean) { ok = http_fail("the response has no length and the TLS stream ended without close_notify (it may be truncated)"); }
+    }
+    hc_close();
+    if (!ok) { return 0; }
+    return status;
+}
+
+fn status_text(s: int) -> *u8 {
+    if (s == 404) { return "not found"; }
+    if (s == 403) { return "forbidden"; }
+    if (s == 401) { return "authentication required"; }
+    if (s == 500) { return "server error"; }
+    if (s == 502 || s == 503 || s == 504) { return "the server is unavailable"; }
+    return "unexpected status";
+}
+
+/// GET url (following up to 8 redirects) and write the body to dest (when it is not null); the body in http_body
+var http_body: *Buf;
+fn http_fetch(url: *u8, dest: *u8) -> bool {
+    http_err = null; http_status = 0; http_body = null;
+    net_timeout = 30;
+    var cur = url;
+    for (hop in 0..9) {
+        let u = url_parse(cur);
+        if (u == null) { return false; }
+        let body = buf_new();
+        let st = http_once(u, body);
+        if (st == 0) { return false; }
+        http_status = st;
+        if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
+            if (http_location == null || http_location[0] == 0) { return http_fail(cat2("HTTP ", cat2(int_str(st), " redirect without a Location"))); }
+            let next = url_join(u, http_location);
+            if (u->https != 0 && starts_with(next, "http://")) { return http_fail(cat2("refusing a redirect from https to http: ", next)); }
+            cur = next;
+            continue;
+        }
+        if (st != 200) { return http_fail(cat4("HTTP ", int_str(st), " ", status_text(st))); }
+        http_body = body;
+        if (dest != null) {
+            if (!write_file(dest, body, 420)) { return http_fail(cat2("cannot write ", dest)); }
+        }
+        return true;
+    }
+    return http_fail("too many redirects");
+}
+
+// ------------------------------------------------------------------ kcs get
+fn get_cmd(argc: int, argv: **u8) -> int {
+    var url: *u8 = null;
+    var out: *u8 = null;
+    var i = 2;
+    while (i < argc) {
+        if ((streq(argv[i], "-o") || streq(argv[i], "--output")) && i + 1 < argc) { i++; out = argv[i]; }
+        else if (streq(argv[i], "-q") || streq(argv[i], "--quiet")) { cli_quiet = 1; }
+        else if (argv[i][0] == '-' && argv[i][1] != 0) { return usage_error(cat3("unknown option '", argv[i], "' for kcs get"), "usage: kcs get <http(s)-url> [-o file]"); }
+        else if (url == null) { url = argv[i]; }
+        else { return usage_error("kcs get takes one URL", null); }
+        i++;
+    }
+    if (url == null) { return usage_error("usage: kcs get <http(s)-url> [-o file]", "downloads a file with the built-in HTTPS client (TLS 1.3 from KTLS); KCS_CA_FILE names a private CA"); }
+    if (!http_fetch(url, out)) {
+        put_err(cat3("kcs: error: cannot get ", url, cat2(": ", cat2(http_err == null ? "failed" : http_err, "\n"))));
+        return 1;
+    }
+    if (out == null) { sys_write(1, http_body->p, http_body->len); }
+    else { status_line("Downloaded", cat4(out, " (", fmt_size(http_body->len), ")")); }
+    return 0;
+}
