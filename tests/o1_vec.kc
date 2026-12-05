@@ -1,0 +1,17 @@
+fn pr(v: int) { var t: u8[24]; var i = 22; var neg = false; var u = v; if (v < 0) { neg = true; u = 0 - v; } if (u == 0) { t[i] = '0'; i--; } while (u > 0) { t[i] = (u % 10 + '0') as u8; u = u / 10; i--; } if (neg) { t[i] = '-'; i--; } t[23] = '\n'; syscall(1, 1, &t[i + 1], 23 - i); }
+var ga: int[40]; var gb: int[40]; var gw: i32[40]; var gx: i32[40]; var gd: double[40]; var ge: double[40];
+fn vadd(d: *int, a: *int, b: *int, n: int) { for (i in 0..n) { d[i] = a[i] + b[i]; } }
+fn vsc(d: *int, a: *int, k: int, n: int) { for (i in 0..n) { d[i] = (a[i] ^ k) + 7; } }
+fn wadd(n: int) { for (i in 0..n) { gw[i] = gw[i] + gx[i] - 3; } }
+fn dax(n: int, k: double) { for (i in 0..n) { gd[i] = ge[i] * k + gd[i]; } }
+fn sum(a: *int, n: int) -> int { var s = 0; for (i in 0..n) { s += a[i]; } return s; }
+fn xr(n: int) -> int { var s = 0; for (i in 0..n) { s ^= ga[i] + gb[i]; } return s; }
+fn main() -> int {
+  for (i in 0..40) { ga[i] = i * 7 - 50; gb[i] = i * i; gw[i] = i * 3; gx[i] = 100 - i; gd[i] = (i as double) * 0.5; ge[i] = (i as double) + 1.0; }
+  vadd(&ga[0], &ga[0], &gb[0], 37); pr(ga[0] + ga[36] + ga[37]);
+  vadd(&ga[1], &ga[0], &gb[0], 30); pr(ga[10] + ga[30]);   // overlapping: must run scalar
+  vsc(&gb[0], &ga[0], 5, 39); pr(gb[5] + gb[38]);
+  wadd(39); pr(gw[0] + gw[1] + gw[38] + gw[39]);
+  dax(39, 1.5); pr((gd[3] * 100.0) as int + (gd[38] * 100.0) as int);
+  pr(sum(&ga[0], 40)); pr(xr(33));
+  return 0; }

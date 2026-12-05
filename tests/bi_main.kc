@@ -1,0 +1,36 @@
+// the built-in functions (builtins.kc): print / str / len / typeof / int / float / assert / alloc ... and f-strings.
+// The output is compared with builtins.expected (it follows the interpreter's print formatting).
+struct P { x: int, y: float, name: string }
+struct Box { p: P, vals: i32[3], tag: bool }
+fn greet(who: string, times: int = 2) -> int { println("hi", who, times); return times; }
+fn main() -> int {
+    println("Hello,", "world", 42, -7, 2.5, true, null);
+    print(2.0, 0.1 + 0.2, 1e20, 1.0 / 3.0, 1e-7, 123456789.125, -0.5, 7.0 / 2.0);
+    var p: P; p.x = 1; p.y = 2.5; p.name = "n";
+    println(p);
+    var b: Box; b.p = p; b.vals[0] = 5; b.vals[2] = -9; b.tag = true;
+    println(b);
+    var arr: int[4] = [1, 2, 3, 4];
+    var chars: u8[8] = "abc";
+    var fl: float[2] = [1.5, 2.0];
+    var bl: bool[2] = [true, false];
+    var big: u64 = 18446744073709551615;
+    println(arr, chars, fl, bl, big, len(arr), len("hello"), len(chars));
+    println(typeof(1), typeof(1.5), typeof("s"), typeof(true), typeof(arr), typeof(p));
+    println(int("42"), int(3.9), float(3), float("2.5"), abs(-3), abs(-2.5), min(2, 5), max(2.5, 1.5), clamp(15, 0, 10), idiv(-7, 2));
+    let x = 10; let name = "kc";
+    println(f"x = {x}, next = {x + 1}, name={name} {{literal}} f={x * 1.5} b={x > 5} s={f"in{x}"}");
+    println(f"");
+    greet("bob"); greet("al", 5);
+    assert(x == 10, "x should be 10");
+    assert_eq(x, 10); assert_eq(name, "kc"); assert_eq(1.5, 1.5);
+    println(str(p), str(7) , str("same"), ord("A"), chr(955), sqrt(2.0));
+    let mem = alloc(100) as *u8; mem[5] = 7; memset(mem + 10, 9, 4); println(mem[5], mem[11]);
+    let mem2 = realloc(mem, 5000) as *u8; println(mem2[5], mem2[11]); free(mem2);
+    var cnt = 0;
+    for (i in 0..1000) { let t = alloc(40 + i); free(t); cnt++; }
+    println(cnt, memcmp("abc", "abd", 3) < 0, align_up(13, 8), align_down(13, 8), is_aligned(16, 8));
+    println(-9223372036854775807 - 1);
+    try { throw error("boom"); } catch (e) { println("caught"); }
+    return 0;
+}

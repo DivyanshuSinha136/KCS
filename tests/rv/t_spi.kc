@@ -1,0 +1,24 @@
+import "spi.kc";
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+fn run(mode: int) {
+    mmio_w32(0x10062000, mode);
+    var b: SpiBus; spi_init(&b, 2, 3, 4, 5, mode, 1);
+    puts("mode "); print_int(mode); puts(" id "); print_hex_pad(flash_read_id(&b) as usize, 6);
+    var w: u8[300]; for (i in 0..300) { w[i] = (i * 3 + 1) as u8; }
+    flash_sector_erase(&b, 0x1000);
+    flash_write(&b, 0x10F0, &w[0], 300);                 // crosses two page boundaries
+    var r: u8[300]; flash_read(&b, 0x10F0, &r[0], 300);
+    var bad = 0; for (i in 0..300) { if (r[i] != w[i]) { bad++; } }
+    puts(" bad "); print_int(bad); puts(" crc "); print_hex_pad(crc32(&r[0], 300), 8); putc('\n');
+}
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    for (m in 0..4) { run(m); }
+    var b: SpiBus; spi_init(&b, 2, 3, 4, 5, 0, 1);
+    var x: u8[2]; flash_read(&b, 0x2000, &x[0], 2); show("erased ", x[0] as int); show("status ", flash_status(&b));
+    flash_chip_erase(&b); flash_read(&b, 0x10F0, &x[0], 1); show("after chip erase ", x[0] as int);
+    spi_set_bit_order(&b, true); spi_set_bit_order(&b, false);
+    return 0;
+}

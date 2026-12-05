@@ -1,0 +1,3 @@
+extern fn puts(s: *u8) -> int;
+var msg: *u8 = "hello mac";
+fn main(argc: int, argv: **u8) -> int { puts(msg); return argc; }

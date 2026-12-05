@@ -1,0 +1,8 @@
+fn mix(a: int, x: float, b: int, y: f32, c: int, z: float, d: int, e: int, h: float) -> float { return a + x + b + y + c + z + d + e + h; }
+fn avg(a: float, b: float) -> float { return (a + b) / 2.0; }
+fn main() -> int {
+    let m = mix(1, 0.5, 2, 0.25, 3, 0.125, 4, 5, 0.0625);        // 15.9375
+    let r = fsqrt(avg(30.0, 34.0) * 2.0);                         // sqrt(64) = 8
+    var f = 1.0; for (i in 0..5) { f = f * 2.0; }                 // 32
+    return (m * 16.0) as int % 200 + (r as int) + (f as int);     // 255 % 200 = 55 + 8 + 32 = 95
+}

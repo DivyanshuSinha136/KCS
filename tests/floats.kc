@@ -1,0 +1,42 @@
+struct Vec { x: float, y: float, w: f32 }
+var gscale: float = 2.5;
+var gtab: float[3] = [1.5, 2.5, -4.0];
+var gsmall: f32 = 0.1;
+extern fn sqrt(x: float) -> float;
+extern fn pow(x: float, y: float) -> float;
+extern fn snprintf(buf: *u8, n: int, fmt: *u8, a: float, b: int, c: float) -> int;
+fn lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t; }
+fn mix(a: int, x: float, b: int, y: f32, c: int, z: float, d: int, e: int, f: int, g: int, h: float) -> float {
+    return a + x + b + y + c + z + d + e + f + g + h;           // ints and floats interleaved, with stack arguments
+}
+fn half(v: float) -> f32 { return v / 2; }
+fn dot(a: *Vec, b: *Vec) -> float { return a->x * b->x + a->y * b->y; }
+fn is_pos(x: float) -> bool { return x > 0.0; }
+fn main() -> int {
+    let a = 1.5;
+    var b: float = 2;                       // int -> float
+    let c = lerp(a, b * 4.0, 0.25);         // 1.5 + (8-1.5)*0.25 = 3.125
+    let d = (c * 8.0) as int;               // 25
+    var v = Vec { x: 3.0, y: 4.0, w: 0.5 };
+    let e = dot(&v, &v) as int;             // 25
+    let f = mix(1, 0.5, 2, 0.25, 3, 0.125, 4, 5, 6, 7, 0.0625);   // 28 + 0.9375
+    let g = (f * 16.0) as int;              // 463 + ... = 28.9375*16 = 463
+    var arr: float[4]; arr[0] = 1.0; arr[3] = arr[0] + gscale;       // 3.5
+    var ok = 0;
+    if (is_pos(1.0) && !is_pos(-1.0) && a < 2.0 && a <= 1.5 && a >= 1.5 && a > 1 && a == 1.5 && a != 1.4) { ok = 1; }
+    let nan = 0.0 / 0.0;
+    if (nan == nan) { ok = 0; }
+    if (nan < 1.0 || nan > 1.0) { ok = 0; }
+    if (nan != nan) { ok += 10; }
+    let s = sqrt(144.0) + pow(2.0, 10.0);   // C library calls through the float ABI (needs -lm): 12 + 1024
+    let w = half(5.0);                       // f32 return: 2.5
+    var buf: u8[64];
+    snprintf(&buf[0], 64, "%.2f/%d/%.1f", 3.14159, 42, gtab[2]);
+    let neg = -gtab[0];                      // -1.5
+    let t = (gsmall * 10.0 > 0.99 && gsmall * 10.0 < 1.01) ? 1 : 0;   // f32 storage
+    var acc = 0.0;
+    for (i in 0..10) { acc += 0.1; }
+    let near = (acc > 0.999999 && acc < 1.000001) ? 1 : 0;
+    return d + e + g + (arr[3] as int) + ok + (s as int) % 100 + (w * 2.0) as int + (buf[0] as int - 48) + t + near + (neg as int + 5) + (gtab[1] * 2.0) as int;
+    // 25+25+463+3+11+36+5+3+1+1+4+5 = 582 -> 582 % 256 = 70
+}

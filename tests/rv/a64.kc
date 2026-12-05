@@ -1,0 +1,31 @@
+fn putc(c: int) { *(0x09000000 as *u8) = c as u8; }
+fn putn(n: int) { if (n < 0) { putc('-'); n = 0 - n; } if (n >= 10) { putn(n / 10); } putc('0' + n % 10); }
+fn nl() { putc('\n'); }
+struct P { x: int, y: int, tag: u8 }
+var counter: int = 7;
+var table: int[4] = [10, 20, 30, 40];
+var msg: string = "from data";
+var bss_arr: int[300];
+var ticks: int;
+var pt: *int = &counter;
+var v: int = 5;
+fn many(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int { return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i; }
+fn big() -> int { var a: int[3000]; for (i in 0..3000) { a[i] = i; } var s = 0; for (i in 0..3000) { s += a[i]; } return s; }
+fn trap_handler() { ticks++; }
+fn main() -> int {
+    putn(many(1,2,3,4,5,6,7,8,9)); nl();
+    putn(counter); putc(' '); putn(table[2]); putc(' '); putn(*pt); nl();
+    for (i in 0..8) { putc(msg[i]); } nl();
+    bss_arr[299] = 5; putn(bss_arr[299] + bss_arr[0]); nl();
+    putn(big()); nl();
+    let u: usize = 0xFFFFFFFFFFFFFFF0; let w: usize = 16;
+    putn(u > w ? 1 : 0); putn((u / w) == 0x0FFFFFFFFFFFFFFF ? 1 : 0); nl();
+    let neg = -17; putn(neg >> 2); putc(' '); putn(neg / 5); putc(' '); putn(neg % 5); nl();
+    let a = atomic_add(&v, 3); let b = atomic_xchg(&v, 100); let c = atomic_cas(&v, 100, 7); let d = atomic_cas(&v, 1, 9);
+    putn(a * 1 + (b - 8) + c + d + v); nl();
+    let f: float = 1.5; putn(((f + 2.25) * 100.0) as int); putc(' '); putn(fsqrt(144.0) as int); putc(' '); putn((f < 2.0 ? 1 : 0) + (f == 1.5 ? 10 : 0) + (f != 1.5 ? 100 : 0)); nl();
+    var h: f32 = 2.5; putn((h * 2.0) as int); nl();
+    irq_enable(); var spin = 0; while (ticks < 3 && spin < 100000) { spin++; } irq_disable();
+    putn(ticks >= 3 ? 1 : 0); nl();
+    return 0;
+}

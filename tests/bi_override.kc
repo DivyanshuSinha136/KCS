@@ -1,0 +1,11 @@
+// a program's own function replaces the built-in of the same name; the others stay available
+fn abs(x: int) -> int { return 1000 + x; }
+fn max(a: int, b: int) -> int { return a; }
+fn alloc(n: int) -> *u8 { return null; }
+fn main() -> int {
+    var r = 0;
+    if (abs(5) == 1005 && max(1, 9) == 1) { r = 10; }
+    if (alloc(8) == null) { r = r + 20; }
+    println("still", min(3, 2));
+    return r;     // 30
+}

@@ -1,0 +1,22 @@
+struct Ops { f: fn(int, int) -> int, tag: int }
+fn add(a: int, b: int) -> int { return a + b; }
+fn mul(a: int, b: int) -> int { return a * b; }
+fn apply(f: fn(int, int) -> int, a: int, b: int) -> int { return f(a, b); }
+fn twice(f: fn(int) -> int, x: int) -> int { return f(f(x)); }
+var gf: fn(int, int) -> int;
+fn main() -> int {
+    var fp: fn(int, int) -> int = add;
+    var table: fn(int, int) -> int[2];
+    let a = fp(3, 4);                       // 7
+    fp = mul;
+    let b = fp(3, 4);                       // 12
+    let c = apply(add, 10, 20) + apply(&mul, 2, 5);   // 30 + 10
+    let k = 3;
+    let d = twice(fn(x: int) -> int { return x * 3 + 1; }, 2);   // (2*3+1)=7 -> 22
+    var o = Ops { f: mul, tag: 5 };
+    let e = o.f(6, 7) + o.tag;              // 47
+    gf = add;
+    let g = gf(1, 1);
+    if (gf == null) { return 99; }
+    return a + b + c + d + e + g;           // 7+12+40+22+47+2 = 130
+}

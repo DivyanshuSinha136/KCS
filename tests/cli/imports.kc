@@ -1,0 +1,7 @@
+import "inc.kc";
+#ifdef FAST
+fn mode() -> int { return 1; }
+#else
+fn mode() -> int { return 2; }
+#endif
+fn main() -> int { return mode() * 10 + BASE; }

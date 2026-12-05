@@ -1,0 +1,8 @@
+const SCALE = 10;
+enum Shape { Dot, Line, Box }
+struct Pt { x: int, y: int }
+var origin_hits: int;
+fn dist2(a: *Pt, b: *Pt) -> int { let dx = a->x - b->x; let dy = a->y - b->y; return (dx * dx + dy * dy) * SCALE; }
+fn area(p: *Pt) -> int { origin_hits++; return p->x * p->y; }
+fn kind() -> int { return Shape.Box; }
+fn both(a: *Pt) -> int { let SCALE = 2; return area(a) * SCALE; }       // a local named like a global stays local

@@ -1,0 +1,34 @@
+import "i2c.kc";
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+const OC = 0x10061000;
+fn oc_part() {
+    oci2c_init(OC, 50000000, 100000);
+    show("probe ", oci2c_probe(OC, 0x50) ? 1 : 0); show("absent ", oci2c_probe(OC, 0x44) ? 1 : 0);
+    var w: u8[4]; w[0] = 0x08; w[1] = 5; w[2] = 6; w[3] = 7;
+    show("write ", oci2c_write(OC, 0x50, &w[0], 4, true));
+    var t: u8[1]; t[0] = 0x08; var r: u8[3];
+    show("wr ", oci2c_write_read(OC, 0x50, &t[0], 1, &r[0], 3));
+    show("data ", r[0] * 10000 + r[1] * 100 + r[2]);
+    show("nack ", oci2c_write(OC, 0x12, &w[0], 1, true));
+}
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    var bus: I2cBus; i2c_init(&bus, 1, 0, 2);
+    show("probe50 ", i2c_probe(&bus, 0x50) ? 1 : 0);
+    show("probe51 ", i2c_probe(&bus, 0x51) ? 1 : 0);
+    var found: u8[8]; let n = i2c_scan(&bus, &found[0], 8); show("scan ", n); show("first ", found[0] as int);
+    var buf: u8[8];
+    show("read0 ", i2c_reg_read(&bus, 0x50, 0, &buf[0], 4));
+    for (i in 0..4) { print_int(buf[i]); putc(' '); } putc('\n');
+    var w: u8[4]; w[0] = 0x10; w[1] = 11; w[2] = 22; w[3] = 33;
+    show("write ", i2c_write(&bus, 0x50, &w[0], 4, true));
+    show("rb ", i2c_reg_read8(&bus, 0x50, 0x11) + i2c_reg_read8(&bus, 0x50, 0x12) * 1000);
+    show("wr8 ", i2c_reg_write8(&bus, 0x50, 0x20, 99)); show("rd8 ", i2c_reg_read8(&bus, 0x50, 0x20));
+    show("nack ", i2c_write(&bus, 0x33, &w[0], 1, true));
+    show("pec ", smbus_pec(0, &w[0], 3));
+    show("recover ", i2c_recover(&bus) ? 1 : 0);
+    oc_part();
+    return 0;
+}

@@ -1,0 +1,20 @@
+struct V2 { x: int, y: int }
+struct Rec { id: int, tag: u8, v: V2 }
+fn add(a: V2, b: V2) -> V2 { return V2 { x: a.x + b.x, y: a.y + b.y }; }
+fn scale(a: V2, k: int) -> V2 { var r = a; r.x = r.x * k; r.y = r.y * k; return r; }
+fn make(id: int) -> Rec { return Rec { id: id, tag: 7, v: V2 { x: 10, y: 20 } }; }
+fn bump(a: V2) -> int { a.x = 999; return a.x; }
+fn many(a: V2, b: int, c: V2, d: int, e: int, f: int, g: int, h: V2) -> int { return a.x + b + c.y + d + e + f + g + h.x * 100; }
+fn main() -> int {
+    let a = V2 { x: 1, y: 2 };
+    let b = add(a, V2 { x: 10, y: 20 });
+    let c = scale(b, 3);
+    var r = make(5);
+    r.v = c;
+    let q = bump(a);
+    var recs: Rec[2];
+    recs[1] = make(9);
+    let m = many(a, 1, b, 2, 3, 4, 5, V2 { x: 1, y: 0 });
+    // a unchanged by bump (value semantics); chained field access on a call result
+    return a.x * 1 + c.y + r.v.x + (q % 7) + make(3).v.y + recs[1].id + m + add(a, a).y;
+}

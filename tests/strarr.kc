@@ -1,0 +1,2 @@
+var g: u8[8] = "abc";
+fn main() -> int { var s8: u8[8] = "xyz"; return s8[2] as int + g[1] as int + g[5] as int; }

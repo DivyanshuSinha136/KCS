@@ -1,0 +1,29 @@
+fn cmpi(a: int, b: int) -> int { return a - b; }
+fn even(x: int) -> bool { return x % 2 == 0; }
+fn addi(a: int, b: int) -> int { return a + b; }
+fn main() -> int {
+    println(rand(), rand(), rand());
+    srand(5);
+    println(rand(), rand());
+    println(floor(-2.5), ceil(-2.5), round(-2.5), trunc(-2.5), fabs(-3));
+    println(strcmp("a", "b"), strstr("hello", "ll"), strchr("hello", "l"), itoa(255, 16), atoi(" -42x"), strtol("ff", 16), strtol("0x1f", 0));
+    println(toupper("abc"), isdigit("5"), isdigit(65), tolower(65));
+    println(pow(2, 10), pow(2, 0.5), exp(1), log(10), sin(1), cos(1), tan(1), atan2(1, 2), cbrt(27), hypot(3, 4));
+    printf("%5d|%-5d|%05.1f|%x|%s|%c|%b|%e\n", 42, 42, 3.14159, 255, "hi", 65, 5, 12345.678);
+    println(sprintf("%g", 0.1), format("%08.3f", 3.14159), M_PI, M_E, INT_MAX, EOF);
+    printf("%d %i %u %o %X %#x %#o %+d % d %5.3d|%-8s|%8s|%.2s|\n", -5, 7, 9, 64, 255, 255, 8, 5, 5, 7, "ab", "cd", "xyz");
+    printf("%f %F %e %E %g %G %a\n", 1.5, 2.5, 1234.5678, 0.00012345, 1e10, 1e-10, 1.0);
+    printf("%.0f %.0f %.0f %.20f %10.3e %-10.2f| %+.2f %g %g %g\n", 0.5, 1.5, 2.5, 0.1, 12345.6789, 3.14159, 2.0, 100000.0, 1000000.0, 0.0001);
+    printf("%s %s %s %s %5.1f%%\n", 42, 2.5, true, 'x', 99.5);
+    printf("%*d|%-*d|%.*f\n", 6, 42, 6, 42, 2, 3.14159);
+    printf("%b %#b %08b %c%c\n", 10, 10, 5, 72, 105);
+    printf("%g %g %g %g %g\n", 123456789.0, 0.1 + 0.2, 1.0 / 3.0, 5e-324, 1.7976931348623157e308);
+    printf("%.3g %.10g %#g %e\n", 1234.5678, 1234.5678, 1.5, 0.0);
+    var a: int[6] = [5, 3, 9, 1, 7, 2];
+    qsort(a, cmpi);
+    println(a, bsearch(a, 7, cmpi), bsearch(a, 4, cmpi), sum(a), any(a, even), all(a, even), find(a, even), reduce(a, addi), reduce(a, addi, 100));
+    println(strdup("dup"), strcat("ab", "cd"), char("hello", 1), strlen("four"), strcasecmp("ABC", "abd"), strncmp("abcd", "abzz", 2), strrchr("hello", 108));
+    println(isalpha('a'), isalnum('_'), ispunct('!'), isspace(' '), isxdigit('f'), isupper('A'), islower('A'), isprint(31), isgraph('a'), iscntrl(10));
+    println(atof("3.5e2"), strtod("  -0.25abc"), getvec(3)[2], NULL == null);
+    return 0;
+}

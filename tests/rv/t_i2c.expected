@@ -1,0 +1,19 @@
+probe50 1
+probe51 0
+scan 1
+first 80
+read0 0
+3 10 17 24 
+write 0
+rb 33022
+wr8 0
+rd8 99
+nack -1
+pec 87
+recover 1
+probe 1
+absent 0
+write 0
+wr 0
+data 50607
+nack -1

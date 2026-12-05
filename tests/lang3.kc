@@ -1,0 +1,50 @@
+// capturing closures, ...rest parameters, slices, destructuring, generic structs.  Returns 0 when everything is right.
+struct P2 { x: int, y: int }
+struct Pair<T> { a: T, b: T }
+struct Node<T> { val: T, next: *Node<T> }
+impl Pair<T> {
+    fn sum(self) -> T { return self.a + self.b; }
+    fn swap(self) { let t = self.a; self.a = self.b; self.b = t; }
+    fn make(x: T, y: T) -> Pair<T> { var p: Pair<T>; p.a = x; p.b = y; return p; }
+}
+fn first<T>(p: *Pair<T>) -> T { return p->a; }
+fn apply(f: fn(int) -> int, x: int) -> int { return f(x); }
+fn make_adder(n: int) -> fn(int) -> int { return fn(x: int) -> int { return x + n; }; }
+fn make_counter() -> fn() -> int { var c = 0; return fn() -> int { c++; return c; }; }
+fn sum(first: int, ...rest: int) -> int { var s = first; for (x in rest) { s += x; } return s + len(rest) * 1000; }
+fn avg(...xs: float) -> float { var t = 0.0; for (x in xs) { t += x; } return t / len(xs); }
+fn main() -> int {
+    var bad = 0;
+    // closures: captured by value, state kept inside the closure, nesting, passing around
+    let k = 5; var base = 100;
+    let add_k = fn(x: int) -> int { return x + k + base; };
+    base = 0;
+    if (apply(add_k, 1) != 106 || make_adder(10)(5) != 15 || apply(make_adder(7), 3) != 10) { bad |= 1; }
+    let c1 = make_counter(); let c2 = make_counter();
+    if (c1() != 1 || c1() != 2 || c1() != 3 || c2() != 1) { bad |= 2; }
+    let nested = fn(a: int) -> fn(int) -> int { return fn(b: int) -> int { return a * 100 + b + k; }; };
+    if (nested(2)(3) != 208) { bad |= 4; }
+    // ...rest parameters
+    if (sum(1) != 1 || sum(1, 2, 3) != 2006 || sum(10, 1, 1, 1, 1) != 4014 || avg(1.0, 2.0, 6.0) != 3.0) { bad |= 8; }
+    // slices (copies)
+    let s = "hello world";
+    let a1 = s[0..5]; let a2 = s[6..]; let a3 = s[..5];
+    if (len(a1) != 5 || a1[4] != 'o' || a2[0] != 'w' || len(a2) != 5 || len(a3) != 5 || len(s[2..2]) != 0) { bad |= 16; }
+    var a: int[5] = [10, 20, 30, 40, 50];
+    let t = a[1..4];
+    if (t[0] != 20 || t[2] != 40) { bad |= 32; }
+    // destructuring
+    let [x, y, z] = [1, 2.5, "str"];
+    let [p, q, ...others] = a;
+    let pt = P2 { x: 3, y: 4 };
+    let {x: px, y: py} = pt;
+    if (x != 1 || y != 2.5 || z[0] != 's' || p != 10 || q != 20 || len(others) != 3 || others[2] != 50 || px != 3 || py != 4) { bad |= 64; }
+    // generic structs and their impl blocks
+    var pr: Pair<int>; pr.a = 3; pr.b = 4;
+    var pf = Pair<float> { a: 1.5, b: 2.0 };
+    var n1: Node<int>; var n2: Node<int>; n1.val = 10; n2.val = 20; n1.next = &n2;
+    pr.swap();
+    let mk = Pair<int>.make(5, 6);
+    if (pr.a != 4 || pr.sum() != 7 || pf.sum() != 3.5 || n1.next->val != 20 || first(&pr) != 4 || mk.sum() != 11 || sizeof(Pair<int>) != 16) { bad |= 128; }
+    return bad;
+}

@@ -1,0 +1,13 @@
+struct P { x: int, y: int }
+fn main() -> int {
+    println("hello from riscv64 builtins");
+    let a = 40; let b = 2;
+    println("sum = ", a + b, " pi~", 3.14159 * 2.0);
+    let s = f"{a}-{b}";
+    println(s, " ", len(s));
+    let p = alloc(100) as *P; p->x = 7; p->y = 9; println(p->x * p->y); free(p);
+    let k = 5; let add = fn(x: int) -> int { return x + k; }; println(add(10));
+    try { throw 3; } catch (e) { println("caught ", e); }
+    printf("%5d|%-4s|%.3f\n", 42, "ab", 2.5);
+    return 7;
+}

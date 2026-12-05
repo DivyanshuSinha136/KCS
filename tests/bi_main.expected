@@ -1,0 +1,17 @@
+Hello, world 42 -7 2.5 true null
+2 0.3 1e+20 0.333333 1e-07 1.23457e+08 -0.5 3.5
+P { x: 1, y: 2.5, name: n }
+Box { p: P { x: 1, y: 2.5, name: n }, vals: [5, 0, -9], tag: true }
+[1, 2, 3, 4] abc [1.5, 2] [true, false] 18446744073709551615 4 5 8
+int float string bool array P
+42 3 3 2.5 3 2.5 2 2.5 10 -4
+x = 10, next = 11, name=kc {literal} f=15 b=true s=in10
+
+hi bob 2
+hi al 5
+P { x: 1, y: 2.5, name: n } 7 same 65 λ 1.41421
+7 9
+7 9
+1000 true 16 8 true
+-9223372036854775808
+caught

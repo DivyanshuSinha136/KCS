@@ -1,0 +1,6 @@
+fn pr(v: int) { var t: u8[24]; var i = 22; var neg = false; var u = v; if (v < 0) { neg = true; u = 0 - v; } if (u == 0) { t[i] = '0'; i--; } while (u > 0) { t[i] = (u % 10 + '0') as u8; u = u / 10; i--; } if (neg) { t[i] = '-'; i--; } t[23] = '\n'; syscall(1, 1, &t[i + 1], 23 - i); }
+fn thrower(x: int) -> int { if (x > 2) { throw x * 10; } return x; }
+fn t1(n: int) -> int { var acc = 0; for (i in 0..n) { try { acc += thrower(i); acc += 100; } catch (e) { acc += e; if (e > 30) { break; } } } return acc; }
+fn t2(n: int) -> int { try { if (n == 0) { return 5; } throw n; } catch (e) { return e + 1000; } return 0; }
+fn t3() -> int { var k = 1; try { k = 2; try { k = 3; throw 7; } catch (a) { k = k * 10 + a; throw 9; } } catch (b) { k = k * 10 + b; } return k; }
+fn main() -> int { pr(t1(3)); pr(t1(8)); pr(t2(0)); pr(t2(4)); pr(t3()); pr(syscall(39) > 0 ? 1 : 0); return 0; }

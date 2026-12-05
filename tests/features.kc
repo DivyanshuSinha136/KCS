@@ -1,0 +1,68 @@
+// coverage test: output goes through raw write syscalls; result is compared with the stage-0 build
+struct Pt { x: int, y: int, tag: u8 }
+struct Box { lo: Pt, hi: Pt, vals: i32[4], name: *u8 }
+union Bits { i: u32, b: u8 }
+enum Color { Red, Green = 5, Blue }
+const N = 3 * 4;
+var gcount: int = 40;
+var gbuf: u8[32];
+var gtab: int[4] = [10, 20, 30, 40];
+var gname: *u8 = "kcs";
+var gbox: Box;
+var gu: u64;
+
+fn out(s: *u8) { var n = 0; while (s[n] != 0) { n++; } syscall(1, 1, s, n); }
+fn outint(v: int) {
+    var tmp: u8[24]; var i = 22; var neg = false; var u = v;
+    if (v < 0) { neg = true; u = 0 - v; }
+    tmp[23] = 0;
+    if (u == 0) { tmp[i] = '0'; i--; }
+    while (u > 0) { tmp[i] = (u % 10 + '0') as u8; u = u / 10; i--; }
+    if (neg) { tmp[i] = '-'; i--; }
+    out(&tmp[i + 1]); out("\n");
+}
+fn fib(n: int) -> int { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+fn eight(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> int { return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h; }
+fn swap(a: *int, b: *int) { let t = *a; *a = *b; *b = t; }
+fn sum_pts(p: *Pt, n: int) -> int { var s = 0; for (i in 0..n) { s += p[i].x * p[i].y; } return s; }
+fn classify(c: int) -> int {
+    switch (c) { case 1: return 100; case 2: case 3: return 200; case Color.Green: return 500; default: return -1; }
+    return 0;
+}
+fn fallthru(c: int) -> int { var r = 0; switch (c) { case 0: r += 1; case 1: r += 10; break; case 2: r += 100; } return r; }
+fn is_even(n: int) -> bool { if (n == 0) { return true; } return is_odd(n - 1); }
+fn is_odd(n: int) -> bool { if (n == 0) { return false; } return is_even(n - 1); }
+fn u8wrap(a: u8, b: u8) -> u8 { return a + b; }
+fn narrow(x: int) -> int { let a = x as i8; let b = x as u16; let c = x as i32; return a + b * 1000 + c * 7; }
+
+fn main(argc: int, argv: **u8) -> int {
+    outint(fib(20));
+    outint(eight(1, 2, 3, 4, 5, 6, 7, 8));
+    var a = 3; var b = 9; swap(&a, &b); outint(a * 10 + b);
+    var pts: Pt[3];
+    for (i in 0..3) { pts[i].x = i + 1; pts[i].y = (i + 1) * 2; }
+    outint(sum_pts(&pts[0], 3));
+    outint(classify(1) + classify(3) + classify(5) + classify(99));
+    outint(fallthru(0) * 1000 + fallthru(1) * 10 + fallthru(2));
+    outint(is_even(10) ? 1 : 0);
+    outint(u8wrap(200, 100) as int);
+    outint(narrow(-300));
+    gbox.lo.x = 7; gbox.hi.y = 9; gbox.vals[2] = -5; gbox.name = gname;
+    outint(gbox.lo.x + gbox.hi.y + gbox.vals[2] + gbox.name[1] as int);
+    outint(gtab[0] + gtab[3] + gcount + N + Color.Blue);
+    gu = 1; gu = gu << 63; outint((gu >> 62) as int); outint((gu >>> 63) as int); outint(-8 >> 1);
+    var x = 5; x += 3; x *= 4; x -= 2; x /= 3; x %= 7; x <<= 2; x |= 3; x &= 0x1f; x ^= 5; outint(x);
+    var i = 0; var t = 0; do { t += i; i++; } while (i < 10); outint(t);
+    var cnt = 0; for (var j = 0; j < 20; j++) { if (j % 2 == 0) { continue; } if (j > 15) { break; } cnt += j; } outint(cnt);
+    var q: *int = &gtab[0]; q++; q += 2; outint(*q + (q - &gtab[0]));
+    gbuf[0] = 'h'; gbuf[1] = 'i'; gbuf[2] = 0; out(&gbuf[0]); out("\n");
+    var bits: Bits; bits.i = 0x1234; outint(bits.b as int);
+    let p2: Pt = pts[2]; outint(p2.x + p2.y);
+    var cp: Pt; cp = pts[1]; outint(cp.y);
+    outint(sizeof(Box) * 100 + offsetof(Box, name));
+    outint(argc);
+    var lg = 0; if (a == 9 && b == 3 || false) { lg = 1; } if (!(a != 9) && b == 3) { lg += 10; } outint(lg);
+    var arr2: int[3] = [4, 5, 6]; outint(arr2[0] * 100 + arr2[1] * 10 + arr2[2]);
+    var rep: u8[4] = [7; 4]; outint(rep[3] as int);
+    return 0;
+}

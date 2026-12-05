@@ -1,0 +1,28 @@
+import "uart.kc";
+const SIM = 0x10062000;
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    var s: SoftUart; suart_init(&s, 7, 8, 100);
+    // calibration frame: 0x00, whose duration gives the bit period
+    let t0 = rdtsc(); suart_putc(&s, 0x00); let per = (rdtsc() - t0) / 10;
+    mmio_w32(SIM + 4, per);
+    suart_puts(&s, "Hi!"); suart_putc(&s, 0xA5);
+    s.parity = UART_PARITY_EVEN; suart_putc(&s, 0x03);                      // two bits set: parity bit 0; decoded as 8 data bits then the parity bit is the "stop" slot
+    s.parity = UART_PARITY_NONE;
+    show("per>100 ", per > 100 ? 1 : 0);
+    var got: u8[8]; var n = 0; var v = mmio_r32(SIM + 0x10);                 // pops decoded bytes; 0xFFFF = none
+    while (v != 0xFFFF && n < 8) { got[n] = v as u8; n++; v = mmio_r32(SIM + 0x10); }
+    show("n ", n); for (i in 0..n) { print_hex_pad(got[i] as usize, 2); putc(' '); } putc('\n');
+    // receive: measure one driver bit period (delay + a pin read), tell the peer, then ask it to send 0x5A and 0xC3
+    let q0 = rdtsc(); hal_delay_us(100); hal_pin_read(8); let bp = rdtsc() - q0;
+    mmio_w32(SIM + 4, bp); s.bit_us = 100;
+    mmio_w32(SIM + 8, 0x5A);
+    show("rx1 ", suart_getc(&s, 100000));
+    mmio_w32(SIM + 8, 0xC3);
+    show("rx2 ", suart_getc(&s, 100000));
+    show("rx3 ", suart_getc(&s, 2000));                                      // nothing sent: timeout
+    return 0;
+}

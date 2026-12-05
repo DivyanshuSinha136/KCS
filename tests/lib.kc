@@ -1,0 +1,12 @@
+extern fn strlen(s: *u8) -> int;
+extern fn puts(s: *u8) -> int;
+struct V { a: int, b: int }
+var counter: int = 5;
+var message: *u8 = "from kcs";
+var table: int[3] = [1, 2, 3];
+static fn helper(x: int) -> int { return x * 2; }
+fn add(a: int, b: int) -> int { return helper(a) + b; }
+fn many(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int { return a + b*2 + c*3 + d*4 + e*5 + f*6 + g*7 + h*8 + i*9; }
+fn bump() -> int { counter++; return counter; }
+fn slen_plus(s: *u8) -> int { puts("hello from kcs object"); return strlen(s) + table[2]; }
+fn sumv(v: *V) -> int { return v->a + v->b; }

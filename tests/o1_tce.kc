@@ -1,0 +1,52 @@
+fn fib(n: int) -> int { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }
+fn sum(n: int) -> int { if (n == 0) { return 0; } return n + sum(n-1); }
+// plain tail calls
+fn gcd(a: int, b: int) -> int { if (b == 0) { return a; } return gcd(b, a % b); }
+fn cnt(n: int, acc: int) -> int { if (n <= 0) { return acc; } return cnt(n - 1, acc + n); }
+// call first, pure operand second
+fn sum2(n: int) -> int { if (n == 0) { return 0; } return sum2(n - 1) + n * 2; }
+fn dsum(n: int) -> int { if (n == 0) { return 100; } return dsum(n - 1) - n; }
+// multiplicative accumulators
+fn fact(n: int) -> int { if (n <= 1) { return 1; } return n * fact(n - 1); }
+fn pw(b: int, e: int) -> int { if (e == 0) { return 1; } return fact2(b, e); }
+fn fact2(b: int, e: int) -> int { return b * pw(b, e - 1); }
+fn pw2(b: int, e: int) -> int { if (e == 0) { return 1; } if (e % 2 == 1) { return b * pw2(b, e - 1); } return pw2(b * b, e / 2); }
+fn mulr(n: int) -> int { if (n == 0) { return 1; } return mulr(n - 1) * (n + 1); }
+// mixed: additive form plus a mismatching multiplicative return (must stay a real call)
+fn mix(n: int) -> int { if (n == 0) { return 0; } if (n % 3 == 0) { return 2 * mix(n - 1); } return n + mix(n - 1); }
+// operand that reads a global: not eligible for the call-first form
+var g: int;
+fn gsum(n: int) -> int { if (n == 0) { return 0; } g = g + 1; return gsum(n - 1) + g; }
+// early-return guards (shrink-wrapped) with logic operators and other parameters
+fn guard(a: int, b: int) -> int { if (a < 0 || b > 5) { return a - b; } return guard(a - 1, b + 1) + 1; }
+fn clampd(x: int, d: int) -> int { if (d == 0) { return x * 3; } return clampd(x + d, d - 1) + x; }
+fn six(a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    if (!(c < 4) || ~d < -4 || (a ^ b) == 99) { return a + b * c - d + e * f; }
+    return six(a + 1, b, c + 1, d, e, f) + six(a, b + 1, c + 1, d + 1, e, f - 1);
+}
+fn neg1(x: int) -> int { if (-x > 0) { return x; } if (x > 7) { return 7; } return neg1(x + 2) + 1; }
+
+fn main() -> int {
+    println(six(0, 1, 0, 1, 2, 3)); println(guard(3, 0)); println(clampd(1, 3)); println(neg1(-3)); println(mix(30)); println(pw2(3, 13));
+    if (fib(20) != 6765) { return 1; }
+    if (sum(100) != 5050) { return 2; }
+    if (gcd(1071, 462) != 21) { return 3; }
+    if (cnt(1000, 0) != 500500) { return 4; }
+    if (sum2(50) != 2550) { return 5; }
+    if (dsum(10) != 45) { return 6; }
+    if (fact(10) != 3628800) { return 7; }
+    if (pw(3, 5) != 243) { return 8; }
+    if (pw2(2, 20) != 1048576) { return 9; }
+    if (mulr(5) != 720) { return 10; }
+    if (mix(7) != 7 + 2 * (5 + 4 + 2 * (2 + 1))) { return 11; }
+    g = 0;
+    if (gsum(4) != 16) { return 12; }
+    if (guard(3, 0) != guard(3, 0)) { return 13; }
+    if (guard(-1, 0) != -1) { return 14; }
+    if (clampd(1, 3) != clampd(1, 3)) { return 15; }
+    if (cnt(50000, 0) != 1250025000) { return 16; }
+    if (six(0, 1, 0, 1, 2, 3) != six(0, 1, 0, 1, 2, 3)) { return 17; }
+    if (neg1(-3) != -3 && neg1(1) != neg1(1)) { return 18; }
+    if (neg1(1) != 7 + 4) { return 19; }
+    return 0;
+}

@@ -1,0 +1,93 @@
+// -O1 -mavx2: selects (?: and small `if (c) v = e;` callees) in vector loops, every comparison, int64 and int32 lanes
+var a64: int[160];
+var b64: int[160];
+var c64: int[160];
+var a32: i32[160];
+var b32: i32[160];
+var c32: i32[160];
+var u32a: u32[160];
+var u32b: u32[160];
+var u32c: u32[160];
+var u64a: u64[160];
+var u64b: u64[160];
+var u64c: u64[160];
+var da: double[160];
+var db: double[160];
+var dc: double[160];
+var gz: double = 0.0;
+
+fn fill() {
+    for (i in 0..160) {
+        a64[i] = (i * 37) % 101 - 50; b64[i] = (i * 53) % 97 - 48; c64[i] = 0;
+        u32a[i] = ((i * 2654435761) % 4294967296) as u32; u32b[i] = ((i * 40503 + 7) * 65537 % 4294967296) as u32; u32c[i] = 0;
+        u64a[i] = (i as u64) * 0x9E3779B97F4A7C15; u64b[i] = (i as u64) * 0xC2B2AE3D27D4EB4F + 5; u64c[i] = 0;
+        da[i] = ((i * 7) % 23) as double * 0.5 - 4.0; db[i] = ((i * 11) % 19) as double * 0.5 - 3.0; dc[i] = 0.0;
+        if (i % 13 == 0) { db[i] = gz / gz; }
+        if (i % 17 == 5) { da[i] = gz / gz; }
+        a32[i] = ((i * 29) % 83 - 41) as i32; b32[i] = ((i * 17) % 79 - 39) as i32; c32[i] = 0;
+    }
+}
+
+fn clampi(x: int, lo: int, hi: int) -> int { if (x < lo) { x = lo; } if (x > hi) { x = hi; } return x; }
+fn sat(x: int, hi: int) -> int { if (x > hi) { x = hi; } return x; }
+fn absd(x: int, y: int) -> int { if (x < y) { x = y - x; } else { x = x - y; } return x; }
+
+fn s_min(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] < b64[i] ? a64[i] : b64[i]; } }
+fn s_max(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] > b64[i] ? a64[i] : b64[i]; } }
+fn s_le(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] <= b64[i] ? a64[i] * 2 : b64[i] - 1; } }
+fn s_ge(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] >= 5 ? 1 : 2; } }
+fn s_eq(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] == b64[i] ? 7 : a64[i]; } }
+fn s_ne(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] != 3 ? a64[i] + 1 : 100; } }
+fn s_clamp(lo: int, hi: int) { for (i in lo..hi) { c64[i] = clampi(a64[i] + 3, -20, 20); } }
+fn s_sat(lo: int, hi: int) { for (i in lo..hi) { c64[i] = sat(a64[i] - b64[i], 15); } }
+fn r_clamp(lo: int, hi: int, k: int) -> int { var s = 0; for (i in lo..hi) { s += clampi(a64[i] + k, -30, 30); } return s; }
+fn r_sel(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s += a64[i] < 0 ? 0 - a64[i] : a64[i]; } return s; }
+fn r_x(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s ^= b64[i] > 10 ? b64[i] : 3; } return s; }
+fn t_min(lo: int, hi: int) { for (i in lo..hi) { c32[i] = a32[i] < b32[i] ? a32[i] : b32[i]; } }
+fn t_ge(lo: int, hi: int) { for (i in lo..hi) { c32[i] = a32[i] >= b32[i] ? a32[i] - b32[i] : b32[i] - a32[i]; } }
+fn t_eq(lo: int, hi: int) { for (i in lo..hi) { c32[i] = a32[i] == 4 ? 1 : (a32[i] != b32[i] ? 2 : 3); } }
+
+fn pick(x: int, y: int) -> int { if (x > y) { x = x - y; } else { y = y - x; } return x + y * 3; }
+fn e_abs(lo: int, hi: int) { for (i in lo..hi) { c64[i] = absd(a64[i], b64[i]); } }
+fn e_pick(lo: int, hi: int) { for (i in lo..hi) { c64[i] = pick(a64[i], b64[i] + 2); } }
+fn e_red(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s += absd(a64[i], 5); } return s; }
+fn u_lt(lo: int, hi: int) { for (i in lo..hi) { u32c[i] = u32a[i] < u32b[i] ? u32a[i] : u32b[i]; } }
+fn u_ge(lo: int, hi: int) { for (i in lo..hi) { u32c[i] = u32a[i] >= u32b[i] ? u32a[i] - u32b[i] : u32b[i] - u32a[i]; } }
+fn w_gt(lo: int, hi: int) { for (i in lo..hi) { u64c[i] = u64a[i] > u64b[i] ? u64a[i] : u64b[i]; } }
+fn w_le(lo: int, hi: int) { for (i in lo..hi) { u64c[i] = u64a[i] <= u64b[i] ? 1 : 2; } }
+fn d_lt(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] < db[i] ? da[i] : db[i]; } }
+fn d_gt(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] > db[i] ? da[i] * 2.0 : db[i]; } }
+fn d_le(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] <= 1.5 ? da[i] + 1.0 : db[i]; } }
+fn d_ge(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] >= db[i] ? 3.0 : da[i]; } }
+fn d_eq(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] == db[i] ? 9.0 : 8.0; } }
+fn d_ne(lo: int, hi: int) { for (i in lo..hi) { dc[i] = da[i] != db[i] ? da[i] : 0.25; } }
+
+fn mix(h: int, v: int) -> int { return h * 1000003 + v; }
+
+fn main() -> int {
+    fill();
+    var h = 0;
+    for (lo in 0..3) {
+        for (n in 0..45) {
+            let hi = lo + n;
+            s_min(lo, hi); s_max(lo, hi);
+            for (i in 0..160) { h = mix(h, c64[i]); }
+            s_le(lo, hi); s_ge(lo, hi);
+            for (i in 0..160) { h = mix(h, c64[i]); }
+            s_eq(lo, hi); s_ne(lo, hi); s_clamp(lo, hi); s_sat(lo, hi);
+            for (i in 0..160) { h = mix(h, c64[i]); }
+            h = mix(h, r_clamp(lo, hi, n)); h = mix(h, r_sel(lo, hi)); h = mix(h, r_x(lo, hi));
+            e_abs(lo, hi); e_pick(lo, hi);
+            for (i in 0..160) { h = mix(h, c64[i]); }
+            h = mix(h, e_red(lo, hi));
+            u_lt(lo, hi); u_ge(lo, hi); w_gt(lo, hi); w_le(lo, hi);
+            for (i in 0..160) { h = mix(h, u32c[i] as int); h = mix(h, u64c[i] as int); }
+            d_lt(lo, hi); d_gt(lo, hi); d_le(lo, hi); d_ge(lo, hi); d_eq(lo, hi); d_ne(lo, hi);
+            for (i in 0..160) { h = mix(h, (dc[i] * 4.0) as int); }
+            t_min(lo, hi); t_ge(lo, hi); t_eq(lo, hi);
+            for (i in 0..160) { h = mix(h, c32[i] as int); }
+        }
+    }
+    println(h);
+    return 0;
+}

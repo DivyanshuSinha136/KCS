@@ -1,0 +1,92 @@
+// -O1 tensor optimizer: GEMM-style k-loop unroll-and-jam (bit-identical results), plus shapes it must leave alone
+var MA: double[2500];
+var MB: double[2500];
+var MC: double[2500];
+var MD: double[2500];
+var VA: double[64];
+
+fn fill() {
+    for (i in 0..2500) {
+        MA[i] = ((i * 37) % 101) as double * 0.173 - 8.1;
+        MB[i] = ((i * 53) % 97) as double * 0.0917 + 0.3;
+        MC[i] = ((i * 11) % 7) as double * 1e-3;
+        MD[i] = MC[i];
+    }
+    for (i in 0..64) { VA[i] = (i as double) * 0.5 + 0.1; }
+}
+
+fn gemm(n: int, m: int, kk: int, k0: int) {
+    for (i in 0..n) {
+        for (k in k0..kk) {
+            let a = MA[i * kk + k];
+            for (j in 0..m) { MC[i * m + j] = MC[i * m + j] + a * MB[k * m + j]; }
+        }
+    }
+}
+fn gemm_swapped(n: int, m: int, kk: int) {
+    for (i in 0..n) {
+        for (k in 0..kk) {
+            let a = MA[i * kk + k] * 0.5 + 1.0;
+            for (j in 0..m) { MD[i * m + j] = MD[i * m + j] + MB[k * m + j] * a; }
+        }
+    }
+}
+fn gemm_offset(n: int, m: int, kk: int, jo: int) {
+    for (i in 0..n) {
+        for (k in 1..kk) {
+            let a = MA[i * kk + k - 1];
+            for (j in jo..m) { MC[i * m + j] = MC[i * m + j] + a * MB[(k - 1) * m + j]; }
+        }
+    }
+}
+// C aliases B: must not be rewritten (the delayed stores would change what later k read)
+fn gemm_alias(n: int, m: int, kk: int) {
+    for (i in 0..n) {
+        for (k in 0..kk) {
+            let a = MA[i * kk + k];
+            for (j in 0..m) { MB[i * m + j] = MB[i * m + j] + a * MB[k * m + j]; }
+        }
+    }
+}
+// A read in E is the same array as C
+fn gemm_alias2(n: int, m: int, kk: int) {
+    for (i in 0..n) {
+        for (k in 0..kk) {
+            let a = MC[i * kk + k];
+            for (j in 0..m) { MC[i * m + j] = MC[i * m + j] + a * MB[k * m + j]; }
+        }
+    }
+}
+fn axpy_k(n: int) {
+    for (k in 0..n) {
+        let a = VA[k];
+        for (j in 0..16) { MD[j] = MD[j] + a * MB[k * 16 + j]; }
+    }
+}
+
+fn mix(h: int, v: double) -> int { return h * 1000003 + ((v * 1048576.0) as int); }
+
+
+fn main() -> int {
+    var h = 0;
+    for (n in 1..6) {
+        for (m in 1..21) {
+            for (kk in 1..14) {
+                fill();
+                gemm(n, m, kk, 0);
+                gemm_swapped(n, m, kk);
+                gemm_offset(n, m, kk, m / 3);
+                gemm(n, m, kk, kk / 2);
+                for (i in 0..n * m) { h = mix(h, MC[i]); h = mix(h, MD[i]); }
+            }
+        }
+    }
+    fill(); gemm_alias(4, 7, 4);
+    for (i in 0..28) { h = mix(h, MB[i]); }
+    fill(); gemm_alias2(3, 5, 3);
+    for (i in 0..15) { h = mix(h, MC[i]); }
+    fill(); axpy_k(37);
+    for (i in 0..16) { h = mix(h, MD[i]); }
+    println(h);
+    return 0;
+}

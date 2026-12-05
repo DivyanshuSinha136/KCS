@@ -1,0 +1,29 @@
+// alloc/free bookkeeping: double-free detection, is_freed, the quarantine, mem_stats and mem_report
+fn main() -> int {
+    let before = mem_stats();
+    let p = alloc(100) as *u8;
+    p[0] = 7;
+    let mid = mem_stats();
+    free(p);
+    if (!is_freed(p)) { return 1; }
+    let q = alloc(100) as *u8;
+    if (q == p) { return 2; }                                // quarantined: not reused at once
+    if (is_freed(q)) { return 3; }
+    free(q);
+    let after = mem_stats();
+    if (mid.regions_live != before.regions_live + 1) { return 4; }
+    if (after.regions_live != before.regions_live) { return 5; }
+    if (after.quarantined != 2) { return 6; }
+    if (mem_quarantine(0) != 4096) { return 7; }            // returns the old setting and releases the held blocks
+    let r = alloc(100) as *u8;
+    free(r);
+    let s = alloc(100) as *u8;
+    if (s != r) { return 8; }                               // no quarantine: reused at once
+    free_deep(s);
+    var v = getvec(4);
+    v[4] = 9;
+    rlsevec(v);
+    mem_report();
+    println("mem ok");
+    return 0;
+}

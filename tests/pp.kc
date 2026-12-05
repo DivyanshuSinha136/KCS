@@ -1,0 +1,29 @@
+#define BASE 40
+#define TWICE BASE + BASE
+#define ENABLED 1
+#define EMPTY
+#ifdef __LINUX__
+#define OS 1
+#else
+#define OS 2
+#endif
+#if defined(__KCS__) && ENABLED && !defined(NOPE)
+const A = 5;
+#else
+const A = 500;
+#endif
+#ifndef BASE
+const B = 1000;
+#else
+const B = 7;
+#endif
+#undef B2
+#if 0
+this is skipped text that need not even lex ' "
+#if 1
+nested
+#endif
+#else
+const C = 3;
+#endif
+fn main() -> int { return TWICE + A + B + OS + C + USER; }

@@ -1,0 +1,139 @@
+// lib/usb.kc against a software device controller and a host model written in KingCobra (no hardware needed)
+import "usb.kc";
+
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+fn hexbytes(p: *u8, n: int) { for (i in 0..n) { print_hex_pad(p[i] as usize, 2); if (i + 1 < n) { putc(' '); } } putc('\n'); }
+
+// ---- software DCD: what the "hardware" has been told
+var in_data: u8[16 * 64];        // last packet per IN endpoint
+var in_len: int[16];
+var in_pending: int[16];
+type CStr = *u8;
+var arm_buf: CStr[16];
+var arm_max: int[16];
+var stalled: int;
+var opened: int;
+var hw_addr: int;
+
+fn dcd_open(addr: int, t: int, mp: int) { opened++; }
+fn dcd_write(addr: int, d: *u8, n: int) {
+    let e = addr & 15;
+    for (i in 0..n) { in_data[e * 64 + i] = d[i]; }
+    in_len[e] = n; in_pending[e] = 1;
+}
+fn dcd_arm(addr: int, buf: *u8, max: int) { arm_buf[addr & 15] = buf; arm_max[addr & 15] = max; }
+fn dcd_stall(addr: int) { stalled = stalled | (1 << ((addr & 15) + ((addr & 0x80) != 0 ? 16 : 0))); }
+fn dcd_set_address(a: int) { hw_addr = a; }
+
+// ---- host model
+var rx: u8[300];
+fn setup(bm: int, req: int, wv: int, wi: int, wl: int) {
+    var p: u8[8]; p[0] = bm as u8; p[1] = req as u8; usb_put16(&p[0], 2, wv); usb_put16(&p[0], 4, wi); usb_put16(&p[0], 6, wl);
+    in_pending[0] = 0; stalled = 0;
+    usb_setup(&p[0]);
+}
+/// IN data stage: collect packets until a short one; then the status stage (zero-length OUT). Returns the byte count or -1 on STALL.
+fn ctl_in(bm: int, req: int, wv: int, wi: int, wl: int) -> int {
+    setup(bm, req, wv, wi, wl);
+    var total = 0; var packets = 0;
+    while (in_pending[0] != 0) {
+        if ((stalled & 0x10001) != 0) { return -1; }
+        in_pending[0] = 0;
+        let n = in_len[0];
+        for (i in 0..n) { rx[total + i] = in_data[i]; }
+        total = total + n; packets++;
+        usb_in_complete(0x80);
+        if (n < usb_ep0_max) { break; }
+    }
+    if ((stalled & 0x10001) != 0) { return -1; }
+    if (arm_buf[0] != null && packets > 0) { usb_out_complete(0, 0); }
+    return total * 100 + packets;
+}
+fn ctl_nodata(bm: int, req: int, wv: int, wi: int) -> int {
+    setup(bm, req, wv, wi, 0);
+    if ((stalled & 0x10001) != 0) { return -1; }
+    if (in_pending[0] == 0 || in_len[0] != 0) { return -2; }
+    in_pending[0] = 0; usb_in_complete(0x80);
+    return 0;
+}
+fn ctl_out(bm: int, req: int, wv: int, wi: int, d: *u8, n: int) -> int {
+    setup(bm, req, wv, wi, n);
+    if ((stalled & 0x10001) != 0) { return -1; }
+    for (i in 0..n) { arm_buf[0][i] = d[i]; }
+    usb_out_complete(0, n);
+    if (in_pending[0] == 0 || in_len[0] != 0) { return -2; }
+    in_pending[0] = 0; usb_in_complete(0x80);
+    return 0;
+}
+
+var dev: u8[18];
+var cfg: u8[128];
+var strs: CStr[3];
+
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    usb_hw_ep_open = dcd_open; usb_hw_ep_write = dcd_write; usb_hw_ep_arm_out = dcd_arm; usb_hw_ep_stall = dcd_stall; usb_hw_set_address = dcd_set_address;
+    strs[0] = "kcs"; strs[1] = "CDC test"; strs[2] = "0001";
+    usb_strings = &strs[0]; usb_n_strings = 3;
+    usb_desc_device(&dev[0], 2, 0, 0, 0x1209, 0x0001, 0x0100, 1, 2, 3); usb_dev_desc = &dev[0];
+    usb_cfg_len = usb_desc_cdc_config(&cfg[0], 0); usb_cfg_desc = &cfg[0];
+    usb_bus_reset();
+    show("opened ", opened); show("cfg len ", usb_cfg_len);
+
+    // --- standard requests
+    show("dev8 ", ctl_in(0x80, 6, 0x0100, 0, 8)); hexbytes(&rx[0], 8);
+    show("dev64 ", ctl_in(0x80, 6, 0x0100, 0, 64)); show("vid ", usb_u16(&rx[0], 8)); show("pid ", usb_u16(&rx[0], 10));
+    show("cfg9 ", ctl_in(0x80, 6, 0x0200, 0, 9)); show("total ", usb_u16(&rx[0], 2));
+    show("cfg255 ", ctl_in(0x80, 6, 0x0200, 0, 255));
+    var i = 0; var ifs = 0; var eps = 0; var sum = 0;
+    while (i < 75) { if (rx[i + 1] == 4) { ifs++; } if (rx[i + 1] == 5) { eps++; } sum = sum + rx[i] as int; i = i + rx[i] as int; }
+    show("walk ", ifs * 10000 + eps * 100 + (sum == 75 ? 1 : 0));
+    show("str0 ", ctl_in(0x80, 6, 0x0300, 0, 255)); hexbytes(&rx[0], 4);
+    show("str2 ", ctl_in(0x80, 6, 0x0302, 0, 255)); hexbytes(&rx[0], 18);
+    show("str9 ", ctl_in(0x80, 6, 0x0309, 0, 255));
+    show("qualifier ", ctl_in(0x80, 6, 0x0600, 0, 10));
+    usb_ep0_max = 18; show("zlp ", ctl_in(0x80, 6, 0x0100, 0, 64)); usb_ep0_max = 64;          // 18 bytes = one full packet: a zero-length packet ends it
+    setup(0x00, 5, 5, 0, 0); show("hw before status ", hw_addr); in_pending[0] = 0; usb_in_complete(0x80); show("hw after status ", hw_addr);
+    show("addr ", ctl_nodata(0x00, 5, 5, 0)); show("hw ", hw_addr); show("state ", usb_state);
+    show("getcfg ", ctl_in(0x80, 8, 0, 0, 1)); show("cfg val ", rx[0]);
+    show("setcfg ", ctl_nodata(0x00, 9, 1, 0)); show("state ", usb_state); show("opened ", opened); show("out armed ", arm_buf[2] != null ? 1 : 0);
+    show("getcfg ", ctl_in(0x80, 8, 0, 0, 1)); show("cfg val ", rx[0]);
+    show("setcfg 2 ", ctl_nodata(0x00, 9, 2, 0));
+    show("halt ", ctl_nodata(0x02, 3, 0, 0x82)); show("status ", ctl_in(0x82, 0, 0, 0x82, 2)); show("bit ", rx[0]);
+    show("unhalt ", ctl_nodata(0x02, 1, 0, 0x82)); show("status ", ctl_in(0x82, 0, 0, 0x82, 2)); show("bit ", rx[0]);
+    show("bad ", ctl_in(0x80, 99, 0, 0, 4));
+
+    // --- CDC-ACM
+    show("dtr ", ctl_nodata(0x21, 0x22, 3, 0)); show("dtr/rts ", (cdc_dtr() ? 1 : 0) * 10 + (cdc_rts() ? 1 : 0));
+    var lc: u8[7]; lc[0] = 0x80; lc[1] = 0x25; lc[2] = 0; lc[3] = 0; lc[4] = 0; lc[5] = 2; lc[6] = 8;
+    show("setlc ", ctl_out(0x21, 0x20, 0, 0, &lc[0], 7)); show("baud ", cdc_baud()); show("parity ", cdc_parity());
+    show("getlc ", ctl_in(0xA1, 0x21, 0, 0, 7)); hexbytes(&rx[0], 7);
+    show("setlc short ", ctl_in(0x21, 0x20, 0, 0, 3));
+    for (k in 0..5) { arm_buf[2][k] = "hello"[k]; } usb_out_complete(0x02, 5);
+    show("avail ", cdc_available()); var s = 0; var c = cdc_read(); while (c >= 0) { s = s * 3 + c; putc(c); c = cdc_read(); } putc('\n');
+    show("rearmed ", arm_buf[2] != null ? 1 : 0);
+    in_pending[2] = 0; show("write ", cdc_write("ping", 4)); show("pending ", in_pending[2]); show("len ", in_len[2]); show("busy write ", cdc_write("x", 1));
+    in_pending[2] = 0; usb_in_complete(0x82);
+    var big: u8[128]; for (k in 0..128) { big[k] = k as u8; }
+    show("write128 ", cdc_write(&big[0], 128)); var tot = 0; var pk = 0;
+    while (in_pending[2] != 0) { in_pending[2] = 0; tot = tot + in_len[2]; pk++; usb_in_complete(0x82); }
+    show("packets ", pk * 1000 + tot); show("connected ", cdc_connected() ? 1 : 0);
+
+    // --- HID boot keyboard
+    usb_cfg_len = usb_desc_hid_keyboard_config(&cfg[0], 0); usb_hid_report = &hid_kbd_report[0]; usb_hid_report_len = 63;
+    usb_bus_reset(); show("hid cfg ", usb_cfg_len); ctl_nodata(0x00, 9, 1, 0); show("hid state ", usb_state);
+    show("report desc ", ctl_in(0x81, 6, 0x2200, 0, 255)); hexbytes(&rx[0], 8);
+    in_pending[1] = 0; show("press A ", hid_press('A') ? 1 : 0); hexbytes(&in_data[64], 8); show("busy ", hid_press('b') ? 1 : 0);
+    in_pending[1] = 0; usb_in_complete(0x81); show("release ", hid_release() ? 1 : 0); hexbytes(&in_data[64], 8); in_pending[1] = 0; usb_in_complete(0x81);
+    show("press 7 ", hid_press('7') ? 1 : 0); hexbytes(&in_data[64], 8); in_pending[1] = 0; usb_in_complete(0x81);
+    show("no key ", hid_press('~') ? 1 : 0); show("key of ! ", hid_ascii_to_key('!'));
+    show("idle ", ctl_nodata(0x21, 0x0A, 0x0500, 0)); show("idle val ", hid_idle);
+    show("getidle ", ctl_in(0xA1, 2, 0, 0, 1)); show("idle ", rx[0]);
+    show("proto ", ctl_in(0xA1, 3, 0, 0, 1)); show("p ", rx[0]);
+    show("setproto ", ctl_nodata(0x21, 0x0B, 0, 0)); show("p ", hid_protocol);
+    var led: u8[1]; led[0] = 2; show("setreport ", ctl_out(0x21, 9, 0x0200, 0, &led[0], 1));
+    show("getreport ", ctl_in(0xA1, 1, 0x0100, 0, 8)); hexbytes(&rx[0], 8);
+    return 0;
+}

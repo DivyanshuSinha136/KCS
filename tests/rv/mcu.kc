@@ -1,0 +1,45 @@
+// RISC-V test: output through the QEMU-virt UART, checked against tests/rv/mcu.expected on rv32 and rv64
+#define UART 0x10000000
+fn putc(c: int) { *(UART as *u8) = c as u8; }
+fn puts(s: string) { var i = 0; while (s[i] != 0) { putc(s[i]); i++; } }
+fn putn(n: int) { if (n < 0) { putc('-'); n = 0 - n; } if (n >= 10) { putn(n / 10); } putc('0' + n % 10); }
+fn putx(n: usize) { var i = 28; while (i >= 0) { let d = (n >> i) & 15; putc(d < 10 ? '0' + d : 'a' + d - 10); i -= 4; } }
+fn nl() { putc('\n'); }
+
+struct P { x: int, y: int, tag: u8 }
+var counter: int = 7;
+var table: int[4] = [10, 20, 30, 40];
+var msg: string = "from data";
+var bss_arr: int[300];
+var ticks: int;
+var pt: *int = &counter;
+
+fn many(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int { return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i; }
+fn mk(x: int, y: int) -> P { return P { x: x, y: y, tag: 'k' }; }
+fn add(a: int, b: int) -> int { return a + b; }
+fn mul(a: int, b: int) -> int { return a * b; }
+fn big() -> int { var a: int[3000]; for (i in 0..3000) { a[i] = i; } var s = 0; for (i in 0..3000) { s += a[i]; } return s; }
+fn sw(n: int) -> int { switch (n) { case 1: return 11; case 2: return 22; case 7: return 77; default: return -1; } return 0; }
+fn isr_timer() { ticks++; }
+
+fn main() -> int {
+    puts("rv test\n");
+    putn(many(1,2,3,4,5,6,7,8,9)); nl();
+    let p = mk(3, 4); putn(p.x * 10 + p.y); putc(p.tag as int); nl();
+    putn(counter); putc(' '); putn(table[2]); putc(' '); puts(msg); putc(' '); putn(*pt); nl();
+    bss_arr[299] = 5; putn(bss_arr[299] + bss_arr[0]); nl();
+    var f: fn(int, int) -> int = add; putn(f(3, 4)); f = mul; putn(f(3, 4)); nl();
+    putn(big()); nl();
+    putn(sw(1) + sw(2) + sw(7) + sw(9)); nl();
+    let u: usize = 0xFFFFFFF0; let v: usize = 16;
+    putn(u > v ? 1 : 0); putn(u / v == 0x0FFFFFFF ? 1 : 0); putx(u >> 4); putc(' '); putx(0xDEADBEEF); nl();
+    let neg = -17; putn(neg >> 2); putc(' '); putn(neg / 5); putc(' '); putn(neg % 5); putc(' '); putn((neg as usize) >> 28); nl();
+    var h = 0; for (i in 0..100) { h = h * 31 + i; h = h ^ (h >> 3); } putn(h & 0xFFFF); nl();
+    putn(1 << 20); putc(' '); putn(0x12345 * 0x1000 / 0x1000); nl();
+    putn(sizeof(P)); putc(' '); putn(sizeof(int)); putc(' '); putn(sizeof(*int)); nl();
+    putn(csr_read(0xF14)); nl();
+    csr_write(0x305, fnaddr(isr_timer) as int); irq_enable();
+    var spin = 0; while (ticks < 3 && spin < 100000) { spin++; }
+    irq_disable(); putn(ticks >= 3 ? 1 : 0); nl();
+    return 0;
+}

@@ -1,0 +1,3 @@
+// explicit import of the runtime, and -ffreestanding programs that supply their own output
+import "builtins.kc";
+fn main() -> int { println(f"{6 * 7}"); return len("abcd"); }

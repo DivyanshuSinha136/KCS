@@ -1,0 +1,30 @@
+import "can.kc";
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    var t: CanTiming;
+    show("t1 ", can_bit_timing(8000000, 500000, 875, 64, &t) ? 1 : 0); show("brp ", t.brp); show("prop ", t.prop); show("ph1 ", t.ph1); show("ph2 ", t.ph2); show("sjw ", t.sjw); show("sp ", t.sample_permille);
+    show("t2 ", can_bit_timing(8000000, 123456, 875, 64, &t) ? 1 : 0);
+    var f: CanFrame; can_frame_std(&f, 0x123, 4); f.data[0] = 0xDE; f.data[1] = 0xAD; f.data[2] = 0xBE; f.data[3] = 0xEF;
+    show("crc ", can_frame_crc15(&f)); show("wire ", can_frame_wire_bits(&f)); show("load ", can_bus_load_percent(&f, 1000, 500000));
+    var g: CanFrame; can_frame_ext(&g, 0x1FFFFFFF, 8); for (i in 0..8) { g.data[i] = 0xFF; }
+    show("crcg ", can_frame_crc15(&g)); show("wireg ", can_frame_wire_bits(&g));
+    show("match ", (can_filter_match(0x123, 0x120, 0x7F0) ? 1 : 0) + (can_filter_match(0x133, 0x120, 0x7F0) ? 10 : 0));
+    let id = j1939_id(6, 0xFEF1, 0x17); show("j1939 ", id); show("pgn ", j1939_pgn(id)); show("sa ", j1939_sa(id)); show("prio ", j1939_prio(id));
+    let id2 = j1939_id(3, 0xEA00 | 0x25, 0x01); show("pdu1 pgn ", j1939_pgn(id2)); show("da ", j1939_da(id2));
+    var b: SpiBus; spi_init(&b, 2, 3, 4, 6, 0, 1);
+    show("init ", mcp_init(&b, 16000000, 500000) ? 1 : 0);
+    show("cnf1 ", mcp_read_reg(&b, MCP_CNF1)); show("cnf2 ", mcp_read_reg(&b, MCP_CNF2)); show("cnf3 ", mcp_read_reg(&b, MCP_CNF3));
+    show("loopback ", mcp_set_mode(&b, MCP_MODE_LOOPBACK) ? 1 : 0);
+    show("sent ", mcp_send(&b, &f)); var r: CanFrame;
+    show("got ", mcp_receive(&b, &r) ? 1 : 0); show("equal ", can_frame_equal(&f, &r) ? 1 : 0); show("again ", mcp_receive(&b, &r) ? 1 : 0);
+    show("sent ", mcp_send(&b, &g)); show("got ", mcp_receive(&b, &r) ? 1 : 0); show("equal ", can_frame_equal(&g, &r) ? 1 : 0); show("id ", r.id);
+    var rr: CanFrame; can_frame_std(&rr, 0x7FF, 2); rr.flags = CAN_FLAG_RTR;
+    mcp_send(&b, &rr); mcp_receive(&b, &r); show("rtr ", can_frame_is_rtr(&r) ? 1 : 0); show("rtr id ", r.id); show("rtr eq ", can_frame_equal(&rr, &r) ? 1 : 0);
+    show("cfg ", mcp_set_mode(&b, MCP_MODE_CONFIG) ? 1 : 0); mcp_set_mask(&b, 0, 0x7F0, false); mcp_set_filter(&b, 0, 0x120, false);
+    show("mask ", mcp_read_reg(&b, 0x20)); show("flt ", mcp_read_reg(&b, 0x00));
+    show("tec ", mcp_tx_errors(&b)); show("eflg ", mcp_error_flags(&b));
+    return 0;
+}

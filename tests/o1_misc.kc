@@ -1,0 +1,25 @@
+// -O1 regressions: u64 compare after constant folding, test-imm on high registers, let-constants, hoisted CSE
+var gu0: u64 = 5;
+var ga: int[64];
+fn ucmp(c: u64) -> int { return ((255 << 62) < ((c != c) ? gu0 : 65536)) as int; }
+fn lowbit(n: int) -> int {
+    var c = 0; var a = n; var b = n + 1; var d = n + 2; var e = n + 3; var f = n + 4;
+    while (a > 1) { if ((a & 1) == 0) { a = a / 2; } else { a = 3 * a + 1; } c++; }
+    return c + b + d + e + f;
+}
+fn mat() -> int {
+    let n = 8;
+    for (i in 0..n) { for (j in 0..n) { ga[i * n + j] = i * n + j; } }
+    var s = 0;
+    for (i in 0..n) { for (j in 0..n) { s += ga[i * n + j] * (i * n + j); } }
+    return s;
+}
+fn main() -> int {
+    if (ucmp(1) != 0) { return 1; }
+    if (lowbit(27) != 111 + 28 + 29 + 30 + 31) { return 2; }
+    if (mat() != 85344) { return 3; }
+    var h = 0;
+    for (i in 1..200) { h = h * 31 + (-i) / 2 + (i / 2) + lowbit(i); }
+    println(h);
+    return 0;
+}

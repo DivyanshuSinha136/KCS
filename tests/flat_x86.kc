@@ -1,0 +1,28 @@
+// flat x86-64 image test: runs under tests/flat_emu.py (serial port 0x3F8, exit port 0xF4)
+struct P { x: int, y: int }
+var table: int[8] = [1, 2, 3, 5, 8, 13, 21, 34];
+var counter: int;
+var greeting: *u8 = "done\n";
+fn put(c: int) { outb(0x3F8, c); }
+fn putnum(n0: int) {
+    var n = n0;
+    var buf: u8[24];
+    var i = 0;
+    if (n == 0) { put('0'); return; }
+    while (n > 0) { buf[i] = (n % 10 + '0') as u8; n = n / 10; i++; }
+    while (i > 0) { i--; put(buf[i]); }
+}
+fn fib(n: int) -> int { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+fn sum(a: *int, n: int) -> int { var s = 0; for (i in 0..n) { s += a[i]; } return s; }
+fn dist(p: P) -> int { return p.x * p.x + p.y * p.y; }
+fn kmain() {
+    putnum(fib(15)); put('\n');
+    putnum(sum(&table[0], 8)); put('\n');
+    var p = P { x: 3, y: 4 };
+    putnum(dist(p)); put('\n');
+    for (i in 0..100) { counter += i; }
+    putnum(counter); put('\n');
+    for (ch in greeting) { put(ch); }
+    outb(0xF4, 0);
+    while (true) { hlt(); }
+}

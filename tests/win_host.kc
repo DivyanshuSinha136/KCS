@@ -1,0 +1,20 @@
+// win_host.kc -- the Windows host layer: msvcrt/kernel32 return 32-bit values in eax, KingCobra's int is 64 bits, so a
+// failing _open() (-1) arrives as 4294967295 unless the program sign-extends it.  This was why `kcs init` / `kcs new`
+// claimed that everything already existed.  Exit status 0 = all checks passed.  Run with --target=windows.
+extern fn _open(path: *u8, flags: int, mode: int) -> int from "msvcrt.dll";
+extern fn GetFileAttributesA(path: *u8) -> int from "kernel32.dll";
+
+fn sx32(v: int) -> int {
+    let w = v & 0xFFFFFFFF;
+    if (w >= 0x80000000) { return w - 0x100000000; }
+    return w;
+}
+
+fn main() -> int {
+    let fd = sx32(_open("no/such/file.kc", 0x8000, 0));
+    if (fd >= 0) { return 1; }                                                  // a missing file must read as negative
+    if ((GetFileAttributesA("no/such/file.kc") & 0xFFFFFFFF) != 0xFFFFFFFF) { return 2; }   // INVALID_FILE_ATTRIBUTES
+    let a = GetFileAttributesA(".") & 0xFFFFFFFF;
+    if (a == 0xFFFFFFFF || (a & 0x10) == 0) { return 3; }                       // the current directory is a directory
+    return 0;
+}

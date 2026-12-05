@@ -1,0 +1,51 @@
+// -O1 vector loops for every trip count around the vector/unroll widths (SSE2: 2/4 lanes x2, AVX2: 4/8 lanes x4)
+var a64: int[200];
+var b64: int[200];
+var c64: int[200];
+var a32: i32[200];
+var b32: i32[200];
+var c32: i32[200];
+var u32a: u32[200];
+var u32b: u32[200];
+var ad: double[200];
+var bd: double[200];
+var cd: double[200];
+
+fn fill() {
+    for (i in 0..200) {
+        a64[i] = i * 3 - 100; b64[i] = i * i - 7; c64[i] = 0;
+        a32[i] = (i * 5 - 300) as i32; b32[i] = (i * 11 + 1) as i32; c32[i] = 0;
+        u32a[i] = (i * 40000) as u32; u32b[i] = (i * 70001) as u32;
+        ad[i] = (i as double) * 0.5; bd[i] = (i as double) - 20.0; cd[i] = 0.0;
+    }
+}
+
+fn k64(lo: int, hi: int) { for (i in lo..hi) { c64[i] = a64[i] + b64[i] - 5; } }
+fn k64x(lo: int, hi: int) { for (i in lo..hi) { c64[i] = (a64[i] ^ b64[i]) | (a64[i] & 255); } }
+fn k32(lo: int, hi: int) { for (i in lo..hi) { c32[i] = a32[i] + b32[i] - 9; } }
+fn ku(lo: int, hi: int) { for (i in lo..hi) { u32a[i] = u32a[i] ^ u32b[i]; } }
+fn kd(lo: int, hi: int) { for (i in lo..hi) { cd[i] = ad[i] * 2.0 + bd[i]; } }
+fn kdn(lo: int, hi: int) { for (i in lo..hi) { cd[i] = ad[i] - bd[i] * 0.5; } }
+fn kself(lo: int, hi: int) { for (i in lo..hi) { a64[i] = a64[i] + 1; } }
+fn r64(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s += a64[i] + b64[i]; } return s; }
+fn r64x(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s ^= a64[i] * 0 + b64[i]; } return s; }
+fn r32(lo: int, hi: int) -> int { var s = 0; for (i in lo..hi) { s += a32[i] + b32[i]; } return s; }
+
+fn mix(h: int, v: int) -> int { return h * 1000003 + v; }
+
+fn main() -> int {
+    fill();
+    var h = 0;
+    for (lo in 0..3) {
+        for (n in 0..70) {
+            let hi = lo + n;
+            k64(lo, hi); k64x(lo, hi); k32(lo, hi); ku(lo, hi); kd(lo, hi); kself(lo, hi);
+            for (i in 0..200) { h = mix(h, c64[i]); h = mix(h, c32[i] as int); h = mix(h, u32a[i] as int); h = mix(h, (cd[i] * 4.0) as int); h = mix(h, a64[i]); }
+            kdn(lo, hi);
+            for (i in 0..200) { h = mix(h, (cd[i] * 4.0) as int); }
+            h = mix(h, r64(lo, hi)); h = mix(h, r64x(lo, hi)); h = mix(h, r32(lo, hi));
+        }
+    }
+    println(h);
+    return 0;
+}

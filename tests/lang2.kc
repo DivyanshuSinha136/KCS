@@ -1,0 +1,34 @@
+// ??, unsafe blocks, function-local static variables, for (x in array / string), comma lists in for headers.
+// Returns 0 when everything is right; every failed check sets one bit.
+fn counter() -> int { static n = 0; n++; return n; }
+fn other() -> int { static n = 100; n += 10; return n; }
+fn main() -> int {
+    var bad = 0;
+    var p: *u8 = null;
+    let q = p ?? "xy";
+    var r: *u8 = "ab";
+    let s = r ?? "xy";
+    if (q[1] != 'y' || s[1] != 'b') { bad |= 1; }
+    unsafe { if (counter() != 1) { bad |= 2; } }
+    counter();
+    if (counter() != 3 || other() != 110 || other() != 120) { bad |= 4; }
+    var a: int[4] = [5, 6, 7, 8];
+    var sum = 0; var isum = 0;
+    for (x in a) { sum += x; }
+    for (i, x in a) { isum += i * x; }
+    if (sum != 26 || isum != 44) { bad |= 8; }
+    var cs = 0;
+    for (ch in "abc") { cs += ch; }
+    var upto = 0;
+    for (i, ch in "hello") { if (ch == 'l') { break; } upto = i + 1; }
+    if (cs != 294 || upto != 2) { bad |= 16; }
+    var n = 0;
+    for (var i = 0, j = 10; i < j; i++, j--) { n++; }
+    var k = 0; var m = 0;
+    for (k = 0, m = 100; k < 3; k++, m++) { }
+    if (n != 5 || m != 103) { bad |= 32; }
+    var hits = 0;
+    outer: for (x in a) { for (y in a) { if (y == 7) { continue outer; } hits++; } }
+    if (hits != 8) { bad |= 64; }
+    return bad;
+}

@@ -1,0 +1,23 @@
+import "uart.kc";
+fn show(label: string, v: int) { puts(label); print_int(v); putc('\n'); }
+fn main() -> int {
+#ifdef __AARCH64__
+    mcu_uart = 0x09000000;
+#endif
+    show("div ", uart_divisor(1843200, 115200)); show("err ", uart_baud_error_permille(3686400, 115200));
+    show("pl011 ", pl011_ibrd(48000000, 115200) * 100 + pl011_fbrd(48000000, 115200));
+    var u: Uart16550; u16550_init(&u, 0x10000000, 0, 3686400, 115200);
+    u16550_loopback(&u, true);
+    u16550_puts(&u, "loop!\n");
+    var line: u8[16]; var n = 0; var c = u16550_getc(&u);
+    while (c >= 0) { line[n] = c as u8; n++; c = u16550_getc(&u); }
+    line[n] = 0; let empty = u16550_getc(&u);
+    var r: Ring; ring_init(&r); var dropped = 0;
+    u16550_puts(&u, "abc"); let stored = u16550_isr(&u, &r, &dropped); let cnt = ring_count(&r);
+    u16550_putc(&u, 'x'); let w = u16550_getc_wait(&u, 10);
+    u16550_loopback(&u, false);
+    show("got ", n); puts(&line[0]); show("empty ", empty); show("isr ", stored); show("ring ", cnt); show("wait ", w);
+    u16550_set_format(&u, 8, UART_PARITY_EVEN, false); u16550_irq_rx_enable(&u); u16550_irq_disable(&u);
+    u16550_puts(&u, "ok\n"); u16550_flush(&u);
+    return 0;
+}

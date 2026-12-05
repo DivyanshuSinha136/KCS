@@ -1,0 +1,28 @@
+var trace: int;
+fn boom(n: int) -> int { if (n > 2) { throw n * 10; } return n; }
+fn mid(n: int) -> int { let r = boom(n); trace = trace * 10 + 5; return r + 1; }     // the 5 is skipped when boom throws
+fn nested() -> int {
+    var r = 0;
+    try {
+        try { r += mid(9); } catch (inner) { r += inner; throw inner + 1; }
+        r += 1000;
+    } catch (outer) { r += outer * 2; }
+    return r;                                  // 90 + 91*2 = 272
+}
+fn early(n: int) -> int { try { if (n > 0) { return 7; } } catch (e) { return -1; } return 3; }
+fn loop_try() -> int {
+    var s = 0;
+    for (i in 0..5) {
+        try { if (i == 3) { break; } if (i == 1) { continue; } s += boom(i); } catch (e) { s += 1000; }
+    }
+    try { s += 1; throw 5; } catch (e) { s += e; }
+    return s;                                  // i0:0, i1 skip, i2:2, i3 break -> 2; +1 +5 = 8
+}
+fn main() -> int {
+    var a = 0;
+    try { a = mid(1); a += mid(5); } catch (e) { a += e; }      // 2 then throws 50 -> 52
+    let n = nested();
+    // handler stack must be balanced after all that: a throw with no try would exit 70
+    try { throw 1; } catch (z) { a += z; }
+    return (a + n + early(1) + early(0) + loop_try() + trace) % 256;
+}

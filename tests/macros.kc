@@ -1,0 +1,22 @@
+// function-like macros: parameters, nesting, stringify, paste, variadics, line continuation
+#define SQ(x) ((x) * (x))
+#define ADD(a, b) \
+    ((a) + (b))
+#define STR(x) #x
+#define CAT(a, b) a##b
+#define CALL(f, ...) f(__VA_ARGS__)
+#define ZERO() 0
+#define MAXOF(a, b) ((a) > (b) ? (a) : (b))
+#undef ZERO
+#define ZERO() 5
+fn sum3(a: int, b: int, c: int) -> int { return a + b + c; }
+fn main() -> int {
+    var CAT(my, var) = SQ(3) + ADD(SQ(2), 1);     // 9 + 5 = 14
+    let s = STR(a "q" b);
+    var r = myvar + CALL(sum3, 1, 2, 3) + ZERO() + MAXOF(4, 9);    // 14 + 6 + 5 + 9 = 34
+    if (s[0] == 'a' && s[2] == '"') { r = r + 100; }
+    #ifdef SQ
+    r = r + 1;
+    #endif
+    return r;   // 135
+}

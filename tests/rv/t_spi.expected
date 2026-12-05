@@ -1,0 +1,7 @@
+mode 0 id ef4015 bad 0 crc 2faea081
+mode 1 id ef4015 bad 0 crc 2faea081
+mode 2 id ef4015 bad 0 crc 2faea081
+mode 3 id ef4015 bad 0 crc 2faea081
+erased 255
+status 0
+after chip erase 255

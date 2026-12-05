@@ -1,0 +1,5 @@
+fn pr(v: int) { var t: u8[24]; var i = 22; var neg = false; var u = v; if (v < 0) { neg = true; u = 0 - v; } if (u == 0) { t[i] = '0'; i--; } while (u > 0) { t[i] = (u % 10 + '0') as u8; u = u / 10; i--; } if (neg) { t[i] = '-'; i--; } t[23] = '\n'; syscall(1, 1, &t[i + 1], 23 - i); }
+fn fib(n: int) -> int { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+fn fact(n: int) -> int { var r = 1; var i = 2; while (i <= n) { r *= i; i++; } return r; }
+fn gcd(a: int, b: int) -> int { if (b == 0) { return a; } return gcd(b, a % b); }
+fn main() -> int { pr(fib(20)); pr(fact(10)); pr(gcd(1071, 462)); var k = 7; pr(fib(k)); return 0; }

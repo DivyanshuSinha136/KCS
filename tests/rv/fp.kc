@@ -1,0 +1,20 @@
+fn putc(c: int) { *(0x10000000 as *u8) = c as u8; }
+fn putn(n: int) { if (n < 0) { putc('-'); n = 0 - n; } if (n >= 10) { putn(n / 10); } putc('0' + n % 10); }
+fn nl() { putc('\n'); }
+var g: float = 2.5;
+fn hyp2(a: float, b: float) -> float { return a * a + b * b; }
+fn sq(x: float) -> float { return fsqrt(x); }
+fn main() -> int {
+    let a: float = 1.5; let b = 2.25;
+    putn(((a + b) * 100.0) as int); nl();                       // 375
+    putn(hyp2(3.0, 4.0) as int); nl();                      // 25
+    putn(sq(144.0) as int); nl();                           // 12
+    putn((a < b ? 1 : 0) + (a > b ? 10 : 0) + (a == 1.5 ? 100 : 0) + (a != b ? 1000 : 0)); nl();   // 1101
+    putn((g * 4.0) as int); nl();                             // 10
+    let i = 7; let f = i / 2.0; putn((f * 10.0) as int); nl();  // 35
+    putn((-a * 10.0) as int); nl();                             // -15
+    putn((fabs(-3.5) * 2.0) as int); nl();                      // 7
+    var arr: float[3] = [1.5, 2.5, 3.5]; var s: float = 0.0; for (x in arr) { s += x; } putn(s as int); nl();   // 7
+    let h: f32 = 2.5; putn((h * 2.0) as int); nl();           // 5
+    return 0;
+}

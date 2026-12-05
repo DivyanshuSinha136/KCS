@@ -1,0 +1,22 @@
+// goto and labels, labeled break / continue, goto out of nested loops
+fn main() -> int {
+    var n = 0;
+    var i = 0;
+again:
+    i++;
+    if (i < 5) { goto again; }
+    n = i * 10;                                   // 50
+    outer: for (var a = 0; a < 10; a++) {
+        for (var b = 0; b < 10; b++) {
+            if (b == 3) { continue outer; }
+            if (a == 4) { break outer; }
+            n++;                                  // 4 rounds of 3 = 12
+        }
+    }
+    var w = 0;
+    loop2: while (true) { while (true) { w++; if (w > 6) { break loop2; } } }
+    n = n + w;                                    // 7
+    for (var k = 0; k < 100; k++) { if (k == 7) { goto done; } n = n + 10; }
+done:
+    return n;                                     // 50 + 12 + 7 + 70 = 139
+}

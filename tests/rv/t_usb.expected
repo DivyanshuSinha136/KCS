@@ -1,0 +1,81 @@
+opened 2
+cfg len 75
+dev8 801
+12 01 00 02 02 00 00 40
+dev64 1801
+vid 4617
+pid 1
+cfg9 901
+total 75
+cfg255 7502
+walk 20301
+str0 401
+04 03 09 04
+str2 1801
+12 03 43 00 44 00 43 00 20 00 74 00 65 00 73 00 74 00
+str9 -1
+qualifier -1
+zlp 1802
+hw before status 0
+hw after status 5
+addr 0
+hw 5
+state 1
+getcfg 101
+cfg val 0
+setcfg 0
+state 2
+opened 5
+out armed 1
+getcfg 101
+cfg val 1
+setcfg 2 -1
+halt 0
+status 201
+bit 1
+unhalt 0
+status 201
+bit 0
+bad -1
+dtr 0
+dtr/rts 11
+setlc 0
+baud 9600
+parity 2
+getlc 701
+80 25 00 00 00 02 08
+setlc short -1
+avail 5
+hello
+rearmed 1
+write 4
+pending 1
+len 4
+busy write 0
+write128 128
+packets 3128
+connected 1
+hid cfg 34
+hid state 2
+report desc 6301
+05 01 09 06 a1 01 05 07
+press A 1
+02 00 04 00 00 00 00 00
+busy 0
+release 1
+00 00 00 00 00 00 00 00
+press 7 1
+00 00 24 00 00 00 00 00
+no key 0
+key of ! 286
+idle 0
+idle val 5
+getidle 101
+idle 5
+proto 101
+p 1
+setproto 0
+p 0
+setreport 0
+getreport 801
+00 00 24 00 00 00 00 00

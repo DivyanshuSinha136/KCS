@@ -1,0 +1,6 @@
+fn pr(v: int) { var t: u8[24]; var i = 22; var neg = false; var u = v; if (v < 0) { neg = true; u = 0 - v; } if (u == 0) { t[i] = '0'; i--; } while (u > 0) { t[i] = (u % 10 + '0') as u8; u = u / 10; i--; } if (neg) { t[i] = '-'; i--; } t[23] = '\n'; syscall(1, 1, &t[i + 1], 23 - i); }
+var total: int; var cnt: int; var gd: double; var arr: int[64];
+fn acc(n: int) { for (i in 0..n) { total += i * 3; cnt++; gd = gd + 0.5; } }
+fn nest(n: int) { for (i in 0..n) { for (j in 0..n) { total += i ^ j; } } }
+fn ptr(p: *int, n: int) { for (i in 0..n) { total += i; p[i] = total; } }
+fn main() -> int { acc(10); pr(total); pr(cnt); pr((gd * 10.0) as int); nest(5); pr(total); ptr(&arr[0], 8); pr(arr[7]); pr(total); acc(0); pr(total); return 0; }

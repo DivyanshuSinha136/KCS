@@ -1,0 +1,3 @@
+var screen: *u16 = 0xB8000 as *u16;
+var msg: *u8 = "KCS";
+fn kmain() { var i = 0; while (msg[i] != 0) { screen[i] = (msg[i] as u16) | 0x0F00; i++; } outb(0x3F8, 'K'); while (true) { hlt(); } }

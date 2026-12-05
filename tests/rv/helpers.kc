@@ -1,0 +1,44 @@
+// lib/rv.kc + lib/mcu.kc helpers on riscv32 and riscv64 (run in tests/rv/rvemu.py with its CLINT timer)
+import "rv.kc";
+
+var fired: int;
+var last_cause: int;
+var ring: Ring;
+var lock: int;
+
+fn trap_handler() {
+    let c = trap_cause();
+    last_cause = c;
+    if (trap_is_interrupt(c) && trap_code(c) == 7) {
+        fired++;
+        if (fired < 3) { timer_after(300); } else { timer_stop(); }
+    }
+}
+
+fn main() -> int {
+    putln("helpers");
+    let msg = "123456789";
+    print_hex_pad(crc32(msg, 9), 8); putc(' '); print_hex_pad(crc16_ccitt(msg, 9), 4); putc(' '); print_int(checksum8(msg, 9)); putc('\n');
+    print_int_pad(42, 6); putc('|'); print_int_pad(-7, 4); putc('|'); print_hex_pad(0x2A, 8); putc('|'); print_bin(0xA5, 8); putc('\n');
+    var buf: u8[16]; mem_set(&buf[0], 'x', 15); buf[15] = 0; mem_copy(&buf[0], "hello", 5);
+    puts(&buf[0]); putc(' '); print_int(str_len(&buf[0])); putc(' '); print_int(str_cmp("abc", "abd")); print_int(str_eq("a", "a") ? 1 : 0);
+    putc(' '); print_int(str_to_int("-1234xyz") + str_to_int("+66")); putc(' '); print_int(mem_cmp("ab", "ab", 2)); putc('\n');
+    print_hex_pad(bits_get(0xABCD, 11, 4), 2); putc(' '); print_hex_pad(bits_set(0, 7, 4, 0xF), 2); putc(' '); print_int(popcount(0xF0F0));
+    putc(' '); print_hex_pad(rotl32(0x80000001, 4), 8); putc(' '); print_hex_pad(bswap32(0x11223344), 8); putc(' '); print_int(align_up(13, 8)); putc(' ');
+    print_int(clamp_int(99, 0, 50)); putc('\n');
+    ring_init(&ring); for (i in 0..5) { ring_push(&ring, 'a' + i); } var out = 0; var b = ring_pop(&ring);
+    while (b >= 0) { putc(b); out++; b = ring_pop(&ring); } putc(' '); print_int(out); putc(' '); print_int(ring_pop(&ring)); putc('\n');
+    let a = fx_from_int(3) + FX_ONE / 2; let k = fx_mul(a, fx_from_int(2)) ; print_fx(a, 3); putc(' '); print_fx(k, 2); putc(' ');
+    print_fx(fx_div(fx_from_int(10), fx_from_int(4)), 2); putc(' '); print_fx(fx_mul(0 - a, fx_from_int(2)), 1); putc(' '); print_int(fx_to_int(k)); putc('\n');
+#ifdef __RISCV_ATOMIC__
+    spin_lock(&lock); print_int(lock); spin_unlock(&lock); print_int(lock); print_int(spin_trylock(&lock) ? 1 : 0); print_int(spin_trylock(&lock) ? 1 : 0); putc('\n');
+#endif
+    let t0 = ticks(); delay_ticks(100); print_int(ticks_since(t0) >= 100 ? 1 : 0); putc('\n');
+    let st = irq_save(); print_int(st); irq_restore(st);
+    irq_disable();
+    timer_irq_start(300);
+    var spin = 0; while (fired < 3 && spin < 100000) { spin++; }
+    irq_disable();
+    print_int(fired); putc(' '); print_int(trap_code(last_cause)); putc(' '); print_int(hart_id()); putc('\n');
+    return 0;
+}

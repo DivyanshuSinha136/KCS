@@ -1,0 +1,32 @@
+enum Color { Red, Green, Blue }
+var log: int;
+fn note(v: int) { log = log * 10 + v; }
+fn scoped() -> int {
+    var r = 0;
+    {
+        defer note(1);
+        defer { note(2); note(3); }
+        r = 5;
+    }
+    note(9);
+    return r;
+}
+fn early(n: int) -> int {
+    defer note(7);
+    if (n > 0) { defer note(8); return n * 2; }
+    return 0;
+}
+fn loops() -> int {
+    var s = 0;
+    for (i in 0..4) { defer s += 100; if (i == 1) { continue; } if (i == 3) { break; } s += i; }
+    return s;
+}
+fn name(c: int) -> int { return match (c) { Color.Red => 10, Color.Green | Color.Blue => 20, _ => 99 }; }
+fn main() -> int {
+    scoped();                 // log: 2,3 then 1 then 9 -> 23 1 9
+    early(4);                 // 8 then 7
+    let l = loops();          // i0: +0 +100; i1: +100; i2: +2+100; i3: +100 -> 402
+    var out = 0;
+    match (l) { 402 => { out = 1; } 1 => out = 2, _ => out = 3 }
+    return (log % 1000) % 256 + out + name(Color.Green) + name(Color.Red) + name(7) + l / 100;
+}

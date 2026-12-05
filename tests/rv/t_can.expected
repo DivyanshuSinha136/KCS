@@ -1,0 +1,41 @@
+t1 1
+brp 1
+prop 7
+ph1 6
+ph2 2
+sjw 2
+sp 875
+t2 0
+crc 20075
+wire 81
+load 16
+crcg 7017
+wireg 149
+match 1
+j1939 419361047
+pgn 65265
+sa 23
+prio 6
+pdu1 pgn 59904
+da 37
+init 1
+cnf1 64
+cnf2 174
+cnf3 1
+loopback 1
+sent 0
+got 1
+equal 1
+again 0
+sent 0
+got 1
+equal 1
+id 536870911
+rtr 1
+rtr id 2047
+rtr eq 1
+cfg 1
+mask 254
+flt 36
+tec 0
+eflg 0

@@ -1,0 +1,12 @@
+fn pr(v: int) { var t: u8[24]; var i = 22; var neg = false; var u = v; if (v < 0) { neg = true; u = 0 - v; } if (u == 0) { t[i] = '0'; i--; } while (u > 0) { t[i] = (u % 10 + '0') as u8; u = u / 10; i--; } if (neg) { t[i] = '-'; i--; } t[23] = '\n'; syscall(1, 1, &t[i + 1], 23 - i); }
+var G: int[64]; var H: int[64];
+fn shift(d: *int, n: int, k: int) { for (j in 0..n) { d[k + j] = d[j] + 1; } }   // overlapping when k small: scalar
+fn same(d: *int, n: int, k: int) { for (j in 0..n) { d[k + j] = d[k + j] * 0 + d[k + j] + 5; } }
+fn rowadd(n: int, r: int) { for (j in 0..n) { G[r * 8 + j] = G[r * 8 + j] + H[(r + 1) * 8 + j]; } }
+fn main() -> int {
+  for (i in 0..64) { G[i] = i; H[i] = i * 2; }
+  shift(&G[0], 20, 1); pr(G[0] + G[5] + G[20]);
+  shift(&G[0], 20, 30); pr(G[30] + G[49]);
+  same(&G[0], 13, 3); pr(G[3] + G[15] + G[16]);
+  rowadd(8, 2); pr(G[16] + G[23]);
+  return 0; }

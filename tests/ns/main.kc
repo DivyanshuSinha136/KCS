@@ -1,0 +1,9 @@
+import "geom.kc" as g;
+struct Pt { x: int, y: int }              // the program's own Pt does not clash with g.Pt
+fn main() -> int {
+    var a: g.Pt; var b: g.Pt;
+    a.x = 1; a.y = 2; b.x = 4; b.y = 6;
+    let own = Pt { x: 100, y: 200 };
+    return g.dist2(&a, &b) / 10 + g.area(&b) + g.kind() + g.SCALE + g.both(&a) + g.Shape.Line + g.origin_hits + own.x / 100;
+    // 25 + 24 + 2 + 10 + 4 + 1 + 2 + 1 = 69
+}

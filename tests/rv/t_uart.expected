@@ -1,0 +1,10 @@
+div 1
+err 0
+pl011 2603
+got 6
+loop!
+empty -1
+isr 3
+ring 3
+wait 120
+ok

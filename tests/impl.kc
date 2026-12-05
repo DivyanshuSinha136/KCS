@@ -1,0 +1,16 @@
+struct Counter { n: int, step: int }
+impl Counter {
+    fn make(step: int) -> Counter { return Counter { n: 0, step: step }; }
+    fn tick(self) -> int { self.n += self.step; return self.n; }
+    fn total(self, k: int) -> int { var s = 0; for (i in 0..k) { s += self.tick(); } return s; }
+}
+impl int { fn square(self) -> int { return self * self; } fn plus(self, o: int) -> int { return self + o; } }
+fn main() -> int {
+    var c = Counter.make(3);
+    let a = c.tick();            // 3
+    let t = c.total(4);          // 6+9+12+15 = 42
+    let p = &c;
+    let b = p.tick();            // 18
+    let s = 7.square() + a.plus(10);  // 49 + 13
+    return a + t + b + s + c.n;  // 3+42+18+62+18
+}
