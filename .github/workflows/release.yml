@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        with:
+          verify-bootstrap: "true"
+      - name: Refuse to release if the shipped binaries are not reproducible
+        run: |
+          kcs src/main.kc -o "$RUNNER_TEMP/kcs"
+          cmp "$RUNNER_TEMP/kcs" bin/kcs
+          kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
+          cmp "$RUNNER_TEMP/kcs.exe" bin/kcs.exe
+      - name: Checksums
+        run: |
+          mkdir dist
+          cp bin/kcs dist/kcs-linux-x86_64
+          cp bin/kcs.exe dist/kcs-windows-x86_64.exe
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "KingCobra $GITHUB_REF_NAME" --generate-notes
