@@ -13,8 +13,8 @@ compiler that runs on the interpreter; `kcs` compiles the *native core* below, w
 bin\kcs.exe examples\hello_win.kc -o hello.exe     :: then run hello.exe
 bootstrap.bat                                       :: rebuild kcs.exe with itself and check the fixed point
 ```
-The runtime uses `msvcrt.dll` there instead of Linux system calls (the `#ifdef __WINDOWS__` parts of `src/rt.kc`). This `.exe` was run only in a
-miniature PE loader on Linux (it compiled programs byte-identically to the Linux build and rebuilt itself identically); it has not been run on real Windows.
+The runtime uses `msvcrt.dll` there instead of Linux system calls (the `#ifdef __WINDOWS__` parts of `src/rt.kc`). This `.exe` has been tested on real Windows, and also in a
+miniature PE loader on Linux (it compiled programs byte-identically to the Linux build and rebuilt itself identically).
 
 **Linux:**
 ```
@@ -81,13 +81,13 @@ kcs clean | doctor | targets | explain KC0201 | completions bash|zsh|fish | help
   over TLS 1.3 from KTLS (`src/tls/`, vendored; X25519, ChaCha20-Poly1305 / AES-GCM, certificate chains with Ed25519, RSA and ECDSA keys, name check without CN fallback). Names are resolved by `kcs` itself (IPv4 literals, `localhost`,
   `/etc/hosts`, then DNS over UDP to the nameservers of `/etc/resolv.conf`; on Windows `gethostbyname`). Trusted roots: Linux `/etc/ssl/certs/ca-certificates.crt` and the other usual bundles, Windows the `ROOT` certificate store;
   `KCS_CA_FILE` (or `SSL_CERT_FILE`) names a PEM file that replaces them (a private CA). A certificate that is expired, for another name or not trusted is refused with the reason; a redirect from https to http is refused; a body without
-  a length must end with TLS `close_notify`. Every network wait times out after 30 s. Not supported: proxies and IPv6 (set `KCS_USE_CURL=1` to use the `curl` program instead), HTTP authentication, compression.
+  a length must end with TLS `close_notify`. Every network wait times out after 30 s. Tested end to end by installing a package from GitHub (`kcs install https://github.com/DivyanshuSinha136/TarboCharger@1.0.0`). Not supported: proxies and IPv6 (set `KCS_USE_CURL=1` to use the `curl` program instead), HTTP authentication, compression.
 * **Registry (2.5).** A registry is a directory (or a web server, or a git repository served over https) with `index/<name>` files and `names.txt`; point at it with `KCS_REGISTRY` or `[registry] url`. An index line is
   `<version> <git repository> <commit> <package hash>`, `yanked <version>` hides a version from new projects (projects that locked it keep working). `kcs publish [--push] [--registry dir]` checks the package (name, version,
   license, no path dependencies, no `[patch]`, a clean git tree), tags `v<version>`, hashes a fresh checkout of the tag and appends the index line (versions are immutable); a remote registry gets the line printed instead.
   `kcs search [term]`, `kcs yank name@version [--undo]`. The registry's hash is enforced when a package is fetched. Registry files are downloaded by the built-in HTTPS client (below); git packages by the `git` program, started through CreateProcess / fork+execve, never a shell.
 * Linux has all of it. In `kcs.exe` all commands work (processes through CreateProcess, directories through FindFirstFile; `watch` stops a build with TerminateProcess).
-  The 2.4 commands were exercised on Linux; the Windows build compiles and rebuilds itself identically in the PE loader, and `init`, `new`, `build`, `run`, `test`, `clean` and `watch` were exercised there too (tests/harness_exe_win.c emulates the msvcrt/kernel32 calls), but it has not been run on real Windows. On Windows `watch` stops the build with TerminateProcess (no process group) and `kcs run` programs are started with CreateProcess.
+  The 2.4 commands were exercised on Linux; the Windows build compiles and rebuilds itself identically in the PE loader, and `init`, `new`, `build`, `run`, `test`, `clean` and `watch` were exercised there too (tests/harness_exe_win.c emulates the msvcrt/kernel32 calls), and the Windows build has since been tested on real Windows. On Windows `watch` stops the build with TerminateProcess (no process group) and `kcs run` programs are started with CreateProcess.
 
 ## Usage (a GCC-style command line)
 
@@ -271,7 +271,9 @@ Literal conversion was checked against Python's IEEE doubles on 323 literals (su
 The built-ins' float formatting was compared with C's `printf("%g")` on 538 values (subnormals, rounding ties, exponents): 0 differences.
 The `print` formats of `tests/bi_main.kc` were checked by hand against the interpreter's output (`tests/bi_main.expected` is a golden copy of kcs's own output).
 
-**Not run:** on real Windows or wine, on real macOS (static Mach-O executables, including the built-in runtime, run in a unicorn CPU emulator with BSD system calls (`tests/macho_emu.py`); dynamic executables and dylibs are validated structurally only — segments, load commands, bind/rebase/export info — never loaded by dyld, and no code signature is written),
+**Tested on real systems:** Linux x86-64 and Windows x86-64 (the Windows build was also exercised in the loaders above); KTLS was exercised against the real internet by `kcs install https://github.com/DivyanshuSinha136/TarboCharger@1.0.0`.
+
+**Not run:** on wine, on real macOS (static Mach-O executables, including the built-in runtime, run in a unicorn CPU emulator with BSD system calls (`tests/macho_emu.py`); dynamic executables and dylibs are validated structurally only — segments, load commands, bind/rebase/export info — never loaded by dyld, and no code signature is written),
 and the flat binary on QEMU/hardware.
 
 

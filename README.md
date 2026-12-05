@@ -45,7 +45,7 @@ $ ls -l hello
 | 📦 **One file, no toolchain** | No `gcc`, `as`, `ld`, `make` or `libc` needed to *use* it. Copy one binary to a machine and compile. |
 | 🎯 **Nine targets from one binary** | Linux · Windows · macOS · flat x86-64 · RISC-V 32/64 · AArch64, hosted *and* bare metal. Cross-compiling is just `--target=`. |
 | ⚡ **A real optimizer** | `-O1` lowers to a virtual-register IR, allocates registers by linear scan and vectorizes with SSE2/AVX2. On the [benchmarks below](#benchmarks) it is **2.5× faster than LuaJIT** and **2× faster than Node.js** (geometric mean), within **1.3× of Rust**, and beats Rust on four of six kernels. It also compiles fast: **20,000 lines in 63 ms**. |
-| 🧰 **Batteries included** | A cargo-style CLI (`kcs new/build/run/test/watch`), `kcs.toml` projects, a package manager with lock file and registry, and a built-in **HTTPS client** (TLS 1.3, also written in KingCobra). |
+| 🧰 **Batteries included** | A cargo-style CLI (`kcs new/build/run/test/watch`), `kcs.toml` projects, a package manager with lock file and registry, and a built-in **HTTPS client** (TLS 1.3 via **KTLS**, also written in KingCobra, tested by installing a package from GitHub). |
 | 💬 **Diagnostics you can read** | GCC-style errors with a caret, stable error codes (`kcs explain KC0201`), *did you mean…?* suggestions and JSON output for editors. |
 
 <p align="center"><img src="docs/assets/terminal.svg" alt="Animated terminal: kcs new, kcs build --release, run, and a did-you-mean diagnostic" width="900"></p>
@@ -63,7 +63,7 @@ sh tests/run.sh                  # regression suite (~260 checks)
 sudo make install                # kcs, man page, shell completions, standard library
 ```
 
-**Windows** — no WSL, no other tools. `bin\kcs.exe` is KCS compiled for Windows by KCS.
+**Windows** — no WSL, no other tools. `bin\kcs.exe` is KCS compiled for Windows by KCS, and it has been tested on real Windows.
 
 ```bat
 bin\kcs.exe examples\hello_win.kc -o hello.exe
@@ -226,9 +226,9 @@ Bare-metal targets (`riscv32`, `riscv64-elf`, `aarch64-elf`, `flat`) set up the 
 and emit `.bin`, `.hex` or `.elf`. A small MCU helper library (`lib/`) ships register-level drivers written in KingCobra: GPIO/HAL, bit-banged **I²C** and **SPI**
 (with 25-series NOR flash commands), **UART** (16550, PL011, soft UART), **CAN** (frames, bit timing, J1939, MCP2515) and a **USB 2.0 device stack** (CDC-ACM, HID).
 
-> **Verification status.** Linux x86-64 is built, run and regression-tested natively. Everything else was verified in emulators written for this project or in
-> `unicorn`: Windows executables in a miniature PE loader, Mach-O in a CPU emulator, RISC-V and AArch64 in `tests/rv/rvemu.py`. Nothing has been run on real
-> Windows, macOS, QEMU or hardware yet — see [Status](#status-and-honest-limitations).
+> **Verification status.** **Tested on real Linux x86-64 and real Windows x86-64.** Linux is built, run and regression-tested natively, and the Windows build has been run on a real
+> Windows machine. The other targets were verified in emulators written for this project or in `unicorn`: Mach-O in a CPU emulator, RISC-V and AArch64 in `tests/rv/rvemu.py`.
+> Nothing has been run on real macOS, QEMU or embedded hardware yet — see [Status](#status-and-honest-limitations).
 
 ## The `-O1` optimizer
 
@@ -486,8 +486,10 @@ python3 docs/assets/generate.py             # redraws bench.svg and compile.svg 
 
 ## Status and honest limitations
 
-* **Verified natively:** Linux x86-64, including the self-hosting fixed point and the regression suite (`sh tests/run.sh`; `xxd` is needed for one check and `pip install unicorn lief` enables the emulator-based ones).
-* **Verified in emulators only:** Windows `.exe`/`.dll` (miniature PE loader), macOS Mach-O (CPU emulator; dynamic executables and dylibs are validated structurally, never loaded by `dyld`, no code signature),
+* **Tested on real systems:** Linux x86-64 and Windows x86-64. On Linux that includes the self-hosting fixed point and the regression suite (`sh tests/run.sh`; `xxd` is needed for one check and `pip install unicorn lief` enables the emulator-based ones).
+* **KTLS works against the real internet:** installing a package over HTTPS with the built-in client succeeds, e.g. `kcs install https://github.com/DivyanshuSinha136/TarboCharger@1.0.0`
+  (the TarboCharger 1.0.0 KingCobra package), so the TLS 1.3 handshake, certificate-chain checks and download all work end to end.
+* **Verified in emulators only:** macOS Mach-O (CPU emulator; dynamic executables and dylibs are validated structurally, never loaded by `dyld`, no code signature),
   flat x86-64 images (`unicorn`), RISC-V and AArch64 (`tests/rv/rvemu.py`). **Try the AArch64 back end on real hardware or QEMU before you rely on it.**
 * **Optimizer:** `-O1` is x86-64 only; RISC-V and AArch64 use the one-pass generator. `-O2`/`-O3`/`-Os` are aliases for the stock generator.
 * **Not provided:** `-S` (assembly output), linking of `.o`/`.a` inputs, DWARF line information, 128-bit integers and `long double`, ARM Cortex-M (Thumb-2), AVR and Xtensa targets, proxies and IPv6 in the built-in HTTPS client.
