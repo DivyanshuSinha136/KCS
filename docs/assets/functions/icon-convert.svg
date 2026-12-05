@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-labelledby="t d">
+<title id="t">convert icon</title>
+<desc id="d">Animated icon for the convert group of built-in functions.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}@media (prefers-reduced-motion: reduce){*{animation:none!important}}</style>
+<rect x=".5" y=".5" width="95" height="95" rx="22" fill="#161b22" stroke="#30363d"/><rect x=".5" y=".5" width="95" height="95" rx="22" fill="#2dd4bf" opacity=".06"/><path d="M20 38 H68 M60 28 L70 38 L60 48" fill="none" stroke="#2dd4bf" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M76 58 H28 M36 48 L26 58 L36 68" fill="none" stroke="#7ee787" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle r="3.5" fill="#e6edf3"><animateMotion dur="2.4s" repeatCount="indefinite" path="M20 38 H68"/></circle><circle r="3.5" fill="#e6edf3"><animateMotion dur="2.4s" begin="1.2s" repeatCount="indefinite" path="M76 58 H28"/></circle>
+</svg>

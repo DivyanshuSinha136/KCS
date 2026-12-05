@@ -13,6 +13,7 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#the-language">Language</a> ·
   <a href="LANGUAGE.md">Tutorial</a> ·
+  <a href="FUNCTION.md">Functions</a> ·
   <a href="#targets">Targets</a> ·
   <a href="#the--o1-optimizer">Optimizer</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -201,10 +202,10 @@ sum of squares: 385
 | **Abstraction** | `impl` methods, generic functions and structs, namespaces (`import "x.kc" as ns;`), default arguments, `...rest` parameters, closures, slices, destructuring |
 | **Systems** | `syscall`, port I/O, atomics, `fnaddr`/`callp`, `packed struct`, `unsafe {}`, bare-metal interrupts (`isr_*`), raw MMIO via pointers |
 | **Preprocessor** | object- and function-like macros, `#x` stringify, `a ## b` paste, variadic macros, `#if defined()`, `#error` |
-| **Built-ins** | `print`/`printf` (C-exact float formatting), `alloc`/`free` with leak and double-free detection, `qsort`, string and math functions — only what a program calls is emitted |
+| **Built-ins** | `print`/`printf` (C-exact float formatting), `alloc`/`free` with leak and double-free detection, `qsort`, string and math functions — only what a program calls is emitted ([full list](FUNCTION.md)) |
 
 **New to KingCobra?** Start with the illustrated, runnable **[language tutorial → LANGUAGE.md](LANGUAGE.md)** (fourteen chapters, every program verified).
-The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
+Every built-in function, with examples, is in **[FUNCTION.md](FUNCTION.md)**. The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 ## Targets
 
@@ -506,6 +507,7 @@ tests/                      test programs, golden outputs and emulators; run.sh 
 bench/                      benchmarks: data/ (CSVs behind the charts) · kc/ c/ asm/ run.py (five-kernel KCS vs GCC vs asm harness)
 contrib/                    stage0 seed rebuild, shell completions, generators
 LANGUAGE.md                 illustrated language tutorial
+FUNCTION.md                 the built-in functions, with pictures
 docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in the README and tutorial, and their generators)
 man/kcs.1                   manual page
 bootstrap.sh  bootstrap.bat  Makefile

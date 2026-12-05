@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-labelledby="t d">
+<title id="t">Heap lifecycle</title>
+<desc id="d">Blocks move from the free list to live memory and then into a quarantine, where a second free is detected.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}@media (prefers-reduced-motion: reduce){*{animation:none!important}}</style>
+<rect x=".5" y=".5" width="899" height="299" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">alloc · free · is_freed</text>
+<text x="30" y="58" font-size="19" font-weight="700">Zeroed on alloc, quarantined on free, double frees caught</text>
+<rect x="20" y="100" width="160" height="120" rx="14" fill="#161b22" stroke="#8b949e" stroke-opacity=".7"/>
+<text x="100" y="124" text-anchor="middle" font-size="12.5" font-weight="700" style="fill:#8b949e">free list</text>
+<rect x="320" y="100" width="160" height="120" rx="14" fill="#161b22" stroke="#7ee787" stroke-opacity=".7"/>
+<text x="400" y="124" text-anchor="middle" font-size="12.5" font-weight="700" style="fill:#7ee787">live</text>
+<rect x="620" y="100" width="160" height="120" rx="14" fill="#161b22" stroke="#f0b429" stroke-opacity=".7"/>
+<text x="700" y="124" text-anchor="middle" font-size="12.5" font-weight="700" style="fill:#f0b429">quarantine</text>
+<path d="M185 160 H315 M307 154 L315 160 L307 166" fill="none" stroke="#8b949e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="250" y="148" text-anchor="middle" font-size="11.5" class="m" style="fill:#8b949e">alloc(n)</text>
+<path d="M485 160 H615 M607 154 L615 160 L607 166" fill="none" stroke="#8b949e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="550" y="148" text-anchor="middle" font-size="11.5" class="m" style="fill:#8b949e">free(p)</text>
+<path d="M700 228 C700 262 130 262 100 232 M108 240 L100 230 L112 228" fill="none" stroke="#8b949e" stroke-width="1.6" stroke-dasharray="4 4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="400" y="272" text-anchor="middle" font-size="11.5" style="fill:#8b949e">the quarantine holds 4096 blocks (64 on bare metal); the oldest block is then reused</text>
+<rect width="30" height="30" rx="6" fill="#7ee787" opacity="0" stroke="#0d1117"><animate attributeName="opacity" values="0;1;1;1;1;0" keyTimes="0;.04;.35;.5;.92;1" dur="12.0s" begin="0.0s" repeatCount="indefinite"/><animate attributeName="x" values="85;385;385;685;685;685" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="0.0s" repeatCount="indefinite" calcMode="spline" keySplines=".4 0 .2 1;0 0 1 1;.4 0 .2 1;0 0 1 1;0 0 1 1"/><animate attributeName="y" values="150;150;150;150;150;150" dur="12.0s" begin="0.0s" repeatCount="indefinite"/><animate attributeName="fill" values="#7ee787;#7ee787;#7ee787;#f0b429;#f0b429;#f0b429" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="0.0s" repeatCount="indefinite"/></rect>
+<rect width="30" height="30" rx="6" fill="#7ee787" opacity="0" stroke="#0d1117"><animate attributeName="opacity" values="0;1;1;1;1;0" keyTimes="0;.04;.35;.5;.92;1" dur="12.0s" begin="1.6s" repeatCount="indefinite"/><animate attributeName="x" values="85;385;385;685;685;685" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="1.6s" repeatCount="indefinite" calcMode="spline" keySplines=".4 0 .2 1;0 0 1 1;.4 0 .2 1;0 0 1 1;0 0 1 1"/><animate attributeName="y" values="150;150;150;150;150;150" dur="12.0s" begin="1.6s" repeatCount="indefinite"/><animate attributeName="fill" values="#7ee787;#7ee787;#7ee787;#f0b429;#f0b429;#f0b429" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="1.6s" repeatCount="indefinite"/></rect>
+<rect width="30" height="30" rx="6" fill="#7ee787" opacity="0" stroke="#0d1117"><animate attributeName="opacity" values="0;1;1;1;1;0" keyTimes="0;.04;.35;.5;.92;1" dur="12.0s" begin="3.2s" repeatCount="indefinite"/><animate attributeName="x" values="85;385;385;685;685;685" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="3.2s" repeatCount="indefinite" calcMode="spline" keySplines=".4 0 .2 1;0 0 1 1;.4 0 .2 1;0 0 1 1;0 0 1 1"/><animate attributeName="y" values="150;150;150;150;150;150" dur="12.0s" begin="3.2s" repeatCount="indefinite"/><animate attributeName="fill" values="#7ee787;#7ee787;#7ee787;#f0b429;#f0b429;#f0b429" keyTimes="0;.28;.35;.55;.92;1" dur="12.0s" begin="3.2s" repeatCount="indefinite"/></rect>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;.58;.62;.8;.84;1" dur="12.0s" repeatCount="indefinite"/><rect x="630" y="190" width="140" height="22" rx="6" fill="#ff7b72" opacity=".18" stroke="#ff7b72"/><text x="700" y="205" text-anchor="middle" font-size="11" class="m" style="fill:#ff7b72">free(p) again → exit 70</text></g>
+</svg>
