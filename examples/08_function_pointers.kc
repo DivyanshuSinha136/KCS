@@ -1,0 +1,38 @@
+// 08_function_pointers.kc — function pointers, lambdas (no captures), dispatch tables.
+fn add(a: int, b: int) -> int { return a + b; }
+fn sub(a: int, b: int) -> int { return a - b; }
+fn mul(a: int, b: int) -> int { return a * b; }
+
+struct Op { name: *u8, f: fn(int, int) -> int }
+
+fn apply(f: fn(int, int) -> int, a: int, b: int) -> int { return f(a, b); }
+fn twice(f: fn(int) -> int, x: int) -> int { return f(f(x)); }
+
+fn map(p: *int, n: int, f: fn(int) -> int) { for (i in 0..n) { p[i] = f(p[i]); } }
+fn fold(p: *int, n: int, init: int, f: fn(int, int) -> int) -> int {
+    var acc = init;
+    for (i in 0..n) { acc = f(acc, p[i]); }
+    return acc;
+}
+
+fn main() -> int {
+    var ops: Op[3];
+    ops[0] = Op { name: "add", f: add };
+    ops[1] = Op { name: "sub", f: sub };
+    ops[2] = Op { name: "mul", f: mul };
+    for (i in 0..3) { println(ops[i].name, "(12, 5) =", ops[i].f(12, 5)); }
+
+    println("apply:", apply(add, 1, 2), apply(mul, 6, 7));
+    println("twice(x*3+1, 2) =", twice(fn(x: int) -> int { return x * 3 + 1; }, 2));
+
+    var data: int[6] = [1, 2, 3, 4, 5, 6];
+    map(&data[0], 6, fn(x: int) -> int { return x * x; });
+    println("squares:", data);
+    println("sum    :", fold(&data[0], 6, 0, add));
+    println("product:", fold(&data[0], 6, 1, mul));
+
+    var f: fn(int, int) -> int = sub;       // reassignable
+    f = mul;
+    println("f(3, 4) =", f(3, 4));
+    return 0;
+}

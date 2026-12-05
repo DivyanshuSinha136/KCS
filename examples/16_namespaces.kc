@@ -1,0 +1,21 @@
+// 16_namespaces.kc — `import "file" as ns;` keeps names apart (ns.fn, ns.Type, ns.CONST, ns.Enum.Member).
+import "modules/mathx.kc" as m;
+
+struct Point { x: int, y: int }              // our own Point does not clash with m.Point
+
+fn main() -> int {
+    var a: m.Point; var b: m.Point;
+    a.x = 0; a.y = 0;
+    b.x = 6; b.y = 8;
+
+    let own = Point { x: 100, y: 200 };
+    let mid = m.mid(&a, &b);
+
+    println("dist^2     =", m.dist2(&a, &b));
+    println("midpoint   =", mid);
+    println("own point  =", own);
+    let fast: int = m.Mode.Fast;
+    println("m.SCALE    =", m.SCALE, " m.kind() =", m.kind(), " m.Mode.Fast =", fast);
+    println("calls made =", m.calls);
+    return 0;
+}

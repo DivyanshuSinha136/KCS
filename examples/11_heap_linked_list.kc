@@ -1,0 +1,68 @@
+// 11_heap_linked_list.kc — alloc / free / realloc, a singly linked list and a growable int vector.
+struct Node { value: int, next: *Node }
+
+fn push_front(head: *Node, v: int) -> *Node {
+    let n = alloc(sizeof(Node)) as *Node;      // alloc'd memory is zeroed
+    n->value = v;
+    n->next = head;
+    return n;
+}
+
+fn reverse(head: *Node) -> *Node {
+    var prev: *Node = null;
+    var cur = head;
+    while (cur != null) {
+        let nxt = cur->next;
+        cur->next = prev;
+        prev = cur;
+        cur = nxt;
+    }
+    return prev;
+}
+
+fn list_free(head: *Node) {
+    while (head != null) { let nxt = head->next; free(head); head = nxt; }
+}
+
+fn show_list(head: *Node) {          // collect into an array so println can show it on one line
+    var items: int[7];
+    var cur = head; var i = 0;
+    while (cur != null && i < 7) { items[i] = cur->value; cur = cur->next; i++; }
+    println(items);
+}
+
+struct Vec { data: *int, len: int, cap: int }
+
+impl Vec {
+    fn push(self, v: int) {
+        if (self.len == self.cap) {
+            var ncap = self.cap * 2;
+            if (ncap == 0) { ncap = 4; }
+            self.data = realloc(self.data, ncap * sizeof(int)) as *int;
+            self.cap = ncap;
+        }
+        self.data[self.len] = v;
+        self.len++;
+    }
+}
+
+fn main() -> int {
+    var head: *Node = null;
+    for (i in 1..8) { head = push_front(head, i * i); }
+    show_list(head);
+    head = reverse(head);
+    show_list(head);
+    list_free(head);
+
+    var v: Vec;
+    for (i in 0..20) { v.push(i * 3); }
+    println("vec len =", v.len, " cap =", v.cap, " last =", v.data[v.len - 1]);
+    free(v.data);
+
+    let mem = alloc(64) as *u8;
+    memset(mem, 7, 8);
+    println("memset:", mem[0], mem[7], mem[8], " memcmp:", memcmp("abc", "abd", 3) < 0);
+    free(mem);
+    println("aligned:", align_up(13, 8), align_down(13, 8), is_aligned(16, 8));
+    return 0;
+}

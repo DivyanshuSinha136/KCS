@@ -1,0 +1,18 @@
+// 19_bare_metal_kernel.kc — a flat binary for bare metal: VGA text + serial port, no OS.
+//     kcs 19_bare_metal_kernel.kc --target=flat --base 0x10000 --stack 0x90000 --entry kmain -o kernel.bin
+// (Produces a raw image; boot it with your own loader. Not run on hardware or QEMU by the author of KCC.)
+var vga: *u16 = 0xB8000 as *u16;
+var banner: *u8 = "KingCobra bare metal";
+
+fn serial_write(c: int) { outb(0x3F8, c); }
+
+fn kmain() {
+    var i = 0;
+    while (banner[i] != 0) {
+        vga[i] = (banner[i] as u16) | 0x0F00;        // white on black
+        serial_write(banner[i]);
+        i++;
+    }
+    cli();
+    while (true) { hlt(); }
+}

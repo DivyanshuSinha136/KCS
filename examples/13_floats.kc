@@ -1,0 +1,33 @@
+// 13_floats.kc — IEEE doubles (SSE2), exact literals, Newton's method, numerical integration.
+fn newton_sqrt(x: float) -> float {
+    var g = x / 2.0;
+    for (i in 0..30) { g = (g + x / g) / 2.0; }
+    return g;
+}
+
+fn integrate(f: fn(float) -> float, a: float, b: float, n: int) -> float {
+    let h = (b - a) / n;                 // trapezoid rule
+    var s = (f(a) + f(b)) / 2.0;
+    for (i in 1..n) { s += f(a + h * i); }
+    return s * h;
+}
+
+fn pi_leibniz(terms: int) -> float {
+    var s = 0.0; var sign = 1.0;
+    for (k in 0..terms) { s += sign / (2.0 * k + 1.0); sign = 0.0 - sign; }
+    return 4.0 * s;
+}
+
+fn main() -> int {
+    println("newton_sqrt(2)  =", newton_sqrt(2.0), " builtin sqrt =", sqrt(2.0));
+    println("0.1 + 0.2       =", 0.1 + 0.2);
+    println("1/3             =", 1.0 / 3.0, " 1e20 =", 1e20, " 1e-7 =", 1e-7);
+    println("int(3.9) =", int(3.9), " float(7) / 2 =", float(7) / 2.0, " abs(-2.5) =", abs(-2.5));
+    println("integral x^2 over [0,3] ~", integrate(fn(x: float) -> float { return x * x; }, 0.0, 3.0, 1000));
+    println("pi ~", pi_leibniz(200000));
+
+    let nan = 0.0 / 0.0;
+    println("NaN == NaN ?", nan == nan, " NaN != NaN ?", nan != nan);
+    println("min/max/clamp:", min(2.5, 1.5), max(2.5, 1.5), clamp(15, 0, 10));
+    return 0;
+}

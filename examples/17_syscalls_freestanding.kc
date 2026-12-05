@@ -1,0 +1,25 @@
+// 17_syscalls_freestanding.kc — no libc, no runtime: talk to the Linux kernel directly.
+// Build with -ffreestanding so the built-ins are NOT added:
+//     kcs 17_syscalls_freestanding.kc -ffreestanding -o sys && ./sys
+fn strlen(s: *u8) -> int { var n = 0; while (s[n] != 0) { n++; } return n; }
+fn out(s: *u8) { syscall(1, 1, s, strlen(s)); }               // write(1, s, len)
+
+fn print_int(v: int) {
+    var tmp: u8[24]; var i = 22; var u = v;
+    tmp[23] = 0;
+    if (u == 0) { tmp[i] = '0'; i--; }
+    while (u > 0) { tmp[i] = (u % 10 + '0') as u8; u = u / 10; i--; }
+    out(&tmp[i + 1]);
+}
+
+fn main() -> int {
+    out("pid        = "); print_int(syscall(39));  out("\n");     // getpid
+    out("uid        = "); print_int(syscall(102)); out("\n");     // getuid
+    out("rdtsc != 0 = "); print_int(rdtsc() != 0 ? 1 : 0); out("\n");
+    var cell: int = 1;
+    let prev = atomic_xchg(&cell, 5);                              // atomic intrinsic
+    out("atomic_xchg: prev = "); print_int(prev); out(", now = "); print_int(cell); out("\n");
+    out("exiting with status 7\n");
+    syscall(60, 7);                                                // exit(7)
+    return 0;
+}

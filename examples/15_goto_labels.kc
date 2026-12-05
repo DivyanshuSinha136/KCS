@@ -1,0 +1,34 @@
+// 15_goto_labels.kc — goto, labeled break/continue, comma lists in for headers, static locals, ??.
+fn next_id() -> int { static n = 100; n++; return n; }       // function-local static
+
+fn main() -> int {
+    // goto-based retry loop
+    var tries = 0;
+retry:
+    tries++;
+    if (tries < 4) { goto retry; }
+    println("tries =", tries);
+
+    // labeled loops
+    var pairs = 0;
+    outer: for (var a = 0; a < 10; a++) {
+        for (var b = 0; b < 10; b++) {
+            if (b == 3) { continue outer; }
+            if (a == 4) { break outer; }
+            pairs++;
+        }
+    }
+    println("pairs =", pairs);
+
+    // two loop variables
+    for (var i = 0, j = 9; i < j; i++, j--) { println(f"  pair ({i}, {j})"); }
+
+    // static local + null-coalescing
+    next_id(); next_id();
+    println("next_id() =", next_id());
+    var name: *u8 = null;
+    println("name ?? default =", name ?? "anonymous");
+
+    unsafe { println("inside an unsafe block"); }
+    return 0;
+}

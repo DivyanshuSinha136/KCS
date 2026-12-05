@@ -1,0 +1,40 @@
+// 06_generics.kc — generic functions; type arguments are inferred, each instance compiled separately.
+struct Pair { a: int, b: int }
+
+fn max<T>(a: T, b: T) -> T { if (a > b) { return a; } return b; }
+fn min<T>(a: T, b: T) -> T { if (a < b) { return a; } return b; }
+
+fn sum<T>(p: *T, n: int) -> T {
+    var s = *p;
+    for (i in 1..n) { s = s + p[i]; }
+    return s;
+}
+
+fn swap<T>(a: *T, b: *T) { let t = *a; *a = *b; *b = t; }
+
+fn reverse<T>(p: *T, n: int) {
+    for (i in 0..n / 2) { swap(&p[i], &p[n - 1 - i]); }
+}
+
+fn or_default<T>(p: *T, d: T) -> T { if (p == null) { return d; } return *p; }
+
+fn main() -> int {
+    var ints: int[5] = [4, 8, 15, 16, 23];
+    var bytes: u8[4] = [1, 2, 3, 4];
+
+    println("max:", max(3, 9), max(2.5, 1.5), " min:", min(-4, 7));
+    println("sum ints  =", sum(&ints[0], 5));
+    println("sum bytes =", sum(&bytes[0], 4));
+
+    reverse(&ints[0], 5);
+    println("reversed  =", ints);
+
+    var p = Pair { a: 1, b: 2 };
+    var q = Pair { a: 3, b: 4 };
+    swap(&p, &q);                          // works on structs too
+    println("swapped structs:", p, q);
+
+    let none: *int = null;
+    println("or_default:", or_default(none, 77), or_default(&ints[0], 0));
+    return 0;
+}

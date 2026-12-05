@@ -1,0 +1,36 @@
+// 12_macros_preprocessor.kc — #define, function-like macros, #x, ##, variadics, conditionals.
+// Try:  kcs 12_macros_preprocessor.kc -DDEBUG=1 -o m      or      kcs ... -E   to see the expansion
+#define VERSION 3
+#define SQ(x)        ((x) * (x))
+#define MAX(a, b)    ((a) > (b) ? (a) : (b))
+#define STR(x)       #x
+#define CAT(a, b)    a##b
+#define CALL(f, ...) f(__VA_ARGS__)
+#define LOG(msg)     println("[" STR(msg) "]", __FILE__, "line", __LINE__)
+
+#ifdef __LINUX__
+#define PLATFORM "linux"
+#else
+#define PLATFORM "other"
+#endif
+
+#if defined(DEBUG) && DEBUG > 0
+#define MODE "debug"
+#else
+#define MODE "release"
+#endif
+
+fn sum3(a: int, b: int, c: int) -> int { return a + b + c; }
+
+fn main() -> int {
+    var CAT(my, counter) = SQ(4) + MAX(3, 9);       // declares `mycounter`
+    println("version", VERSION, "platform", PLATFORM, "mode", MODE);
+    println("mycounter =", mycounter);
+    println("CALL(sum3, 1, 2, 3) =", CALL(sum3, 1, 2, 3));
+    println("stringified:", STR(a + b));
+    LOG(hello);
+    #if VERSION >= 3
+    println("version 3 features enabled");
+    #endif
+    return 0;
+}

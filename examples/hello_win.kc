@@ -1,0 +1,6 @@
+// kcs.exe examples\hello_win.kc -o hello.exe      (then run hello.exe)
+extern fn puts(s: *u8) -> int from "msvcrt.dll";
+fn main(argc: int, argv: **u8) -> int {
+    puts("Hello from a program compiled by KCC on Windows");
+    return argc;
+}

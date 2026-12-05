@@ -1,0 +1,12 @@
+// 01_hello.kc — print, println and f-strings.
+// Build: kcs 01_hello.kc -o hello && ./hello
+fn main() -> int {
+    let name = "KingCobra";
+    let year = 2026;
+    println("Hello,", name, "!");
+    println(f"{name} compiled by KCC in {year}");
+    println(f"2 + 3 = {2 + 3}, 7 / 2.0 = {7 / 2.0}, braces: {{ok}}");
+    print("print() also ends the line, like println()");
+    println(true, false, null, -42, 3.14159);
+    return 0;
+}

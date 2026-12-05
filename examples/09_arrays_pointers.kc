@@ -1,0 +1,50 @@
+// 09_arrays_pointers.kc — fixed arrays, for-in forms, pointer arithmetic, sorting, binary search.
+fn bubble_sort(a: *int, n: int) {
+    for (i in 0..n - 1) {
+        for (j in 0..n - 1 - i) {
+            if (a[j] > a[j + 1]) { let t = a[j]; a[j] = a[j + 1]; a[j + 1] = t; }
+        }
+    }
+}
+
+fn binary_search(a: *int, n: int, key: int) -> int {
+    var lo = 0;
+    var hi = n - 1;
+    while (lo <= hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (a[mid] == key)     { return mid; }
+        else if (a[mid] < key) { lo = mid + 1; }
+        else                   { hi = mid - 1; }
+    }
+    return -1;
+}
+
+var table: int[5] = [50, 10, 40, 20, 30];     // global with a constant initializer
+var zeros: int[8];                            // zero-initialised
+var ones: u8[6] = [1; 6];                     // [value; count]
+
+fn main() -> int {
+    var local: int[7] = [9, 3, 7, 1, 8, 2, 6];
+
+    bubble_sort(&local[0], 7);
+    println("sorted :", local);
+    println("find 7 : index", binary_search(&local[0], 7, 7));
+    println("find 5 : index", binary_search(&local[0], 7, 5));
+
+    var total = 0;
+    for (x in table) { total += x; }
+    println("sum(table) =", total, " len =", len(table), " zeros[3] =", zeros[3], " ones[5] =", ones[5]);
+
+    for (i, x in table) { if (x >= 40) { println(f"table[{i}] = {x} (>= 40)"); } }
+
+    // pointer arithmetic
+    var p: *int = &table[0];
+    p++; p += 2;                                   // now points at table[3]
+    println("*p =", *p, " offset =", p - &table[0]);
+
+    // 2-D indexing by hand
+    var grid: int[12];                             // 3 rows x 4 columns
+    for (r in 0..3) { for (c in 0..4) { grid[r * 4 + c] = r * 10 + c; } }
+    println("grid[2][3] =", grid[2 * 4 + 3]);
+    return 0;
+}

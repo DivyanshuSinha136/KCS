@@ -1,0 +1,32 @@
+// 14_primes_sieve.kc — Sieve of Eratosthenes with a global byte table, plus gcd and modular power.
+const LIMIT = 100;
+var composite: u8[101];
+
+fn gcd(a: int, b: int) -> int { while (b != 0) { let t = a % b; a = b; b = t; } return a; }
+
+fn powmod(base: int, exp: int, m: int) -> int {
+    var r = 1; var b = base % m; var e = exp;
+    while (e > 0) {
+        if (e & 1 == 1) { r = r * b % m; }
+        b = b * b % m;
+        e >>= 1;
+    }
+    return r;
+}
+
+fn main() -> int {
+    var found: int[25];
+    var count = 0;
+    for (i in 2..LIMIT + 1) {
+        if (composite[i] == 0) {
+            found[count] = i;
+            count++;
+            var j = i * i;
+            while (j <= LIMIT) { composite[j] = 1; j += i; }
+        }
+    }
+    println(found);
+    println("primes up to", LIMIT, ":", count);
+    println("gcd(1071, 462) =", gcd(1071, 462), " 3^200 mod 13 =", powmod(3, 200, 13));
+    return 0;
+}

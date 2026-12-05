@@ -1,0 +1,10 @@
+// 20_windows_hello.kc — import functions from DLLs and build a Windows .exe (even from Linux):
+//     kcs 20_windows_hello.kc --target=windows -o hello.exe
+extern fn puts(s: *u8) -> int from "msvcrt.dll";
+extern fn printf(fmt: *u8, a: int, b: int) -> int from "msvcrt.dll";
+
+fn main(argc: int, argv: **u8) -> int {
+    puts("Hello from a program compiled by KCC");
+    printf("argc = %d, 6 * 7 = %d\n", argc, 6 * 7);
+    return 0;
+}

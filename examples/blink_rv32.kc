@@ -1,0 +1,21 @@
+// Blink an LED on a memory-mapped GPIO and report over the UART; a timer interrupt counts ticks.
+//   kcs examples/blink_rv32.kc --target=riscv32 -I lib -o blink.bin                      (QEMU virt: qemu-system-riscv32 -M virt -bios none -kernel blink.elf -nographic)
+//   kcs examples/blink_rv32.kc --target=riscv32 --base 0x08000000 --ram 0x20000000 --ram-size 0x8000 -o blink.hex   (flash + RAM chip)
+import "mcu.kc";
+
+const GPIO_OUT = 0x10012008;        // change for your chip
+var ticks: int;
+
+fn isr_timer() { ticks++; }         // isr_* functions save every register and end with mret
+
+fn main() -> int {
+    putln("blink: start");
+    for (n in 0..4) {
+        mmio_set32(GPIO_OUT, 1);
+        delay_loops(1000);
+        mmio_clr32(GPIO_OUT, 1);
+        delay_loops(1000);
+        puts("tick "); print_int(n); putc('\n');
+    }
+    return 0;
+}

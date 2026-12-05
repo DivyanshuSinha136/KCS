@@ -1,0 +1,49 @@
+// 05_enums_match.kc — enums, switch (with fall-through) and match expressions.
+enum Op { Add, Sub, Mul, Div = 10, Mod }
+
+fn apply(op: int, a: int, b: int) -> int {
+    return match (op) {
+        Op.Add => a + b,
+        Op.Sub => a - b,
+        Op.Mul => a * b,
+        Op.Div => a / b,
+        Op.Mod => a % b,
+        _      => 0
+    };
+}
+
+fn size_class(n: int) -> int {
+    switch (n) {
+        case 0:
+            return 0;
+        case 1: case 2: case 3:
+            return 1;
+        default:
+            return 2;
+    }
+    return -1;
+}
+
+fn fallthrough(c: int) -> int {      // no break => falls into the next case
+    var r = 0;
+    switch (c) { case 0: r += 1; case 1: r += 10; break; case 2: r += 100; }
+    return r;
+}
+
+fn main() -> int {
+    println("7 + 3  =", apply(Op.Add, 7, 3));
+    println("7 - 3  =", apply(Op.Sub, 7, 3));
+    println("7 * 3  =", apply(Op.Mul, 7, 3));
+    println("7 / 3  =", apply(Op.Div, 7, 3));
+    println("7 % 3  =", apply(Op.Mod, 7, 3));
+    let div_value: int = Op.Div;
+    let mod_value: int = Op.Mod;
+    println("Op.Div =", div_value, " Op.Mod =", mod_value);
+
+    println("size classes:", size_class(0), size_class(2), size_class(99));
+    println("fallthrough:", fallthrough(0), fallthrough(1), fallthrough(2));
+
+    var s = 0;
+    match (s + 5) { 5 => { println("five"); } 6 | 7 => println("six or seven"), _ => println("other") }
+    return 0;
+}

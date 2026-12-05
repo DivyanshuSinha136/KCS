@@ -1,0 +1,43 @@
+// 04_structs_methods.kc — structs by value, impl blocks, `self` is a pointer.
+struct Vec2 { x: int, y: int }
+
+impl Vec2 {
+    fn new(x: int, y: int) -> Vec2 { return Vec2 { x: x, y: y }; }
+    fn add(self, o: Vec2) -> Vec2 { return Vec2 { x: self.x + o.x, y: self.y + o.y }; }
+    fn dot(self, o: Vec2) -> int { return self.x * o.x + self.y * o.y; }
+    fn scale(self, k: int) { self.x *= k; self.y *= k; }     // mutates the receiver
+}
+
+struct Counter { n: int, step: int }
+impl Counter {
+    fn make(step: int) -> Counter { return Counter { n: 0, step: step }; }
+    fn tick(self) -> int { self.n += self.step; return self.n; }
+}
+
+// methods can also be added to built-in types
+impl int {
+    fn square(self) -> int { return self * self; }
+    fn clamp_to(self, lo: int, hi: int) -> int {
+        if (self < lo) { return lo; }
+        if (self > hi) { return hi; }
+        return self;
+    }
+}
+
+fn main() -> int {
+    var a = Vec2.new(3, 4);
+    let b = Vec2.new(1, 2);
+    let c = a.add(b);
+    println("a + b =", c);
+    println("a . b =", a.dot(b));
+
+    a.scale(10);
+    println("a scaled =", a, " (b untouched:", b, ")");
+
+    var k = Counter.make(5);
+    k.tick(); k.tick();
+    println("counter:", k.tick(), k);
+
+    println("9^2 =", 9.square(), " clamp(250, 0, 100) =", 250.clamp_to(0, 100));
+    return 0;
+}

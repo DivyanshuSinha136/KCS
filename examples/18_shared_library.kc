@@ -1,0 +1,14 @@
+// 18_shared_library.kc — a library with no main(). Build it three ways:
+//     kcs 18_shared_library.kc -c -o mylib.o              ELF object (link with gcc / ld)
+//     kcs 18_shared_library.kc -shared -o libmylib.so     shared library (dlopen / link with -lmylib)
+//     kcs 18_shared_library.kc --target=windows -shared -o mylib.dll
+// See 18_use_library.c for a C program that calls it.
+var counter: int = 5;
+var message: *u8 = "hello from KingCobra";
+var primes: int[5] = [2, 3, 5, 7, 11];
+
+fn add(a: int, b: int) -> int { return a + b; }
+fn bump() -> int { counter++; return counter; }
+fn prime_at(i: int) -> int { return primes[i]; }
+fn sum_to(n: int) -> int { var s = 0; for (i in 1..n + 1) { s += i; } return s; }
+fn dot(a: *int, b: *int, n: int) -> int { var s = 0; for (i in 0..n) { s += a[i] * b[i]; } return s; }

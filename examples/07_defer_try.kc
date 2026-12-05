@@ -1,0 +1,58 @@
+// 07_defer_try.kc — defer (runs at scope exit, LIFO) and try / catch / throw.
+// Note: in kcs, `throw` carries an int or pointer and does not run pending defers while unwinding.
+
+fn scoped() {
+    defer println("  deferred 1 (runs last)");
+    defer { println("  deferred 2"); println("  deferred 3 (same block)"); }
+    println("  body of scoped()");
+}
+
+fn early(n: int) -> int {
+    defer println("  early(): cleanup");
+    if (n > 0) { return n * 2; }
+    return 0;
+}
+
+fn safe_div(a: int, b: int) -> int {
+    if (b == 0) { throw 1; }                // error code 1: division by zero
+    return a / b;
+}
+
+fn checked(a: int, b: int) -> int {
+    var r = -1;
+    try {
+        r = safe_div(a, b);
+    } catch (code) {
+        println("  caught error code", code);
+    }
+    return r;
+}
+
+fn nested() -> int {
+    try {
+        try { throw 5; }
+        catch (inner) { println("  inner caught", inner); throw inner + 1; }
+    } catch (outer) {
+        println("  outer caught", outer);
+        return outer;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    println("defer order:");
+    scoped();
+    println("early return:", early(4));
+    println("checked(20, 4) =", checked(20, 4));
+    println("checked(20, 0) =", checked(20, 0));
+    println("nested:", nested());
+
+    for (i in 0..5) {                       // break / continue inside try is fine
+        try {
+            if (i == 1) { continue; }
+            if (i == 3) { break; }
+            println("  loop i =", i);
+        } catch (e) { }
+    }
+    return 0;
+}

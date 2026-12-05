@@ -1,0 +1,5 @@
+// bin/kcs examples/hello_linux.kc -o hello && ./hello      (no libc: raw system calls)
+fn main() -> int {
+    syscall(1, 1, "Hello from a freestanding Linux executable\n", 42);
+    return 0;
+}
