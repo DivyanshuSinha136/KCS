@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 426" width="900" height="426" role="img" aria-labelledby="t d">
+<title id="t">Compile speed of KCS against GCC, Rust, Go, Zig and Nim</title>
+<desc id="d">Log-scale bars of seconds to compile a 20,006-line generated program with each toolchain.</desc>
+<defs></defs>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.mut{fill:#8b949e}
+.dim{fill:#6e7681}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect x=".5" y=".5" width="899" height="425" rx="18" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">COMPILE SPEED</text>
+<text x="30" y="58" font-size="19" font-weight="700">Seconds to compile a 20,000-line program, lower is faster</text>
+<text x="870" y="34" text-anchor="end" font-size="11.5" class="mut" style="fill:#8b949e">log scale · lines per second at right</text>
+<path d="M250.8 78 V396" stroke="#30363d" stroke-width="1" stroke-dasharray="2 3"/>
+<text x="250.8" y="410" text-anchor="middle" font-size="9.5" class="m dim" style="fill:#6e7681">0.1 s</text>
+<path d="M367.0 78 V396" stroke="#30363d" stroke-width="1" stroke-dasharray="2 3"/>
+<text x="367.0" y="410" text-anchor="middle" font-size="9.5" class="m dim" style="fill:#6e7681">1 s</text>
+<path d="M483.3 78 V396" stroke="#30363d" stroke-width="1" stroke-dasharray="2 3"/>
+<text x="483.3" y="410" text-anchor="middle" font-size="9.5" class="m dim" style="fill:#6e7681">10 s</text>
+<path d="M599.5 78 V396" stroke="#30363d" stroke-width="1" stroke-dasharray="2 3"/>
+<text x="599.5" y="410" text-anchor="middle" font-size="9.5" class="m dim" style="fill:#6e7681">100 s</text>
+<text x="180" y="97" text-anchor="end" font-size="11" class="m" style="fill:#7ee787">kcs default</text>
+<rect x="190" y="86" width="37.5" height="15" rx="3" fill="#7ee787" opacity="1"><animate attributeName="width" values="0;0;37.5;37.5;0" keyTimes="0;0.000;0.050;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="233.5" y="98" font-size="10.5" class="m" style="fill:#e6edf3">0.063 s</text>
+<text x="870" y="98" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">317,791 lines/s</text>
+<text x="180" y="121" text-anchor="end" font-size="11" class="m" style="fill:#7ee787">kcs -O1</text>
+<rect x="190" y="110" width="106.2" height="15" rx="3" fill="#7ee787" opacity="1"><animate attributeName="width" values="0;0;106.2;106.2;0" keyTimes="0;0.010;0.060;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="302.2" y="122" font-size="10.5" class="m" style="fill:#e6edf3">0.246 s</text>
+<text x="870" y="122" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">81,377 lines/s</text>
+<text x="180" y="145" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">zig Debug</text>
+<rect x="190" y="134" width="172.9" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;172.9;172.9;0" keyTimes="0;0.020;0.070;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="368.9" y="146" font-size="10.5" class="m" style="fill:#e6edf3">0.922 s</text>
+<text x="870" y="146" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">21,693 lines/s</text>
+<text x="180" y="169" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">go build</text>
+<rect x="190" y="158" width="177.0" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;177.0;177.0;0" keyTimes="0;0.030;0.080;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="373.0" y="170" font-size="10.5" class="m" style="fill:#e6edf3">1 s</text>
+<text x="870" y="170" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">18,009 lines/s</text>
+<text x="180" y="193" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">gcc -O0</text>
+<rect x="190" y="182" width="186.0" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;186.0;186.0;0" keyTimes="0;0.040;0.090;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="382.0" y="194" font-size="10.5" class="m" style="fill:#e6edf3">1.19 s</text>
+<text x="870" y="194" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">16,748 lines/s</text>
+<text x="180" y="217" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">zig ReleaseFast</text>
+<rect x="190" y="206" width="217.6" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;217.6;217.6;0" keyTimes="0;0.050;0.100;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="413.6" y="218" font-size="10.5" class="m" style="fill:#e6edf3">2.23 s</text>
+<text x="870" y="218" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">8,952 lines/s</text>
+<text x="180" y="241" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">rustc opt-level=0</text>
+<rect x="190" y="230" width="231.0" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;231.0;231.0;0" keyTimes="0;0.060;0.110;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="427.0" y="242" font-size="10.5" class="m" style="fill:#e6edf3">2.92 s</text>
+<text x="870" y="242" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">6,862 lines/s</text>
+<text x="180" y="265" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">rustc opt-level=3</text>
+<rect x="190" y="254" width="240.9" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;240.9;240.9;0" keyTimes="0;0.070;0.120;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="436.9" y="266" font-size="10.5" class="m" style="fill:#e6edf3">3.54 s</text>
+<text x="870" y="266" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">5,648 lines/s</text>
+<text x="180" y="289" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">gcc -O2</text>
+<rect x="190" y="278" width="267.7" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;267.7;267.7;0" keyTimes="0;0.080;0.130;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="463.7" y="290" font-size="10.5" class="m" style="fill:#e6edf3">6.03 s</text>
+<text x="870" y="290" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">3,319 lines/s</text>
+<text x="180" y="313" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">g++ -O2</text>
+<rect x="190" y="302" width="268.6" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;268.6;268.6;0" keyTimes="0;0.090;0.140;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="464.6" y="314" font-size="10.5" class="m" style="fill:#e6edf3">6.14 s</text>
+<text x="870" y="314" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">3,260 lines/s</text>
+<text x="180" y="337" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">gcc -O2 -static</text>
+<rect x="190" y="326" width="276.4" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;276.4;276.4;0" keyTimes="0;0.100;0.150;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="472.4" y="338" font-size="10.5" class="m" style="fill:#e6edf3">7.16 s</text>
+<text x="870" y="338" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">2,795 lines/s</text>
+<text x="180" y="361" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">nim c -d:release</text>
+<rect x="190" y="350" width="343.3" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;343.3;343.3;0" keyTimes="0;0.110;0.160;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="539.3" y="362" font-size="10.5" class="m" style="fill:#e6edf3">26.9 s</text>
+<text x="870" y="362" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">669 lines/s</text>
+<text x="180" y="385" text-anchor="end" font-size="11" class="m" style="fill:#8b949e">zig ReleaseSmall</text>
+<rect x="190" y="374" width="406.1" height="15" rx="3" fill="#58a6ff" opacity="0.75"><animate attributeName="width" values="0;0;406.1;406.1;0" keyTimes="0;0.120;0.170;.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>
+<text x="602.1" y="386" font-size="10.5" class="m" style="fill:#e6edf3">93.4 s</text>
+<text x="870" y="386" text-anchor="end" font-size="10.5" class="m" style="fill:#8b949e">214 lines/s</text>
+</svg>

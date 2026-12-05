@@ -103,7 +103,9 @@ kcs prog.kc -O1 [-mfma|-march=native] [-fno-tree-vectorize] [-fo1-report]   the 
 kcs prog.kc -Wall -Wextra -Wshadow -Werror -w     warnings (unused variable/function/parameter, shadowing)
 kcs prog.kc -I inc -DNAME=1 -UNAME import search path and macros
 kcs prog.kc -E | -fsyntax-only     preprocess only | check only
-kcs prog.kc -M | -MD -MP           Makefile dependencies
+kcs prog.kc -M | -MD -MP           Makefile dependencies (`-MF <file>` names the .d file, `-MT <name>` its target)
+kcs prog.kc -fno-gc-functions      keep functions `main` cannot reach (executables drop them by default; `-fgc-report` says what was dropped)
+kcs prog.kc --target=windows --gui Windows: a GUI-subsystem executable, no console window
 kcs prog.kc @options.txt           options from a file
 ```
 Output kind: `-c` (object), `-shared`, `--target=`; the extension of `-o` decides when nothing else does (`.exe .dll .so .o .dylib .bin`).

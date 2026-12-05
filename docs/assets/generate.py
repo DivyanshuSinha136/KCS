@@ -2,7 +2,7 @@
 """Generates the animated SVGs used by README.md.  Run:  python3 docs/assets/generate.py
 
 Pure SMIL + CSS animation (no JavaScript), so GitHub renders them inside <img>.
-bench.svg is drawn from bench/results.json (written by bench/run.py), so the chart can never drift from the table.
+bench.svg and compile.svg are drawn from the CSVs in bench/data/, so the charts can never drift from the tables.
 """
 import json, math, os
 from xml.sax.saxutils import escape as esc
@@ -148,8 +148,8 @@ def hero():
 # ───────────────────────────────────────────────────────────── stats ribbon
 def stats():
     W, H = 900, 104
-    items = [("28 k", "lines of KingCobra", "compiler · TLS · libs"), ("0.13 s", "self-compile", "28 k lines → kcs"),
-             ("943 KB", "the whole compiler", "one static binary"), ("9", "targets", "x86-64 · ARM64 · RISC-V"),
+    items = [("29 k", "lines of KingCobra", "compiler · TLS · libs"), ("0.14 s", "self-compile", "27 k lines → kcs"),
+             ("940 KB", "the whole compiler", "one static binary"), ("9", "targets", "x86-64 · ARM64 · RISC-V"),
              ("4 KB", "hello world", "no libc, no loader")]
     cw, gap = 158, 16
     out = [card(W, H, 14)]
@@ -166,7 +166,7 @@ def stats():
   <rect x="{x}" y="16" width="40" height="72" rx="10" fill="url(#sh)" opacity="0"><animate attributeName="opacity" values="0;.9;0" dur="1.6s" begin="{2.5 + i*0.35:.2f}s" repeatCount="1"/>
     <animateTransform attributeName="transform" type="translate" from="-10 0" to="{cw-30}" begin="{2.5 + i*0.35:.2f}s" dur="1.6s"/></rect></g>''')
     defs = f'<linearGradient id="sh"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="{GREEN2}" stop-opacity=".25"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>'
-    write("stats.svg", svg(W, H, "KCS at a glance", "Five facts: 28 thousand lines of KingCobra, 0.13 second self-compile, 943 KB compiler, 9 targets, 4 KB hello world.", "\n".join(out), defs))
+    write("stats.svg", svg(W, H, "KCS at a glance", "Five facts: 29 thousand lines of KingCobra, 0.14 second self-compile, 940 KB compiler, 9 targets, 4 KB hello world.", "\n".join(out), defs))
 
 
 # ───────────────────────────────────────────────────────────── terminal
@@ -240,12 +240,12 @@ def bootstrap():
 <!-- source -->
 <g><rect x="345" y="86" width="210" height="48" rx="8" fill="{PANEL2}" stroke="{BLUE}" stroke-dasharray="5 4"><animate attributeName="stroke-dashoffset" from="0" to="-18" dur="1.4s" repeatCount="indefinite"/></rect>
 <text x="450" y="107" text-anchor="middle" font-size="14" class="m" style="fill:{BLUE2}">src/main.kc</text>
-<text x="450" y="124" text-anchor="middle" font-size="11" class="mut" style="fill:{MUTED}">28 k lines of KingCobra</text></g>
+<text x="450" y="124" text-anchor="middle" font-size="11" class="mut" style="fill:{MUTED}">27 k lines of KingCobra</text></g>
 {line("M450 134 V150 H267 V162", BLUE, 1.4, "4 4")}
 {line("M450 134 V150 H572 V162", BLUE, 1.4, "4 4")}
 {box(40, 150, 165, 80, "bin/kcs", "seed (shipped binary)", GREEN3)}
-{box(330, 150, 180, 80, "build/kcc2", "generation 2 · 943,640 B", GREEN)}
-{box(635, 150, 180, 80, "build/kcc3", "generation 3 · 943,640 B", GREEN)}
+{box(330, 150, 180, 80, "build/kcc2", "generation 2 · 939,552 B", GREEN)}
+{box(635, 150, 180, 80, "build/kcc3", "generation 3 · 939,552 B", GREEN)}
 {line(P1, GREEN, 2)}{line(P2, GREEN, 2)}
 <text x="267" y="182" text-anchor="middle" font-size="10.5" class="m mut" style="fill:{MUTED}">compiles</text>
 <text x="572" y="182" text-anchor="middle" font-size="10.5" class="m mut" style="fill:{MUTED}">compiles</text>
@@ -257,14 +257,14 @@ def bootstrap():
 <text x="570" y="269" text-anchor="middle" font-size="13.5" font-weight="700" class="m" style="fill:{GREEN2}">cmp -s  ✓ identical</text></g>
 <circle r="3.4" fill="{GREEN2}"><animateMotion dur="2.4s" repeatCount="indefinite" path="M420 230 V262 H470"/></circle>
 <circle r="3.4" fill="{GREEN2}"><animateMotion dur="2.4s" repeatCount="indefinite" path="M725 230 V262 H670"/></circle>
-<text x="570" y="312" text-anchor="middle" font-size="12" class="m mut" style="fill:{MUTED}">fixed point · sha256 4f0abd56356cbb2a</text>
+<text x="570" y="312" text-anchor="middle" font-size="12" class="m mut" style="fill:{MUTED}">fixed point · sha256 662a5aa86d4ca2da</text>
 <!-- stage0 -->
 <rect x="40" y="262" width="300" height="70" rx="8" fill="none" stroke="{BORDER}" stroke-dasharray="3 4"/>
 <text x="54" y="283" font-size="11" class="m" letter-spacing="1.5" style="fill:{AMBER}">STAGE 0 · WHERE THE SEED CAME FROM</text>
 <text x="54" y="303" font-size="11.5" class="mut" style="fill:{MUTED}">interpreter-hosted KCC → old KCC snapshot</text>
 <text x="54" y="320" font-size="11.5" class="mut" style="fill:{MUTED}">→ current sources → … → byte-identical seed</text>
 <text x="30" y="{H-12}" font-size="11" class="m dim" style="fill:{DIM}">sh bootstrap.sh  —  only installs bin/kcs when kcc2 == kcc3</text>'''
-    write("bootstrap.svg", svg(W, H, "Bootstrap fixed point", "The seed compiler builds kcc2 from src/main.kc; kcc2 builds kcc3; cmp shows both are byte-identical (943,640 bytes).", body, arrow_defs(GREEN)))
+    write("bootstrap.svg", svg(W, H, "Bootstrap fixed point", "The seed compiler builds kcc2 from src/main.kc; kcc2 builds kcc3; cmp shows both are byte-identical (939,552 bytes).", body, arrow_defs(GREEN)))
 
 
 # ───────────────────────────────────────────────────────────── pipeline
@@ -419,26 +419,30 @@ def targets():
 
 
 # ───────────────────────────────────────────────────────────── bench chart
+def _gmean(v):
+    return math.exp(sum(math.log(x) for x in v) / len(v))
+
+
 def bench():
-    d = json.load(open(os.path.join(ROOT, "bench", "results.json")))
-    res, meta = d["results"], d["meta"]
-    cfgs = list(res)
-    colors = {"kcs -O0": "#1f6f43", "kcs -O2": "#2ea043", "kcs -O1": "#56d364", "kcs -O1 -mavx2 -mfma": "#aff5b4",
-              "gcc -O2": "#388bfd", "gcc -O3": "#79c0ff", "gcc -O3 -march=native": "#cae8ff", "hand-written asm": AMBER}
-    kernels = [("fib", "fib(40)", "recursion · call overhead"), ("collatz", "collatz < 3 M", "branchy integer loop"),
-               ("sieve", "sieve of 50 M", "byte stores · memory bound"), ("saxpy", "saxpy 1024 × 500 k", "vectorizable FP loop"),
-               ("matmul", "matmul 256³ × 30", "dense FP · tiling")]
+    """Runtime chart: ns per unit of work, six kernels x seven language implementations (bench/data/languages.csv)."""
+    import csv
+    rows = list(csv.DictReader(open(os.path.join(ROOT, "bench", "data", "languages.csv"), encoding="utf-8")))
+    cfgs = [r["config"] for r in rows]
+    colors = {"KingCobra -O1": "#56d364", "KingCobra default": "#1f6f43", "Rust": "#f0883e", "LuaJIT": "#58a6ff",
+              "Node.js": "#a5d6ff", "Lua 5.4": "#d2a8ff", "Python": "#f0b429"}
+    kernels = [("fib", "fib(38)", "ns per call"), ("sieve", "sieve", "ns per element"), ("matmul", "matmul", "ns per mul-add"),
+               ("collatz", "collatz", "ns per step"), ("fsqrt", "float sqrt", "ns per iteration"), ("isort", "insertion sort", "ns per shift")]
     W = 900
-    PW, PH, x0s, y0 = 414, 196, (24, 462), 78
-    lo, hi, BW = 10.0, 2600.0, 205
-    def wpx(ms):
-        return BW * (math.log10(ms) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
-    H = y0 + 3 * PH + 6
+    PW, PH, x0s, y0 = 414, 168, (24, 462), 78
+    lo, hi, BW = 0.1, 200.0, 190
+    def wpx(v):
+        return BW * (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+    H = y0 + 3 * PH + 14
     out = [card(W, H),
            f'<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:{GREEN}">BENCHMARKS</text>',
-           f'<text x="30" y="58" font-size="19" font-weight="700">Wall-clock time, lower is faster</text>',
-           f'<text x="870" y="34" text-anchor="end" font-size="11.5" class="mut" style="fill:{MUTED}">best of {meta["runs"]} interleaved runs · log scale · ★ fastest</text>',
-           f'<text x="870" y="58" text-anchor="end" font-size="11.5" class="mut" style="fill:{MUTED}">{esc(meta["cpu"])}</text>']
+           f'<text x="30" y="58" font-size="19" font-weight="700">Nanoseconds per unit of work, lower is faster</text>',
+           f'<text x="870" y="34" text-anchor="end" font-size="11.5" class="mut" style="fill:{MUTED}">one pinned CPU · log scale · ★ fastest</text>',
+           f'<text x="870" y="58" text-anchor="end" font-size="11.5" class="mut" style="fill:{MUTED}">exact work counts · best of 7 compiled, 3 JIT, 2 Lua, 1 Python</text>']
     TOT = 22.0
     for pi, (k, title, sub) in enumerate(kernels):
         r, c = divmod(pi, 2)
@@ -446,43 +450,65 @@ def bench():
         out.append(f'<rect x="{x0-10}" y="{y-6}" width="{PW-4}" height="{PH-8}" rx="10" fill="{PANEL}" stroke="{BORDER}"/>')
         out.append(f'<text x="{x0+4}" y="{y+14}" font-size="14" font-weight="700" class="m">{esc(title)}</text>')
         out.append(f'<text x="{x0+PW-24}" y="{y+14}" text-anchor="end" font-size="11" class="mut" style="fill:{MUTED}">{esc(sub)}</text>')
-        bx = x0 + 136
-        times = {cf: res[cf][k]["best_ms"] for cf in cfgs}
-        best = min(times.values())
-        for g in (10, 100, 1000):
+        bx = x0 + 112
+        vals = {r_["config"]: float(r_[k]) for r_ in rows}
+        best = min(vals.values())
+        n = len(cfgs)
+        for g in (1, 10, 100):
             gx = bx + wpx(g)
-            out.append(f'<path d="M{gx:.1f} {y+24} V{y+24+8*17+2}" stroke="{BORDER}" stroke-width="1" stroke-dasharray="2 3"/>')
-            out.append(f'<text x="{gx:.1f}" y="{y+24+8*17+14}" text-anchor="middle" font-size="9.5" class="m dim" style="fill:{DIM}">{g if g<1000 else "1 s"}{" ms" if g<1000 else ""}</text>')
+            out.append(f'<path d="M{gx:.1f} {y+24} V{y+24+n*17+2}" stroke="{BORDER}" stroke-width="1" stroke-dasharray="2 3"/>')
+            out.append(f'<text x="{gx:.1f}" y="{y+24+n*17+13}" text-anchor="middle" font-size="9.5" class="m dim" style="fill:{DIM}">{g} ns</text>')
         for bi, cf in enumerate(cfgs):
             by = y + 26 + bi * 17
-            ms = times[cf]
-            w = wpx(ms)
+            v = vals[cf]
+            w = wpx(v)
             s = 0.012 * bi + 0.012 * pi
             g1 = s + 0.05
             kt = f"0;{s:.4f};{g1:.4f};0.965;1"
-            star = " ★" if ms == best else ""
-            weight = ' font-weight="700"' if ms == best else ""
-            out.append(f'<text x="{x0+4}" y="{by+10}" font-size="10" class="m" style="fill:{AMBER if cf.startswith("hand") else MUTED}">{esc(cf)}</text>')
+            star = " ★" if v == best else ""
+            weight = ' font-weight="700"' if v == best else ""
+            out.append(f'<text x="{x0+4}" y="{by+10}" font-size="10" class="m" style="fill:{GREEN2 if cf.startswith("KingCobra -O1") else MUTED}">{esc(cf)}</text>')
             out.append(f'<rect x="{bx}" y="{by}" width="{w:.1f}" height="13" rx="3" fill="{colors[cf]}">'
                        f'<animate attributeName="width" values="0;0;{w:.1f};{w:.1f};0" keyTimes="{kt}" dur="{TOT}s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>')
-            out.append(f'<text x="{bx + w + 6:.1f}" y="{by+10.5}" font-size="10.5" class="m"{weight} style="fill:{GREEN2 if ms==best else FG}">{ms:.0f} ms{star}</text>')
-    # legend panel (6th cell)
-    lx, ly = x0s[1], y0 + 2 * PH
-    out.append(f'<rect x="{lx-10}" y="{ly-6}" width="{PW-4}" height="{PH-8}" rx="10" fill="none" stroke="{BORDER}" stroke-dasharray="3 4"/>')
-    out.append(f'<text x="{lx+4}" y="{ly+14}" font-size="12" class="m" letter-spacing="1.5" style="fill:{MUTED}">LEGEND</text>')
-    groups = [("kcs", ["kcs -O0", "kcs -O2", "kcs -O1", "kcs -O1 -mavx2 -mfma"], GREEN2), ("gcc 13.3", ["gcc -O2", "gcc -O3", "gcc -O3 -march=native"], BLUE), ("by hand", ["hand-written asm"], AMBER)]
-    yy = ly + 34
-    for gname, items, gc in groups:
-        out.append(f'<text x="{lx+4}" y="{yy}" font-size="11.5" font-weight="700" style="fill:{gc}">{gname}</text>')
-        xx = lx + 70
-        for it in items:
-            out.append(f'<rect x="{xx}" y="{yy-10}" width="12" height="12" rx="3" fill="{colors[it]}"/>')
-            lab = it.replace("kcs ", "").replace("gcc ", "").replace("hand-written asm", "NASM, AVX2+FMA")
-            out.append(f'<text x="{xx+17}" y="{yy}" font-size="10.5" class="m mut" style="fill:{MUTED}">{esc(lab)}</text>')
-            xx += 17 + len(lab) * 6.4 + 12
-        yy += 26
-    out.append(f'<text x="{lx+4}" y="{yy+8}" font-size="10.5" class="mut" style="fill:{MUTED}">Same checksum from all 40 binaries is enforced by bench/run.py.</text>')
-    write("bench.svg", svg(W, H, "KCS vs GCC vs hand-written assembly", "Log-scale bar charts of wall-clock time for five kernels across eight toolchain configurations.", "\n".join(out)))
+            out.append(f'<text x="{bx + w + 6:.1f}" y="{by+10.5}" font-size="10.5" class="m"{weight} style="fill:{GREEN2 if v==best else FG}">{v:.2f}{star}</text>')
+    gm = {cf: _gmean([float(r_[k]) for k, _, _ in kernels]) for r_ in rows for cf in [r_["config"]]}
+    out.append(f'<text x="30" y="{H-8}" font-size="10.5" class="mut" style="fill:{MUTED}">geometric mean (ns): ' +
+               " · ".join(f"{cf} {gm[cf]:.2f}" for cf in cfgs) + "</text>")
+    write("bench.svg", svg(W, H, "KCS against Rust, LuaJIT, Node.js, Lua and Python", "Log-scale bar charts of nanoseconds per unit of work for six kernels across seven language implementations.", "\n".join(out)))
+
+
+def compile_chart():
+    """Compile-time chart: seconds to compile the 20,006-line generated program (bench/data/compile_size_summary.csv)."""
+    import csv
+    rows = list(csv.DictReader(open(os.path.join(ROOT, "bench", "data", "compile_size_summary.csv"), encoding="utf-8")))
+    rows.sort(key=lambda r: float(r["large_compile_s"]))
+    W, rh, y0 = 900, 24, 84
+    H = y0 + len(rows) * rh + 30
+    lo, hi, BW = 0.03, 150.0, 430
+    def wpx(v):
+        return BW * (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+    bx = 190
+    out = [card(W, H),
+           f'<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:{GREEN}">COMPILE SPEED</text>',
+           f'<text x="30" y="58" font-size="19" font-weight="700">Seconds to compile a 20,000-line program, lower is faster</text>',
+           f'<text x="870" y="34" text-anchor="end" font-size="11.5" class="mut" style="fill:{MUTED}">log scale · lines per second at right</text>']
+    for g, lab in ((0.1, "0.1 s"), (1, "1 s"), (10, "10 s"), (100, "100 s")):
+        gx = bx + wpx(g)
+        out.append(f'<path d="M{gx:.1f} {y0-6} V{y0+len(rows)*rh}" stroke="{BORDER}" stroke-width="1" stroke-dasharray="2 3"/>')
+        out.append(f'<text x="{gx:.1f}" y="{y0+len(rows)*rh+14}" text-anchor="middle" font-size="9.5" class="m dim" style="fill:{DIM}">{lab}</text>')
+    for i, r in enumerate(rows):
+        name, t, lps = r["compiler"], float(r["large_compile_s"]), int(r["large_lines_per_s"])
+        y = y0 + i * rh
+        is_k = name.startswith("kcs")
+        col = GREEN2 if is_k else BLUE
+        w = wpx(t)
+        s = 0.01 * i
+        out.append(f'<text x="{bx-10}" y="{y+13}" text-anchor="end" font-size="11" class="m" style="fill:{GREEN2 if is_k else MUTED}">{esc(name)}</text>')
+        out.append(f'<rect x="{bx}" y="{y+2}" width="{w:.1f}" height="15" rx="3" fill="{col}" opacity="{1 if is_k else .75}">'
+                   f'<animate attributeName="width" values="0;0;{w:.1f};{w:.1f};0" keyTimes="0;{s:.3f};{s+.05:.3f};.965;1" dur="18s" repeatCount="indefinite" calcMode="spline" keySplines="0 0 1 1;.2 .8 .2 1;0 0 1 1;.5 0 1 .5"/></rect>')
+        out.append(f'<text x="{bx+w+6:.1f}" y="{y+14}" font-size="10.5" class="m" style="fill:{FG}">{t:.3g} s</text>')
+        out.append(f'<text x="870" y="{y+14}" text-anchor="end" font-size="10.5" class="m" style="fill:{MUTED}">{lps:,} lines/s</text>')
+    write("compile.svg", svg(W, H, "Compile speed of KCS against GCC, Rust, Go, Zig and Nim", "Log-scale bars of seconds to compile a 20,006-line generated program with each toolchain.", "\n".join(out)))
 
 
 # ───────────────────────────────────────────────────────────── divider
@@ -496,5 +522,7 @@ def divider():
 
 if __name__ == "__main__":
     hero(); stats(); terminal(); bootstrap(); pipeline(); optimizer(); targets(); divider()
-    if os.path.exists(os.path.join(ROOT, "bench", "results.json")):
+    if os.path.exists(os.path.join(ROOT, "bench", "data", "languages.csv")):
         bench()
+    if os.path.exists(os.path.join(ROOT, "bench", "data", "compile_size_summary.csv")):
+        compile_chart()

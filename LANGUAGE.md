@@ -12,7 +12,7 @@ will feel at home within a page; if this is your first language, the diagrams ar
 
 > **Every program in this tutorial is a real file** in [`examples/tutorial/`](examples/tutorial/), and every output block was produced by running it.
 > `sh examples/tutorial/check.sh` recompiles all of them and compares the output, so nothing here can quietly go stale.
-> Every fact in the diagrams (sizes, offsets, operator order, the VM trace) was measured against `kcs 2.5.0`.
+> Every fact in the diagrams (sizes, offsets, operator order, the VM trace) was measured against `kcs 2.6.0`.
 
 **What you need:** the `kcs` binary (`bin/kcs` in this repository; see the [README](README.md#quick-start)) on Linux x86-64. Chapter 12 uses Linux system calls;
 everything else also works for the other [targets](README.md#targets). To run any example:

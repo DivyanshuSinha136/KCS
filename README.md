@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats.svg" alt="28 k lines of KingCobra · 0.13 s self-compile · 943 KB compiler · 9 targets · 4 KB hello world" width="900">
+  <img src="docs/assets/stats.svg" alt="29 k lines of KingCobra · 0.14 s self-compile · 940 KB compiler · 9 targets · 4 KB hello world" width="900">
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 
 It is also **freestanding**. KCS does not use libc, a C compiler, an assembler, a linker, or any interpreter. It talks to the kernel through raw
 system calls, encodes the machine instructions itself (x86-64, AArch64, RISC-V) and writes every output format itself (ELF, PE, Mach-O, flat
-binaries, Intel HEX). The whole toolchain is a single static executable of **943,640 bytes**.
+binaries, Intel HEX). The whole toolchain is a single static executable of **939,552 bytes**.
 
 ```console
 $ bin/kcs examples/hello_linux.kc -o hello && ./hello
@@ -44,13 +44,13 @@ $ ls -l hello
 | 🐍 **Self-hosting** | `kcs` builds `kcs`. Generation 2 and generation 3 are byte-identical — a fixed point that `bootstrap.sh` verifies before it installs anything. |
 | 📦 **One file, no toolchain** | No `gcc`, `as`, `ld`, `make` or `libc` needed to *use* it. Copy one binary to a machine and compile. |
 | 🎯 **Nine targets from one binary** | Linux · Windows · macOS · flat x86-64 · RISC-V 32/64 · AArch64, hosted *and* bare metal. Cross-compiling is just `--target=`. |
-| ⚡ **A real optimizer** | `-O1` lowers to a virtual-register IR, allocates registers by linear scan and vectorizes with SSE2/AVX2. On the [benchmarks below](#benchmarks) it lands within **1.17×** of `gcc -O3` (geometric mean) and is faster than plain `gcc -O3` on `matmul` and — with AVX2 — `saxpy`. |
+| ⚡ **A real optimizer** | `-O1` lowers to a virtual-register IR, allocates registers by linear scan and vectorizes with SSE2/AVX2. On the [benchmarks below](#benchmarks) it is **2.5× faster than LuaJIT** and **2× faster than Node.js** (geometric mean), within **1.3× of Rust**, and beats Rust on four of six kernels. It also compiles fast: **20,000 lines in 63 ms**. |
 | 🧰 **Batteries included** | A cargo-style CLI (`kcs new/build/run/test/watch`), `kcs.toml` projects, a package manager with lock file and registry, and a built-in **HTTPS client** (TLS 1.3, also written in KingCobra). |
 | 💬 **Diagnostics you can read** | GCC-style errors with a caret, stable error codes (`kcs explain KC0201`), *did you mean…?* suggestions and JSON output for editors. |
 
 <p align="center"><img src="docs/assets/terminal.svg" alt="Animated terminal: kcs new, kcs build --release, run, and a did-you-mean diagnostic" width="900"></p>
 
-<p align="center"><sub>Real output from <code>kcs 2.5.0</code>.</sub></p>
+<p align="center"><sub>Real output from <code>kcs 2.6.0</code>.</sub></p>
 
 ## Quick start
 
@@ -59,7 +59,7 @@ $ ls -l hello
 ```sh
 bin/kcs prog.kc -o prog          # static executable, no libc
 sh bootstrap.sh                  # rebuild KCS with itself and check the fixed point
-sh tests/run.sh                  # regression suite (~250 checks)
+sh tests/run.sh                  # regression suite (~260 checks)
 sudo make install                # kcs, man page, shell completions, standard library
 ```
 
@@ -124,11 +124,11 @@ Everything is documented in **[docs/REFERENCE.md](docs/REFERENCE.md)** (the full
 $ time sh bootstrap.sh
 gen 1: kcs -> kcc2
 gen 2: kcc2 -> kcc3
-fixed point reached: kcc2 == kcc3 (943640 bytes, sha256 4f0abd56356cbb2a)
-real    0m0.292s
+fixed point reached: kcc2 == kcc3 (939552 bytes, sha256 662a5aa86d4ca2da)
+real    0m0.346s
 ```
 
-Both generations — about 28,000 lines of KingCobra each — take **0.29 s** in total on a 2-vCPU cloud VM. The shipped seed itself can be rebuilt from scratch:
+Both generations — about 27,000 lines of KingCobra each — take **0.35 s** in total. The shipped seed itself can be rebuilt from scratch:
 `contrib/stage0/rebuild-seed.sh` starts from the KingCobra interpreter-hosted compiler, compiles an older KCS snapshot (`contrib/stage0/src`),
 which compiles the current sources until a fixed point is reached — and the result is byte-identical to the shipped `bin/kcs`.
 
@@ -210,7 +210,7 @@ The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 <p align="center"><img src="docs/assets/targets.svg" alt="Nine KCS targets: linux, windows, macos, flat, riscv32, riscv64, riscv64-elf, aarch64, aarch64-elf" width="900"></p>
 
-The same hello-world compiled for each hosted target (sizes as written by `kcs 2.5.0`):
+The same hello-world compiled for each hosted target (sizes as written by `kcs 2.6.0`):
 
 | `--target=` | output | size |
 |---|---|---:|
@@ -220,7 +220,7 @@ The same hello-world compiled for each hosted target (sizes as written by `kcs 2
 | `riscv64` | static ELF64, RISC-V (double-float ABI) | 8,192 B |
 | `aarch64` | static ELF64, ARM64 | 8,192 B |
 
-For comparison, the same program through GCC 13.3 is 15,960 B dynamically linked and 785,208 B statically linked.
+For comparison, the same program through GCC 13.3 is 15,960 B dynamically linked and 785,328 B statically linked.
 
 Bare-metal targets (`riscv32`, `riscv64-elf`, `aarch64-elf`, `flat`) set up the stack, copy `.data`, clear `.bss`, install a trap handler (`trap_handler` / `isr_*`)
 and emit `.bin`, `.hex` or `.elf`. A small MCU helper library (`lib/`) ships register-level drivers written in KingCobra: GPIO/HAL, bit-banged **I²C** and **SPI**
@@ -302,72 +302,187 @@ an SSE2/AVX2 loop vectorizer with a runtime alias check; a tensor pass that unro
 
 > **Tip — put hot loops in their own function.** `-O1` leaves a function on the stock generator if it uses something outside the IR subset (struct values, `defer`,
 > closures, `goto`, a call to an intrinsic such as `println` …). A kernel written inline in a `main` that prints its result runs at stock speed; moving it into
-> `fn kernel() -> int` lets `-O1` see it. On the benchmark below this was the difference between **917 ms and 470 ms** (`collatz`) and **450 ms and 255 ms** (`sieve`).
+> `fn kernel() -> int` lets `-O1` see it. The gap is the one in the [benchmarks](#benchmarks) between default and `-O1`: about 2.5× by geometric mean, 21× on a GEMM loop.
 
 ## Benchmarks
 
-Five small kernels, written three ways each — **KingCobra** (`bench/kc/`), **C** (`bench/c/`) and **hand-written NASM x86-64 assembly** (`bench/asm/`) — and
-timed against eight toolchain configurations. Every binary prints a checksum, and `bench/run.py` refuses to report a time unless **all 40 binaries print the same answer**.
+Six small kernels, each written in KingCobra, Rust, LuaJIT, Node.js, Lua 5.4 and Python, all pinned to one CPU. Every number is **nanoseconds per unit of work**, and the
+work counts are exact: 126 M calls in `fib(38)`, 60 M sieve elements, 81 M multiply-adds, 428 M Collatz steps, 40 M `sqrt` iterations and 225 M insertion-sort shifts.
+Compiled languages report the best of 7 runs, the JITs the best of 3, Lua 5.4 the best of 2 and Python a single run.
 
-<p align="center"><img src="docs/assets/bench.svg" alt="Log-scale bar charts of wall-clock time for five kernels across KCS, GCC and hand-written assembly" width="900"></p>
+<p align="center"><img src="docs/assets/bench.svg" alt="Log-scale bar charts of nanoseconds per unit of work for six kernels across KCS -O1, KCS default, Rust, LuaJIT, Node.js, Lua 5.4 and Python" width="900"></p>
 
-### Wall-clock time, milliseconds (best of 15 interleaved runs — lower is better)
+### ns per unit of work (lower is faster)
 
-| kernel | kcs `-O0` | kcs `-O2` | kcs `-O1` | kcs `-O1 -mavx2 -mfma` | gcc `-O2` | gcc `-O3` | gcc `-O3 -march=native` | hand-written asm |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fib(40)` | 744 | 673 | 260 | 261 | 140 | 138 | **133** | 208 |
-| `collatz` < 3 M | 1359 | 904 | 470 | 468 | 492 | 486 | 501 | **250** |
-| `sieve` of 50 M | 445 | 432 | 255 | 253 | 215 | **206** | **206** | 208 |
-| `saxpy` 1024 × 500 k | 1089 | 1006 | 73 | 47 | 82 | 60 | **28** | 39 |
-| `matmul` 256³ × 30 | 1747 | 1295 | 63 | 46 | 103 | 79 | 51 | **25** |
+| ns per … | `fib` call | `sieve` element | `matmul` mul-add | `collatz` step | `sqrt` iteration | `isort` shift | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kcs `-O1` | 0.96 | **4.62** | **0.54** | **0.84** | 16.24 | **0.31** | **1.48** |
+| kcs default | 2.04 | 10.51 | 2.11 | 2.09 | 16.23 | 1.62 | 3.68 |
+| Rust | **0.61** | 5.22 | 0.65 | 1.02 | **2.67** | 0.40 | **1.14** |
+| LuaJIT | 2.79 | 14.66 | 1.94 | 3.49 | 4.76 | 1.77 | 3.64 |
+| Node.js | 2.52 | 6.86 | 1.62 | 10.04 | 3.16 | 0.84 | 3.01 |
+| Lua 5.4 | 15.27 | 85.84 | 23.84 | 14.37 | 19.23 | 13.53 | 22.11 |
+| Python | 24.46 | 102.38 | 83.18 | 43.53 | 58.77 | 44.51 | 53.60 |
 
-### Relative to `gcc -O3` (1.00× = parity, lower is faster)
+### Speed-up of kcs `-O1` over each (above 1× means kcs is faster)
 
-| kernel | kcs `-O0` | kcs `-O2` | kcs `-O1` | kcs `-O1 -mavx2 -mfma` | gcc `-O2` | gcc `-O3` | gcc `-O3 -march=native` | hand-written asm |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fib` | 5.38× | 4.86× | 1.88× | 1.89× | 1.01× | 1.00× | 0.96× | 1.50× |
-| `collatz` | 2.79× | 1.86× | **0.97×** | **0.96×** | 1.01× | 1.00× | 1.03× | **0.51×** |
-| `sieve` | 2.17× | 2.10× | 1.24× | 1.23× | 1.05× | 1.00× | 1.00× | 1.01× |
-| `saxpy` | 18.31× | 16.91× | 1.23× | **0.79×** | 1.39× | 1.00× | **0.46×** | 0.65× |
-| `matmul` | 22.14× | 16.41× | **0.80×** | **0.58×** | 1.31× | 1.00× | 0.64× | **0.32×** |
-| **geometric mean** | 6.67× | 5.55× | **1.17×** | **1.00×** | 1.14× | 1.00× | 0.78× | 0.70× |
+| | `fib` | `sieve` | `matmul` | `collatz` | `sqrt` | `isort` | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Rust | 0.63× | 1.13× | 1.19× | 1.21× | 0.16× | 1.28× | **0.78×** |
+| LuaJIT | 2.91× | 3.17× | 3.57× | 4.14× | 0.29× | 5.62× | **2.47×** |
+| Node.js | 2.63× | 1.49× | 2.97× | 11.90× | 0.19× | 2.66× | **2.04×** |
+| Lua 5.4 | 15.96× | 18.59× | 43.88× | 17.04× | 1.18× | 43.03× | **14.98×** |
+| Python | 25.56× | 22.17× | 153.12× | 51.63× | 3.62× | 141.58× | **36.32×** |
+
+The default `kcs` (no `-O1`) against the same languages — it is roughly level with LuaJIT and Node.js, and 6× and 15× faster than Lua 5.4 and Python:
+
+| | `fib` | `sieve` | `matmul` | `collatz` | `sqrt` | `isort` | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Rust | 0.30× | 0.50× | 0.31× | 0.49× | 0.16× | 0.25× | 0.31× |
+| LuaJIT | 1.36× | 1.40× | 0.92× | 1.67× | 0.29× | 1.09× | 0.99× |
+| Node.js | 1.24× | 0.65× | 0.77× | 4.80× | 0.19× | 0.52× | 0.82× |
+| Lua 5.4 | 7.48× | 8.17× | 11.30× | 6.88× | 1.18× | 8.35× | 6.01× |
+| Python | 11.99× | 9.75× | 39.44× | 20.83× | 3.62× | 27.47× | 14.56× |
+
+### Against hand-written assembly
+
+Two assembly versions of the same six kernels: **direct** (a straightforward scalar translation) and **tuned** (register tiling, `bsf` run-stripping, and so on).
+Ratios are time ÷ time, so above 1.0 means the first is slower.
+
+| | `fib` | `sieve` | `matmul` | `collatz` | `sqrt` | `isort` | geometric mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kcs `-O1` / asm direct | 0.84 | 0.80 | 1.13 | 1.00 | 1.87 | 1.16 | **1.09** |
+| kcs `-O1` / asm tuned | 1.53 | 1.00 | 3.77 | 1.44 | 12.20 | 1.56 | 2.33 |
+| kcs default / asm direct | 1.81 | 1.91 | 4.43 | 2.42 | 1.88 | 5.82 | 2.72 |
+| gcc `-O2` / asm tuned | 0.69 | 0.96 | 3.41 | 2.00 | 2.00 | 1.34 | 1.52 |
+| asm direct / asm tuned | 1.82 | 1.25 | 3.35 | 1.45 | 6.51 | 1.34 | 2.14 |
+
+### Matrix multiply and the tensor optimizer
+
+The GEMM-shaped loop that the tensor optimizer targets, timed on its own (81 M multiply-adds; `kcs -O1` unless noted):
+
+| | ms | ns per mul-add |
+|---|---:|---:|
+| kcs `-O1`, tensor optimizer on | 11.2 | 0.14 |
+| kcs `-O1 -fno-tensor-opt` | 15.7 | 0.19 |
+| previous kcs version, `-O1` | 17.6 | 0.22 |
+| kcs default | 208.8 | 2.58 |
+| gcc `-O2` / `-O3` / `-O3 -march=native` | 17.3 / 13.6 / 9.4 | 0.21 / 0.17 / 0.12 |
+| asm tuned (SSE2 4×4 tile) | 11.9 | 0.15 |
+| asm direct (scalar) | 39.8 | 0.49 |
+
+At two problem sizes, against every language:
+
+| | 300×300 ×3 ms | ns per mul-add | 600×600 ×1 ms | ns per mul-add |
+|---|---:|---:|---:|---:|
+| kcs `-O1` (tensor opt) | 11.2 | 0.139 | 60.6 | 0.281 |
+| kcs `-O1 -fno-tensor-opt` | 15.7 | 0.194 | 69.0 | 0.320 |
+| kcs `-O1 -mavx2` | 9.1 | 0.112 | 55.1 | 0.255 |
+| kcs `-O1 -march=native` | 9.0 | 0.111 | 54.4 | 0.252 |
+| kcs default (`-O2`) | 238.6 | 2.946 | 604.2 | 2.797 |
+| asm tuned (SSE2 register tile)¹ | 12.0 | 0.148 | – | – |
+| gcc `-O2` | 29.8 | 0.368 | 109.7 | 0.508 |
+| gcc `-O3` | 14.0 | 0.172 | 82.1 | 0.380 |
+| gcc `-O3 -march=native` | 9.9 | 0.122 | 65.6 | 0.304 |
+| Rust indexed `-O3` | 18.7 | 0.231 | 81.3 | 0.377 |
+| Rust iterators `-O3` | 17.0 | 0.209 | 81.0 | 0.375 |
+| Rust iterators `-O3 target-cpu=native` | 20.9 | 0.259 | 77.1 | 0.357 |
+| Node.js | 140.8 | 1.738 | 329.8 | 1.527 |
+| LuaJIT | 84.0 | 1.038 | 232.3 | 1.076 |
+| Lua 5.4 | 1,596 | 19.704 | 4,136 | 19.150 |
+| Python (pure) | 4,342 | 53.599 | 12,268 | 56.794 |
+
+<sub>¹ The tuned assembly is fixed at 300×300 ×3, so it has no 600×600 figure.</sub>
+
+Speed-up of `kcs -O1` with the tensor optimizer over each (above 1× means kcs is faster):
+
+| | 300×300 ×3 | 600×600 ×1 |
+|---|---:|---:|
+| kcs `-O1` without the optimizer | 1.40× | 1.14× |
+| kcs default (`-O2`) | 21× | 10× |
+| gcc `-O2` | 2.65× | 1.81× |
+| gcc `-O3` | 1.24× | 1.35× |
+| Rust (indexed / iterators) | 1.66× / 1.51× | 1.34× / 1.34× |
+| asm tuned | 1.07× | – |
+| Node.js | 12.5× | 5.4× |
+| LuaJIT | 7.5× | 3.8× |
+| Lua 5.4 | 142× | 68× |
+| Python | 386× | 202× |
+
+### A vectorizable kernel
+
+Four loops, 1.31 billion element-operations:
+
+| | ms | ns per element-op |
+|---|---:|---:|
+| kcs default | 2,553 | 1.948 |
+| kcs `-O1` (SSE2) | 558 | 0.426 |
+| kcs `-O1 -mavx2` | 226.5 | 0.173 |
+| gcc `-O3 -march=native` | 226.8 | 0.173 |
+| asm AVX2 (four loops, like the source) | 225.7 | 0.172 |
+| asm AVX2 fused (one pass) | 236.8 | 0.181 |
 
 ### How to read this
 
-* **`-O1` is the optimizer; the default `-O2` is not.** In `kcs`, `-O0`/`-O2`/`-O3`/`-Os` all select the stock one-pass generator (values live in memory slots, no register
-  allocation). It is 5–22× slower than GCC on tight loops. Use `-O1` (or `kcs build --release`) when speed matters.
-* **With `-O1`, KCS is competitive with GCC on this suite**: 1.17× `gcc -O3` by geometric mean, and 1.00× once `-mavx2 -mfma` is allowed. That comparison is generous to KCS,
-  because plain `gcc -O3` targets baseline x86-64 (SSE2). Against `gcc -O3 -march=native` — AVX2/FMA on both sides — `kcs -O1 -mavx2 -mfma` is **1.28× slower** overall.
-* **Where KCS wins:** `matmul` (63 ms vs 79 ms; 46 ms with AVX2+FMA vs 51 ms for `gcc -march=native`). The tensor pass jams four `k` iterations so each element of `C` is loaded and stored a
-  quarter as often, and the vectorizer turns the result into AVX2. `collatz` is a statistical tie at 0.96–0.97×.
-* **Where GCC wins:**
-  * `fib` (1.88×): GCC unrolls the recursion many levels deep (the generated function is 363 lines of assembly with a single real `call fib` left); `kcs -O1` inlines two levels.
-  * `saxpy` vs `-march=native` (0.46×): GCC fuses *two consecutive repetitions* of the loop into one pass over `y`, halving memory traffic — a loop-level transformation KCS does not do.
-  * `sieve` (1.24×): memory-bound byte stores; GCC's loop structure is simply tighter.
-* **Hand-written assembly is not automatically fastest.** It wins `matmul` (a 2×16 register tile kept in eight `ymm` accumulators across the whole `k` loop: 3.2× faster than `gcc -O3`) and `collatz`
-  (`bsf` strips every run of halvings at once instead of branching per step — same step count, fewer branches). It ties `sieve` (memory-bound), loses `fib` to GCC's recursion unrolling, and
-  loses `saxpy` to GCC's fused repetitions. The assembly was written to be straightforward and correct, not to be a theoretical lower bound.
+* **`-O1` is the optimizer; the default is not.** `-O0`/`-O2`/`-O3`/`-Os` all select the stock one-pass generator (values live in memory slots, no register allocation). Use `-O1`
+  (or `kcs build --release`) when speed matters: it is **2.5×** faster by geometric mean on the six kernels (1.48 vs 3.68 ns), and 21× faster on `matmul`'s GEMM loop.
+* **With `-O1`, KCS is in compiled-language territory.** It is **0.78×** Rust by geometric mean (1.30× slower) and **2.5× / 2.0×** faster than LuaJIT / Node.js. It beats Rust on four of the six kernels
+  (`sieve`, `matmul`, `collatz`, `isort`) by 13–28%.
+* **Where KCS loses:**
+  * `sqrt` loop (0.16× Rust): 16.2 ns per iteration, essentially the same as the default generator's 16.2 ns, so this kernel is most likely not being optimized at all by `-O1`. It is the single biggest
+    gap: on the other five kernels `kcs -O1` is about 5% ahead of Rust by geometric mean.
+  * `fib` (0.63× Rust): Rust unrolls the recursion much deeper than the two levels `kcs -O1` inlines.
+* **The tensor optimizer pays for itself.** Unroll-and-jam of the GEMM `k` loop is 1.40× faster at 300×300 and 1.14× at 600×600 than `-fno-tensor-opt`, and 1.57× faster than the previous release. `kcs -O1`
+  is 1.24× faster than `gcc -O3` at 300×300 (1.35× at 600×600) and, with `-mavx2`, level with `gcc -O3 -march=native` (9.1 vs 9.9 ms; 55.1 vs 65.6 ms).
+* **AVX2 closes the vector gap.** On the vectorizable kernel `kcs -O1 -mavx2` ties `gcc -O3 -march=native` and hand-written AVX2 assembly (0.173 ns per element-op each), and is 11× faster than default `kcs`.
+* **Hand-written assembly is not automatically fastest.** A straightforward scalar assembly translation is *slower* than `kcs -O1` on `fib` and `sieve` (ratios 0.84 and 0.80), ties on `collatz`, and is 1.09× slower overall. Tuning —
+  register tiles, `bsf` — is what opens a gap, mostly in `matmul` (3.8×) and the `sqrt` loop (12×).
+
+### Compile speed and binary size
+
+Speed is not only about generated code. `kcs` compiles a 20,006-line generated program in **63 ms**, against 1.2 s for `gcc -O0` and 6.0 s for `gcc -O2`:
+
+<p align="center"><img src="docs/assets/compile.svg" alt="Log-scale bars of seconds to compile a 20,000-line program with kcs, zig, go, gcc, rustc and nim" width="900"></p>
+
+| toolchain | 20 k-line compile | lines/s | six small programs (mean) | hello world | hello, stripped | 20 k-line binary |
+|---|---:|---:|---:|---:|---:|---:|
+| **kcs default** | **0.063 s** | **317,791** | **1.2 ms** | **4,096 B** | **4,096 B** | 471,040 B |
+| kcs `-O1` | 0.246 s | 81,377 | 1.8 ms | 4,096 B | 4,096 B | 364,544 B |
+| gcc `-O0` | 1.19 s | 16,748 | 25 ms | 15,960 B | 14,472 B | 527,408 B |
+| gcc `-O2` | 6.03 s | 3,319 | 37 ms | 15,960 B | 14,472 B | 304,136 B |
+| gcc `-O2 -static` | 7.16 s | 2,795 | 49 ms | 785,328 B | 706,576 B | 1,061,152 B |
+| g++ `-O2` | 6.14 s | 3,260 | 112 ms | 15,960 B | 14,472 B | 310,584 B |
+| rustc `opt-level=0` | 2.92 s | 6,862 | 187 ms | 13,249,656 B | 375,192 B | 15,440,008 B |
+| rustc `opt-level=3` | 3.54 s | 5,648 | 180 ms | 13,249,280 B | 375,192 B | 13,249,528 B |
+| go build | 1.00 s | 18,009 | 120 ms | 1,893,801 B | 1,231,928 B | 2,663,959 B |
+| zig Debug | 0.92 s | 21,693 | 609 ms | 10,442,466 B | 2,606,296 B | 20,142,925 B |
+| zig ReleaseFast | 2.24 s | 8,952 | 157 ms | 1,024,056 B | 8,144 B | 1,024,584 B |
+| zig ReleaseSmall | 93.4 s | 214 | 94 ms | 4,912 B | 2,432 B | 164,584 B |
+| nim `c -d:release` | 26.9 s | 669 | 1,809 ms | 88,512 B | 76,072 B | 1,912,920 B |
+
+Every toolchain's output on the large program was checked for correctness. `kcs` has the fastest compile in every column and the smallest unstripped hello world, but not the smallest binaries
+everywhere: `gcc -O2` (304 KB) and `zig ReleaseSmall` (165 KB) produce smaller 20 k-line binaries than `kcs` (471 KB default, 365 KB with `-O1`), and `zig ReleaseSmall` strips a hello world down to 2,432 B.
+Per-program numbers are in [`bench/data/`](bench/data/).
 
 ### Methodology and caveats
 
 | | |
 |---|---|
-| **Machine** | Intel Xeon @ 2.30 GHz (AVX2, FMA, AVX-512 capable), 2 vCPU cloud VM, Linux 6.18 |
-| **Toolchains** | `kcs 2.5.0` · GCC 13.3.0 (Ubuntu 24.04) · NASM 2.16.01 + `ld` |
-| **Timing** | wall clock around `fork`+`exec`+run (process start included — a static libc-free binary starts in ~0.14 ms, a dynamic GCC one in ~0.78 ms, negligible against 25–1700 ms kernels), best of 15 runs, configurations interleaved round-robin so machine drift hits all of them equally |
-| **Fairness** | C code uses `volatile` inputs so GCC cannot constant-fold the kernels; arrays are global and distinct (no aliasing questions); exact-integer data so FMA/reassociation cannot change a checksum |
-| **Algorithms** | KCS and C run *the same* algorithm. The assembly differs where noted (register tiling in `matmul`, `bsf` run-stripping in `collatz`, FMA in `saxpy`) — that is the point of hand-tuning |
-| **Limits** | Five micro-kernels on one shared VM are not SPEC. Absolute numbers will move on your hardware; the *ratios* are the interesting part. No PGO, no LTO |
+| **Pinning** | One pinned CPU. Best of 7 for compiled languages, 3 for JITs, 2 for Lua 5.4, 1 for Python |
+| **Work units** | Exact counts, so ns per unit is comparable across kernels and languages |
+| **Raw data** | [`bench/data/`](bench/data/): `languages.csv` (the table above), `benchmark_ns.csv` (a wider run that adds C, C++, Go and Nim), `compile_size_detail.csv` and `compile_size_summary.csv` |
+| **Limits** | Six micro-kernels are not SPEC. Absolute numbers will move on other hardware; the *ratios* are the interesting part. No PGO, no LTO. The Python figure is a single run |
 
-Reproduce everything (an x86-64 CPU with AVX2 + FMA; `gcc` and, on Linux, `nasm` + `ld`):
+`bench/data/benchmark_ns.csv` is a separate, wider run that also covers C, C++, Go and Nim. Its geometric means in ns per unit are C 0.97, C++ 0.98, Rust 1.19, Go 1.47, Nim 1.62, kcs `-O1` 1.53, LuaJIT 3.74, Node.js 3.21, kcs default 3.71, Lua 5.4 22.15
+and Python 53.06, so `kcs -O1` lands between Go and Nim in that run. It was measured separately from the tables above, so compare rows within one run rather than across them.
+
+The charts are drawn from the CSVs, so they cannot drift from the tables:
 
 ```sh
-python3 bench/run.py --runs 15              # builds all 40 binaries, checks the checksums, writes bench/results.{json,md}
-python3 docs/assets/generate.py             # redraws docs/assets/bench.svg from results.json
+python3 docs/assets/generate.py             # redraws bench.svg and compile.svg from bench/data/
 ```
 
-On **Windows**: `python bench\run.py --kcs bin\kcs.exe` (add `--gcc C:\path\to\gcc.exe` if MinGW-w64 isn't on `PATH`). Columns whose tool is missing are skipped; the
-hand-written assembly column is Linux-only because it makes Linux system calls. Windows results go to `bench/results-windows.{json,md}` and never overwrite the Linux numbers above.
+`bench/run.py` is the earlier five-kernel harness (`kcs` vs GCC vs hand-written assembly, `bench/kc/ c/ asm/`); it still runs and writes `bench/results.{json,md}`, but those results no longer feed the charts above.
 
 ## Status and honest limitations
 
@@ -385,8 +500,8 @@ bin/kcs  bin/kcs.exe        seed compiler for Linux x86-64 / Windows (built by t
 src/                        the compiler: lexer, parser, checker, -O1, encoders, container writers, CLI, packages, TLS
 lib/                        MCU helper libraries: rv, mcu, hal, i2c, spi, uart, can, usb
 examples/                   hello_linux · hello_win · blink_rv32 · tutorial/ (the 15 programs of LANGUAGE.md + check.sh)
-tests/                      test programs, golden outputs and emulators; run.sh drives ~250 checks, tests/rv/ holds the RISC-V/AArch64 emulator
-bench/                      KCS vs GCC vs hand-written assembly: kc/ c/ asm/ run.py results.json
+tests/                      test programs, golden outputs and emulators; run.sh drives ~260 checks, tests/rv/ holds the RISC-V/AArch64 emulator
+bench/                      benchmarks: data/ (CSVs behind the charts) · kc/ c/ asm/ run.py (five-kernel KCS vs GCC vs asm harness)
 contrib/                    stage0 seed rebuild, shell completions, generators
 LANGUAGE.md                 illustrated language tutorial
 docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in the README and tutorial, and their generators)
