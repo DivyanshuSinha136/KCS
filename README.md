@@ -14,6 +14,14 @@
   <a href="#the-language">Language</a> ·
   <a href="LANGUAGE.md">Tutorial</a> ·
   <a href="FUNCTION.md">Functions</a> ·
+  <a href="GRAMMAR.md">Grammar</a> ·
+  <a href="kcs.toml.md">kcs.toml</a> ·
+  <a href="RISCV.md">RISC-V</a> ·
+  <a href="POINTER.md">Pointers</a> ·
+  <a href="STRUCT.md">Structures</a> ·
+  <a href="PACKAGE-PUBLISH.md">Publishing</a> ·
+  <a href="CLI.md">CLI</a> ·
+  <a href="ERROR.md">Errors</a> ·
   <a href="#targets">Targets</a> ·
   <a href="#the--o1-optimizer">Optimizer</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -110,6 +118,37 @@ Errors carry stable codes and a one-line fix hint; `-fdiagnostics-format=json` e
 Everything is documented in **[docs/REFERENCE.md](docs/REFERENCE.md)** (the full command, language, built-in and target reference).
 </details>
 
+## GitHub Actions
+
+The repository is also a **composite action** that installs `kcs` for the runner's platform and can prove, on that runner, that the compiler rebuilds itself.
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest          # or windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: OWNER/REPO@v1         # this repository
+        with:
+          verify-bootstrap: true    # kcs -> kcc2 -> kcc3 must be byte-identical (default)
+      - run: kcs build --release
+```
+
+| | |
+|---|---|
+| **Linux x86-64** | uses `bin/kcs`; verification runs `sh bootstrap.sh` |
+| **Windows x86-64** | uses `bin/kcs.exe`; verification runs `bootstrap.bat` |
+| **macOS, ARM runners** | refused with a clear error: there is no tested macOS build, and `kcs` itself is an x86-64 executable |
+
+| input | default | meaning |
+|---|---|---|
+| `verify-bootstrap` | `true` | rebuild `kcs` with itself twice and fail the job unless the last two generations are identical. The verified build is the one installed |
+| `add-to-path` | `true` | put `kcs` on `PATH` for the following steps |
+
+Outputs: `kcs-path`, `kcs-version`, `kcs-sha256`, `bootstrap-verified`. The action works on a private copy, so it never modifies the checkout, and writes the version and hash to the job summary.
+
+This repository's own workflows are in [`.github/workflows/`](.github/workflows/): **`ci.yml`** runs the action on Linux and Windows, checks that the shipped `bin/kcs`, `kcs.exe` and `kcs.macos` are exactly what `kcs` produces, then runs the regression suite and the tutorial check; **`release.yml`** repeats the reproducibility check on a `v*` tag and publishes the binaries with `SHA256SUMS`.
+
 ## Self-hosting
 
 <p align="center"><img src="docs/assets/bootstrap.svg" alt="bin/kcs compiles src/main.kc into kcc2, kcc2 compiles it into kcc3, and cmp shows both are byte-identical" width="900"></p>
@@ -205,7 +244,7 @@ sum of squares: 385
 | **Built-ins** | `print`/`printf` (C-exact float formatting), `alloc`/`free` with leak and double-free detection, `qsort`, string and math functions — only what a program calls is emitted ([full list](FUNCTION.md)) |
 
 **New to KingCobra?** Start with the illustrated, runnable **[language tutorial → LANGUAGE.md](LANGUAGE.md)** (fourteen chapters, every program verified).
-Every built-in function, with examples, is in **[FUNCTION.md](FUNCTION.md)**. The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
+The grammar, with railroad diagrams and a guide to writing libraries and packages, is in **[GRAMMAR.md](GRAMMAR.md)**. Every key of the project file, with dependencies, `kcs.lock` and publishing, is in **[kcs.toml.md](kcs.toml.md)**. Writing for RISC-V — bare metal, your own kernel and Linux programs — is in **[RISCV.md](RISCV.md)**. How pointers are defined, work and are cast is in **[POINTER.md](POINTER.md)**. Structures — fields, copies, methods, layout, packed structs and unions — are in **[STRUCT.md](STRUCT.md)**. Publishing your own packages — layout, versions, tags, registries, yanking and CI — is in **[PACKAGE-PUBLISH.md](PACKAGE-PUBLISH.md)**. Every `kcs` command, option, target, error code and environment variable is in **[CLI.md](CLI.md)**. Every error — what it means, why it happens and how to fix it — is in **[ERROR.md](ERROR.md)**. Every built-in function, with examples, is in **[FUNCTION.md](FUNCTION.md)**. The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 ## Targets
 
@@ -508,6 +547,16 @@ bench/                      benchmarks: data/ (CSVs behind the charts) · kc/ c/
 contrib/                    stage0 seed rebuild, shell completions, generators
 LANGUAGE.md                 illustrated language tutorial
 FUNCTION.md                 the built-in functions, with pictures
+GRAMMAR.md                  the full grammar, railroad diagrams, how to write libraries and packages
+kcs.toml.md                 every kcs.toml key, dependencies, kcs.lock, publishing
+RISCV.md                    RISC-V: bare metal, own kernel, Linux programs
+POINTER.md                  pointers: define, work, arithmetic, casts, heap
+STRUCT.md                   structures: fields, copies, methods, layout, unions
+PACKAGE-PUBLISH.md          publishing packages: tags, registries, yank, CI
+CLI.md                      the kcs command line: commands, options, targets, error codes
+ERROR.md                    every error explained: cause, fix, silent traps, runtime failures
+action.yml                  composite GitHub Action: installs kcs, verifies the bootstrap
+.github/workflows/          ci.yml and release.yml
 docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in the README and tutorial, and their generators)
 man/kcs.1                   manual page
 bootstrap.sh  bootstrap.bat  Makefile
