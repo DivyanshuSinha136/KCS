@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-labelledby="t d">
+<title id="t">Where errors come from</title>
+<desc id="d">Reading, parsing, names, types, flow, program checks and code emission each have their own error-code family.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="299" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">WHERE AN ERROR COMES FROM</text><text x="30" y="60" font-size="19" font-weight="700">Each stage has its own family of codes</text>
+<rect x="26" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#a5d6ff" stroke-opacity=".85"/><text x="82" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#a5d6ff">read</text><text x="82" y="150" text-anchor="middle" font-size="11" class="m">KC0604</text><text x="82" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">file not found</text>
+<path d="M140 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="150" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#d2a8ff" stroke-opacity=".85"/><text x="206" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#d2a8ff">lex + parse</text><text x="206" y="150" text-anchor="middle" font-size="11" class="m">KC01xx</text><text x="206" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">syntax</text>
+<path d="M264 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="274" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#58a6ff" stroke-opacity=".85"/><text x="330" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#58a6ff">names</text><text x="330" y="150" text-anchor="middle" font-size="11" class="m">KC02xx</text><text x="330" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">who is that?</text>
+<path d="M388 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="398" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#f0b429" stroke-opacity=".85"/><text x="454" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#f0b429">types</text><text x="454" y="150" text-anchor="middle" font-size="11" class="m">KC03xx KC04xx</text><text x="454" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">does it fit?</text>
+<path d="M512 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="522" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#f0883e" stroke-opacity=".85"/><text x="578" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#f0883e">flow + calls</text><text x="578" y="150" text-anchor="middle" font-size="11" class="m">KC05xx</text><text x="578" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">loops, match, try</text>
+<path d="M636 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="646" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#2dd4bf" stroke-opacity=".85"/><text x="702" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#2dd4bf">program</text><text x="702" y="150" text-anchor="middle" font-size="11" class="m">KC06xx KC07xx</text><text x="702" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">entry, imports</text>
+<path d="M760 148 h8" stroke="#6e7681" stroke-width="2"/>
+<rect x="770" y="96" width="112" height="104" rx="12" fill="#161b22" stroke="#7ee787" stroke-opacity=".85"/><text x="826" y="124" text-anchor="middle" font-size="13" font-weight="800" style="fill:#7ee787">emit</text><text x="826" y="150" text-anchor="middle" font-size="11" class="m">KC08xx KC09xx</text><text x="826" y="176" text-anchor="middle" font-size="10.5" style="fill:#8b949e">limits, globals</text>
+<circle r="6" fill="#ff7b72"><animateMotion dur="7s" repeatCount="indefinite" path="M26 216 H874"/></circle><path d="M26 216 H874" stroke="#30363d" stroke-dasharray="4 6"/>
+<text x="30" y="250" font-size="12.5" style="fill:#8b949e">a syntax error usually ends the run; later stages can report several errors, and the first one is often the cause of the rest</text>
+<text x="30" y="272" font-size="12.5" style="fill:#8b949e">before all of it: the command line (KD00xx) · after all of it: the program running (exit codes)</text>
+</svg>

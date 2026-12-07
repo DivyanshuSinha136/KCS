@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-labelledby="t d">
+<title id="t">Profiles</title>
+<desc id="d">The debug profile is -O0 with symbols, the release profile is -O1 without; the hello program is 16.6 KB against 8.0 KB.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="299" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">PROFILES</text><text x="30" y="60" font-size="19" font-weight="700">debug for the edit loop, --release for shipping</text>
+<text x="30" y="108" font-size="15" font-weight="800" class="m" style="fill:#58a6ff">debug</text><text x="30" y="128" font-size="11.5" style="fill:#8b949e">-O0 -g  ·  symbols</text>
+<rect x="170" y="92" width="420" height="34" rx="8" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff"><animate attributeName="width" values="0;420;420" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="602" y="114" font-size="12.5" class="m">build/debug/hello  16.6 KB</text>
+<text x="30" y="178" font-size="15" font-weight="800" class="m" style="fill:#7ee787">release</text><text x="30" y="198" font-size="11.5" style="fill:#8b949e">-O1  ·  no symbols</text>
+<rect x="170" y="162" width="202" height="34" rx="8" fill="#7ee787" fill-opacity=".2" stroke="#7ee787"><animate attributeName="width" values="0;202;202" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="384" y="184" font-size="12.5" class="m">build/release/hello  8.0 KB</text>
+<text x="30" y="258" font-size="12" style="fill:#8b949e">hello world, measured with kcs 2.6.0 on Linux — your sizes will differ with your code</text>
+</svg>

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 262" width="900" height="262" role="img" aria-labelledby="t d">
+<title id="t">Exit status</title>
+<desc id="d">0 success, 1 compile errors or failed tests, 2 usage errors.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="261" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">EXIT STATUS</text><text x="30" y="60" font-size="19" font-weight="700">What a script can rely on</text>
+<circle cx="52" cy="102" r="17" fill="#7ee787" fill-opacity=".16" stroke="#7ee787" stroke-width="2.5"><animate attributeName="fill-opacity" values=".1;.5;.1" dur="3s" begin="0s" repeatCount="indefinite"/></circle><text x="52" y="108" text-anchor="middle" font-size="17" font-weight="800" class="m">0</text><text x="86" y="108" font-size="14">success</text>
+<circle cx="52" cy="152" r="17" fill="#ff7b72" fill-opacity=".16" stroke="#ff7b72" stroke-width="2.5"><animate attributeName="fill-opacity" values=".1;.5;.1" dur="3s" begin="1s" repeatCount="indefinite"/></circle><text x="52" y="158" text-anchor="middle" font-size="17" font-weight="800" class="m">1</text><text x="86" y="158" font-size="14">compile errors · failed tests · warnings under -Werror</text>
+<circle cx="52" cy="202" r="17" fill="#f0b429" fill-opacity=".16" stroke="#f0b429" stroke-width="2.5"><animate attributeName="fill-opacity" values=".1;.5;.1" dur="3s" begin="2s" repeatCount="indefinite"/></circle><text x="52" y="208" text-anchor="middle" font-size="17" font-weight="800" class="m">2</text><text x="86" y="208" font-size="14">usage errors (bad command line, missing manifest)</text>
+<text x="30" y="250" font-size="12" style="fill:#8b949e">kcs run returns the program's own exit status</text>
+</svg>

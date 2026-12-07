@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-labelledby="t d">
+<title id="t">stop icon</title>
+<desc id="d">Animated icon: stop.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="95" height="95" rx="22" fill="#161b22" stroke="#30363d"/><rect x=".5" y=".5" width="95" height="95" rx="22" fill="#ff7b72" opacity=".06"/><path d="M32 14 H64 L82 32 V64 L64 82 H32 L14 64 V32 Z" fill="#ff7b72" fill-opacity=".16" stroke="#ff7b72" stroke-width="3.5" stroke-linejoin="round"/><path d="M34 34 L62 62 M62 34 L34 62" stroke="#ff7b72" stroke-width="5" stroke-linecap="round"><animate attributeName="opacity" values="1;.3;1" dur="1.8s" repeatCount="indefinite"/></path>
+</svg>
