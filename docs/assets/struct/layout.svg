@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 330" width="900" height="330" role="img" aria-labelledby="t d">
+<title id="t">Struct memory layout</title>
+<desc id="d">Point is two 8-byte ints back to back; User is a pointer, an int and a bool with padding after the bool.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="329" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">IN MEMORY</text><text x="30" y="60" font-size="19" font-weight="700">A struct is its fields laid side by side</text>
+<text x="30" y="96" font-size="13" class="m" style="fill:#e6edf3">struct Point { x: int, y: int }      sizeof = 16</text>
+<rect x="30" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="55.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">0</text>
+<rect x="82" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="107.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">1</text>
+<rect x="134" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="159.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">2</text>
+<rect x="186" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="211.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">3</text>
+<rect x="238" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="263.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">4</text>
+<rect x="290" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="315.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">5</text>
+<rect x="342" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="367.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">6</text>
+<rect x="394" y="110" width="50" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="419.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">7</text>
+<rect x="446" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="471.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">8</text>
+<rect x="498" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="523.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">9</text>
+<rect x="550" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="575.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">10</text>
+<rect x="602" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="627.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">11</text>
+<rect x="654" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="679.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">12</text>
+<rect x="706" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="731.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">13</text>
+<rect x="758" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="783.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">14</text>
+<rect x="810" y="110" width="50" height="34" rx="4" fill="#7ee787" fill-opacity=".2" stroke="#7ee787" stroke-opacity=".8"/>
+<text x="835.0" y="158" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">15</text>
+<text x="237.0" y="131" text-anchor="middle" font-size="12" font-weight="700" class="m" style="fill:#58a6ff">x</text>
+<text x="653.0" y="131" text-anchor="middle" font-size="12" font-weight="700" class="m" style="fill:#7ee787">y</text>
+<text x="30" y="196" font-size="13" class="m" style="fill:#e6edf3">struct User { name: string, age: int, ok: bool }      sizeof = 24</text>
+<rect x="30" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="46.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">0</text>
+<rect x="64" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="80.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">1</text>
+<rect x="98" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="114.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">2</text>
+<rect x="132" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="148.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">3</text>
+<rect x="166" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="182.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">4</text>
+<rect x="200" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="216.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">5</text>
+<rect x="234" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="250.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">6</text>
+<rect x="268" y="210" width="32" height="34" rx="4" fill="#d2a8ff" fill-opacity=".2" stroke="#d2a8ff" stroke-opacity=".8"/>
+<text x="284.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">7</text>
+<rect x="302" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="318.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">8</text>
+<rect x="336" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="352.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">9</text>
+<rect x="370" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="386.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">10</text>
+<rect x="404" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="420.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">11</text>
+<rect x="438" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="454.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">12</text>
+<rect x="472" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="488.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">13</text>
+<rect x="506" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="522.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">14</text>
+<rect x="540" y="210" width="32" height="34" rx="4" fill="#58a6ff" fill-opacity=".2" stroke="#58a6ff" stroke-opacity=".8"/>
+<text x="556.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">15</text>
+<rect x="574" y="210" width="32" height="34" rx="4" fill="#f0b429" fill-opacity=".2" stroke="#f0b429" stroke-opacity=".8"/>
+<text x="590.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">16</text>
+<rect x="608" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="624.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">17</text>
+<rect x="642" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="658.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">18</text>
+<rect x="676" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="692.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">19</text>
+<rect x="710" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="726.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">20</text>
+<rect x="744" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="760.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">21</text>
+<rect x="778" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="794.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">22</text>
+<rect x="812" y="210" width="32" height="34" rx="4" fill="none" stroke="#6e7681" stroke-dasharray="3 3"/>
+<text x="828.0" y="258" text-anchor="middle" font-size="9" class="m" style="fill:#6e7681">23</text>
+<text x="165.0" y="231" text-anchor="middle" font-size="12" font-weight="700" class="m" style="fill:#d2a8ff">name</text>
+<text x="437.0" y="231" text-anchor="middle" font-size="12" font-weight="700" class="m" style="fill:#58a6ff">age</text>
+<text x="590.0" y="231" text-anchor="middle" font-size="12" font-weight="700" class="m" style="fill:#f0b429">ok</text>
+<rect x="30" y="204" width="52" height="46" rx="6" fill="none" stroke="#f0b429" stroke-width="2"><animate attributeName="x" values="30;98;166;30" keyTimes="0;.4;.8;1" dur="6s" repeatCount="indefinite" calcMode="discrete"/><animate attributeName="width" values="274;274;34;274" keyTimes="0;.4;.8;1" dur="6s" repeatCount="indefinite" calcMode="discrete"/></rect>
+<text x="30" y="296" font-size="12" style="fill:#8b949e">fields follow each other in declaration order; a dashed cell is padding. p.y lives at offsetof(Point, y) = 8 bytes after p</text>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 270" width="900" height="270" role="img" aria-labelledby="t d">
+<title id="t">Union overlay</title>
+<desc id="d">A u32, two u16 and four u8 share the same four bytes of a union.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="269" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">union</text><text x="30" y="60" font-size="19" font-weight="700">Fields share the same bytes</text>
+<text x="30" y="92" font-size="12.5" class="m" style="fill:#e6edf3">union Word { whole: u32, half: u16[2], bytes: u8[4] }      w.whole = 0x11223344</text>
+<rect x="30" y="104" width="104" height="40" rx="8" fill="#7ee787" fill-opacity="0.14" stroke="#7ee787" stroke-opacity=".85"/><text x="82.0" y="122.0" text-anchor="middle" font-size="14" font-weight="700" class="m" style="fill:#e6edf3">0x44</text><text x="82.0" y="137.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">byte 0</text>
+<rect x="140" y="104" width="104" height="40" rx="8" fill="#7ee787" fill-opacity="0.14" stroke="#7ee787" stroke-opacity=".85"/><text x="192.0" y="122.0" text-anchor="middle" font-size="14" font-weight="700" class="m" style="fill:#e6edf3">0x33</text><text x="192.0" y="137.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">byte 1</text>
+<rect x="250" y="104" width="104" height="40" rx="8" fill="#7ee787" fill-opacity="0.14" stroke="#7ee787" stroke-opacity=".85"/><text x="302.0" y="122.0" text-anchor="middle" font-size="14" font-weight="700" class="m" style="fill:#e6edf3">0x22</text><text x="302.0" y="137.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">byte 2</text>
+<rect x="360" y="104" width="104" height="40" rx="8" fill="#7ee787" fill-opacity="0.14" stroke="#7ee787" stroke-opacity=".85"/><text x="412.0" y="122.0" text-anchor="middle" font-size="14" font-weight="700" class="m" style="fill:#e6edf3">0x11</text><text x="412.0" y="137.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">byte 3</text>
+<rect x="30" y="152" width="436" height="26" rx="6" fill="#58a6ff" fill-opacity=".16" stroke="#58a6ff"/><text x="248" y="170" text-anchor="middle" font-size="12" class="m" style="fill:#e6edf3">whole = 0x11223344</text>
+<rect x="30" y="184" width="216" height="26" rx="6" fill="#d2a8ff" fill-opacity=".16" stroke="#d2a8ff"/><text x="138" y="202" text-anchor="middle" font-size="12" class="m" style="fill:#e6edf3">half[0] = 0x3344</text>
+<rect x="250" y="184" width="216" height="26" rx="6" fill="#d2a8ff" fill-opacity=".16" stroke="#d2a8ff"/><text x="358" y="202" text-anchor="middle" font-size="12" class="m" style="fill:#e6edf3">half[1] = 0x1122</text>
+<rect x="30" y="104" width="104" height="40" rx="8" fill="none" stroke="#f0b429" stroke-width="2.5"><animate attributeName="x" values="30;140;250;360;30" dur="6s" repeatCount="indefinite" calcMode="discrete"/></rect>
+<text x="500" y="124" font-size="12" style="fill:#8b949e">the size is the largest member (4)</text><text x="500" y="146" font-size="12" style="fill:#8b949e">the CPU is little-endian: low byte first</text><text x="500" y="168" font-size="12" style="fill:#8b949e">nothing records which field is valid —</text><text x="500" y="190" font-size="12" style="fill:#8b949e">keep a tag field next to the union</text>
+</svg>

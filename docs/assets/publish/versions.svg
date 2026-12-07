@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 270" width="900" height="270" role="img" aria-labelledby="t d">
+<title id="t">Versions</title>
+<desc id="d">Each version is published once; a bad version is yanked, not deleted.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="269" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">VERSIONS ARE FOREVER</text><text x="30" y="60" font-size="19" font-weight="700">Publish a new number; yank a bad one</text>
+<path d="M50 140 H850" stroke="#30363d" stroke-width="3"/>
+<circle cx="110" cy="140" r="14" fill="#161b22" stroke="#ff7b72" stroke-width="3"><animate attributeName="r" values="12;16;12" dur="3s" begin="0.0s" repeatCount="indefinite"/></circle><text x="110" y="108" text-anchor="middle" font-size="15" font-weight="800" class="m" style="fill:#ff7b72">v1.0.0</text><text x="110" y="182" text-anchor="middle" font-size="12" style="fill:#8b949e">yanked</text>
+<circle cx="330" cy="140" r="14" fill="#161b22" stroke="#7ee787" stroke-width="3"><animate attributeName="r" values="12;16;12" dur="4s" begin="0.4s" repeatCount="indefinite"/></circle><text x="330" y="108" text-anchor="middle" font-size="15" font-weight="800" class="m" style="fill:#7ee787">v1.1.0</text><text x="330" y="182" text-anchor="middle" font-size="12" style="fill:#8b949e">ok</text>
+<circle cx="550" cy="140" r="14" fill="#161b22" stroke="#7ee787" stroke-width="3"><animate attributeName="r" values="12;16;12" dur="3s" begin="0.8s" repeatCount="indefinite"/></circle><text x="550" y="108" text-anchor="middle" font-size="15" font-weight="800" class="m" style="fill:#7ee787">v1.2.0</text><text x="550" y="182" text-anchor="middle" font-size="12" style="fill:#8b949e">ok</text>
+<circle cx="770" cy="140" r="14" fill="#161b22" stroke="#58a6ff" stroke-width="3"><animate attributeName="r" values="12;16;12" dur="4s" begin="1.2000000000000002s" repeatCount="indefinite"/></circle><text x="770" y="108" text-anchor="middle" font-size="15" font-weight="800" class="m" style="fill:#58a6ff">v2.0.0</text><text x="770" y="182" text-anchor="middle" font-size="12" style="fill:#8b949e">next</text>
+<text x="30" y="226" font-size="12.5" class="m" style="fill:#e6edf3">same number twice → "already in the registry (versions are immutable: bump the version)"</text>
+<text x="30" y="248" font-size="12.5" class="m" style="fill:#e6edf3">kcs yank greetlib@1.0.0 → hidden from new projects; locked projects keep working</text>
+</svg>

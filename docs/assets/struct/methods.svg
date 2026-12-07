@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 270" width="900" height="270" role="img" aria-labelledby="t d">
+<title id="t">Methods</title>
+<desc id="d">p.shift(10,10) passes the address of p as self, so the method changes p.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="269" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">METHODS</text><text x="30" y="60" font-size="19" font-weight="700">impl adds functions; self is a pointer</text>
+<rect x="40" y="96" width="250" height="64" rx="8" fill="#58a6ff" fill-opacity="0.13" stroke="#58a6ff" stroke-opacity=".85"/><text x="165.0" y="126.0" text-anchor="middle" font-size="13" font-weight="700" class="m" style="fill:#e6edf3">p.shift(10, 10)</text><text x="165.0" y="141.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">method call on a variable</text>
+<path d="M292 128 H388" stroke="#f0b429" stroke-width="2.5" stroke-dasharray="7 5"><animate attributeName="stroke-dashoffset" from="24" to="0" dur="1.3s" repeatCount="indefinite"/></path><polygon points="390,128 380,122 380,134" fill="#f0b429"/><text x="340" y="118" text-anchor="middle" font-size="10.5" class="m" style="fill:#f0b429">&amp;p</text>
+<rect x="392" y="96" width="250" height="64" rx="8" fill="#d2a8ff" fill-opacity="0.13" stroke="#d2a8ff" stroke-opacity=".85"/><text x="517.0" y="126.0" text-anchor="middle" font-size="13" font-weight="700" class="m" style="fill:#e6edf3">fn shift(self, dx, dy)</text><text x="517.0" y="141.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">self == &amp;p, so self.x += dx writes p</text>
+<path d="M644 128 H700" stroke="#7ee787" stroke-width="2.5"/>
+<rect x="702" y="96" width="160" height="64" rx="8" fill="#7ee787" fill-opacity="0.13" stroke="#7ee787" stroke-opacity=".85"/><text x="782.0" y="126.0" text-anchor="middle" font-size="13" font-weight="700" class="m" style="fill:#e6edf3">p { 13, 14 }</text><text x="782.0" y="141.0" text-anchor="middle" font-size="10.5" class="m" style="fill:#8b949e">changed</text>
+<text x="30" y="204" font-size="12.5" class="m" style="fill:#e6edf3">Point.origin()  ·  no self: called on the type</text>
+<text x="30" y="228" font-size="12" style="fill:#8b949e">the receiver must be a variable, a field or an element (an lvalue): P.mk(2).len2() is rejected — store the value first</text>
+</svg>
