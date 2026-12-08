@@ -56,7 +56,13 @@ runs:
         for item in bin src lib bootstrap.sh bootstrap.bat; do
           [ -e "$ACTION_PATH/$item" ] && cp -R "$ACTION_PATH/$item" "$dest/"
         done
-        if [ "$RUNNER_OS" = "Windows" ]; then exe="$dest/bin/kcs.exe"; else exe="$dest/bin/kcs"; chmod +x "$exe"; fi
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # Keep only the Windows build: bin/ goes on PATH, and Git Bash would otherwise resolve `kcs` to the Linux ELF.
+          rm -f "$dest/bin/kcs" "$dest/bin/kcs.macos"
+          exe="$dest/bin/kcs.exe"
+        else
+          exe="$dest/bin/kcs"; chmod +x "$exe"
+        fi
         [ -f "$exe" ] || { echo "::error::$exe is missing from the action checkout"; exit 1; }
         echo "KCS_HOME=$dest" >> "$GITHUB_ENV"
 
