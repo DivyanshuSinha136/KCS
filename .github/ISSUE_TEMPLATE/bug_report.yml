@@ -1,0 +1,38 @@
+name: Bug report
+description: The compiler crashed, rejected valid code, or produced a wrong program
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: kcs version
+      description: Output of `kcs version`
+      placeholder: kcs (KingCobra Compiler Suite) 2.6.0
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host
+      options: [Linux x86-64, Windows x86-64, macOS (Intel), macOS (Apple Silicon, Rosetta 2), Other]
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command line
+      placeholder: kcs prog.kc -O1 --target=windows -o prog.exe
+  - type: textarea
+    id: source
+    attributes:
+      label: Smallest program that shows it
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behaviour
+      description: Paste the full error, including any `KC` code. A `KC9901` is an internal compiler error.
+    validations:
+      required: true

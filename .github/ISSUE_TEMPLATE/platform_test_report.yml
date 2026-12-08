@@ -1,0 +1,36 @@
+name: Platform test report
+description: Results from real macOS, AArch64 or RISC-V hardware
+labels: ["testing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        macOS, AArch64 and RISC-V output has so far been verified in emulators only. Real-hardware results are very welcome, passes as well as failures.
+  - type: input
+    id: version
+    attributes:
+      label: kcs version
+      placeholder: kcs (KingCobra Compiler Suite) 2.6.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [macOS Intel, macOS Apple Silicon (Rosetta 2), AArch64 Linux (Raspberry Pi OS), AArch64 bare metal, RISC-V 64 Linux, RISC-V bare metal, Other]
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: OS version and hardware or board
+      placeholder: macOS 14.5, MacBook Air M2
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran and what happened
+      description: For macOS, `sh tests/macos_smoke.sh` and its output. For other targets, the command and the result.
+    validations:
+      required: true
