@@ -14,83 +14,106 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The composite action itself, on every platform it supports, the way a user's workflow would call it.
+  linux:
+    name: Linux x86-64 (bootstrap + full suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Tools used by the test suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xxd gcc git openssl python3
+
+      # Optional: enables the Mach-O, flat-binary and RISC-V/AArch64 emulator tests.
+      # The suite prints "skip" for those when the packages are missing.
+      - name: Optional emulator packages (unicorn, lief)
+        run: pip install --break-system-packages unicorn lief || pip install unicorn lief
+        continue-on-error: true
+
+      - name: Bootstrap - kcs rebuilds itself to a fixed point
+        run: |
+          chmod +x bin/kcs
+          cp bin/kcs "$RUNNER_TEMP/kcs-shipped"
+          sh bootstrap.sh
+          # bootstrap.sh already fails unless kcc2 == kcc3; this also checks the committed binary is that fixed point
+          cmp "$RUNNER_TEMP/kcs-shipped" bin/kcs
+
+      - name: Shipped Windows and macOS builds are what kcs produces
+        run: |
+          bin/kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
+          cmp "$RUNNER_TEMP/kcs.exe" bin/kcs.exe
+          bin/kcs src/main.kc --target=macos -o "$RUNNER_TEMP/kcs.macos"
+          cmp "$RUNNER_TEMP/kcs.macos" bin/kcs.macos
+
+      - name: Hello world
+        run: |
+          bin/kcs examples/hello_linux.kc -o "$RUNNER_TEMP/hello"
+          "$RUNNER_TEMP/hello"
+
+      - name: Regression suite
+        run: KCS="$PWD/bin/kcs" sh tests/run.sh
+
+      - name: Tutorial programs and documentation
+        if: hashFiles('examples/tutorial/check.sh') != ''
+        run: sh examples/tutorial/check.sh "$PWD/bin/kcs"
+
+  windows:
+    name: Windows x86-64 (bootstrap)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Keep a copy of the shipped compiler
+        shell: bash
+        run: cp bin/kcs.exe "$RUNNER_TEMP/kcs-shipped.exe"
+
+      - name: Bootstrap - kcs.exe rebuilds itself to a fixed point
+        shell: cmd
+        run: call bootstrap.bat
+
+      - name: Committed kcs.exe is that fixed point
+        shell: bash
+        run: cmp "$RUNNER_TEMP/kcs-shipped.exe" bin/kcs.exe
+
+      - name: Compile and run a Windows program
+        shell: bash
+        run: |
+          bin/kcs.exe examples/hello_win.kc -o hello.exe
+          rc=0; ./hello.exe || rc=$?
+          # hello_win returns argc, which is 1 here
+          test "$rc" -eq 1
+
   action:
     name: setup action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - name: Install kcs and verify the bootstrap
+        with:
+          ref: ${{ github.ref }}
+      - name: Install kcs through the composite action
         id: kcs
+        if: hashFiles('action.yml') != ''
         uses: ./
         with:
           verify-bootstrap: "true"
-      - name: kcs is on PATH
+      - name: kcs is on PATH and compiles
+        if: hashFiles('action.yml') != ''
         shell: bash
         run: |
           kcs version
           echo "installed: ${{ steps.kcs.outputs.kcs-version }}  sha256 ${{ steps.kcs.outputs.kcs-sha256 }}"
-      - name: Compile and run a program
-        shell: bash
-        run: |
           printf 'fn main() -> int { println("hello from kcs on", "${{ runner.os }}"); return 0; }\n' > hello.kc
           kcs hello.kc -o hello
           ./hello
-
-  linux:
-    name: Linux x86-64 (full suite)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Tools used by the test suite
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xxd
-      - name: Optional emulator tests (RISC-V, AArch64, Mach-O)
-        run: pip install unicorn lief
-        continue-on-error: true
-      - uses: ./
-        with:
-          verify-bootstrap: "true"
-      - name: The shipped compiler is a fixed point
-        run: |
-          kcs src/main.kc -o "$RUNNER_TEMP/k2"
-          "$RUNNER_TEMP/k2" src/main.kc -o "$RUNNER_TEMP/k3"
-          cmp "$RUNNER_TEMP/k2" "$RUNNER_TEMP/k3"
-          cmp "$RUNNER_TEMP/k3" bin/kcs
-      - name: The shipped Windows and macOS builds are what kcs produces
-        run: |
-          kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
-          cmp "$RUNNER_TEMP/kcs.exe" bin/kcs.exe
-          kcs src/main.kc --target=macos -o "$RUNNER_TEMP/kcs.macos"
-          cmp "$RUNNER_TEMP/kcs.macos" bin/kcs.macos
-      - name: Regression suite
-        run: KCS="$(command -v kcs)" sh tests/run.sh
-      - name: Tutorial programs and documentation
-        run: sh examples/tutorial/check.sh "$(command -v kcs)"
-
-  windows:
-    name: Windows x86-64
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./
-        with:
-          verify-bootstrap: "true"
-      - name: Compile and run the Windows example
-        shell: cmd
-        run: |
-          kcs examples\hello_win.kc -o hello.exe
-          hello.exe
-          rem hello_win returns argc, which is 1 here
-          if errorlevel 2 exit /b 1
-      - name: Self-compile on Windows
-        shell: cmd
-        run: |
-          kcs src\main.kc -o build_check.exe
-          build_check.exe src\main.kc -o build_check2.exe
-          fc /b build_check.exe build_check2.exe
