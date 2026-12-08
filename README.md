@@ -508,6 +508,7 @@ Per-program numbers are in [`bench/data/`](bench/data/).
 
 | | |
 |---|---|
+| **Hardware** | Linux cloud VM: Intel Xeon @ 2.3 GHz, Ubuntu 24.04, gcc 13.3, kcs 2.5.0. The `-mavx2 -mfma` column needs AVX2 and FMA3, so it comes from this VM only. Also run on an Acer TravelMate P243-M (Intel Ivy Bridge-generation, 2.4 GHz, 4 GB, Windows 10 Pro). |
 | **Pinning** | One pinned CPU. Best of 7 for compiled languages, 3 for JITs, 2 for Lua 5.4, 1 for Python |
 | **Work units** | Exact counts, so ns per unit is comparable across kernels and languages |
 | **Raw data** | [`bench/data/`](bench/data/): `languages.csv` (the table above), `benchmark_ns.csv` (a wider run that adds C, C++, Go and Nim), `compile_size_detail.csv` and `compile_size_summary.csv` |
