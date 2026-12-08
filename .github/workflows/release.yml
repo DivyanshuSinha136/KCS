@@ -11,24 +11,48 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: ./
         with:
-          verify-bootstrap: "true"
+          ref: ${{ github.ref }}
+
+      - name: Tools used by the test suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xxd gcc git openssl python3
+
+      - name: Tag matches the compiler version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          chmod +x bin/kcs
+          ver="$(bin/kcs version | head -n 1 | awk '{print $NF}')"
+          echo "compiler version: $ver, tag: $GITHUB_REF_NAME"
+          test "v$ver" = "$GITHUB_REF_NAME"
+
       - name: Refuse to release if the shipped binaries are not reproducible
         run: |
-          kcs src/main.kc -o "$RUNNER_TEMP/kcs"
-          cmp "$RUNNER_TEMP/kcs" bin/kcs
-          kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
+          chmod +x bin/kcs
+          cp bin/kcs "$RUNNER_TEMP/kcs-shipped"
+          sh bootstrap.sh
+          cmp "$RUNNER_TEMP/kcs-shipped" bin/kcs
+          bin/kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
           cmp "$RUNNER_TEMP/kcs.exe" bin/kcs.exe
+          bin/kcs src/main.kc --target=macos -o "$RUNNER_TEMP/kcs.macos"
+          cmp "$RUNNER_TEMP/kcs.macos" bin/kcs.macos
+
+      - name: Regression suite
+        run: KCS="$PWD/bin/kcs" sh tests/run.sh
+
       - name: Checksums
         run: |
           mkdir dist
-          cp bin/kcs dist/kcs-linux-x86_64
-          cp bin/kcs.exe dist/kcs-windows-x86_64.exe
+          cp bin/kcs   dist/kcs-linux-x86_64
+          cp bin/kcs.exe   dist/kcs-windows-x86_64.exe
+          cp bin/kcs.macos dist/kcs-macos-x86_64
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
+
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/')
         env:
