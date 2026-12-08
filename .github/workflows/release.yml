@@ -4,6 +4,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and attach binaries to (e.g. v2.6.0)"
+        required: false
 
 permissions:
   contents: write
@@ -12,13 +16,17 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      GH_REPO: ${{ github.repository }}
+      # The tag to publish: the pushed tag, or the "tag" input of a manual run. Empty = build and verify only.
+      TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
     steps:
       - uses: actions/checkout@v4
         env:
           # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
           GIT_DEFAULT_HASH: sha256
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Tools used by the test suite
         run: |
@@ -26,12 +34,12 @@ jobs:
           sudo apt-get install -y xxd gcc git openssl python3
 
       - name: Tag matches the compiler version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: env.TAG != ''
         run: |
           chmod +x bin/kcs
           ver="$(bin/kcs version | head -n 1 | awk '{print $NF}')"
-          echo "compiler version: $ver, tag: $GITHUB_REF_NAME"
-          test "v$ver" = "$GITHUB_REF_NAME"
+          echo "compiler version: $ver, tag: $TAG"
+          test "v$ver" = "$TAG"
 
       - name: Refuse to release if the shipped binaries are not reproducible
         run: |
@@ -56,8 +64,22 @@ jobs:
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
 
-      - name: Publish
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Keep the files as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kcs-release-files
+          path: dist/*
+
+      - name: Publish (attach to the release, creating it if needed)
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "KingCobra $GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # the release already exists (for example created by hand): keep its notes, add or replace the files
+            gh release upload "$TAG" dist/* --clobber
+          elif [ -f RELEASE_NOTES.md ]; then
+            gh release create "$TAG" dist/* --title "KingCobra $TAG" --notes-file RELEASE_NOTES.md --verify-tag
+          else
+            gh release create "$TAG" dist/* --title "KingCobra $TAG" --generate-notes --verify-tag
+          fi
