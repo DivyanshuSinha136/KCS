@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        env:
+          # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
+          GIT_DEFAULT_HASH: sha256
         with:
           ref: ${{ github.ref }}
 
