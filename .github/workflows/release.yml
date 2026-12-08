@@ -21,7 +21,7 @@ jobs:
       # The tag to publish: the pushed tag, or the "tag" input of a manual run. Empty = build and verify only.
       TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         env:
           # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
           GIT_DEFAULT_HASH: sha256
