@@ -1,0 +1,17 @@
+# kcs build output (bootstrap.sh and bootstrap.bat write here; kcs projects use build/<profile>/)
+build/
+
+# classic-mode default outputs
+a.out
+a.exe
+
+# editors and OS
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# NOTE: bin/kcs, bin/kcs.exe and bin/kcs.macos are committed on purpose
+# (CI checks that they are exactly what kcs produces). Do not ignore bin/ or *.exe.
