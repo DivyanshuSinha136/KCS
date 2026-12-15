@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" width="900" height="320" role="img" aria-labelledby="t d">
+<title id="t">Arrays decay to pointers</title>
+<desc id="d">Passing an array gives the function a pointer to the first cell and the length must be passed separately.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="319" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">PASSING TO A FUNCTION</text><text x="30" y="60" font-size="19" font-weight="700">An array turns into a pointer — and forgets its length</text>
+<rect x="30" y="92" width="300" height="112" rx="14" fill="#161b22" stroke="#7ee787"/><text x="48" y="120" font-size="14" font-weight="800" style="fill:#7ee787">in the caller</text>
+<text x="48" y="148" font-size="13" class="m">var a: int[4]</text><text x="48" y="172" font-size="13" class="m">len(a)  → <tspan style="fill:#7ee787">4</tspan></text><text x="48" y="194" font-size="12" style="fill:#8b949e">size is in the type</text>
+<path d="M332 148 L461.0 148.0" stroke="#f0b429" stroke-width="2.2" fill="none" stroke-dasharray="7 5"><animate attributeName="stroke-dashoffset" from="24" to="0" dur="1.4s" repeatCount="indefinite"/></path><path d="M470 148 L461.0 153.0 L461.0 143.0 Z" fill="#f0b429"/>
+<text x="401" y="138" text-anchor="middle" font-size="12" class="m" style="fill:#f0b429">f(a, len(a))</text>
+<rect x="472" y="92" width="398" height="112" rx="14" fill="#161b22" stroke="#ff7b72"/><text x="490" y="120" font-size="14" font-weight="800" style="fill:#ff7b72">in the callee</text>
+<text x="490" y="148" font-size="13" class="m">fn f(p: *int, n: int)</text><text x="490" y="172" font-size="13" class="m">len(p)  → <tspan style="fill:#ff7b72">error</tspan></text><text x="490" y="194" font-size="12" style="fill:#8b949e">a pointer does not know its length</text>
+<text x="30" y="240" font-size="13" class="m" style="fill:#a5d6ff">fn sum(p: *int, n: int) -&gt; int { … p[i] … }      sum(a, len(a))</text>
+<text x="30" y="270" font-size="12.5" style="fill:#8b949e">the callee sees the same cells, not a copy — writes through p change the caller's array</text>
+<text x="30" y="292" font-size="12.5" style="fill:#8b949e">a parameter written as int[3] does not accept an array; declare it *int and pass the length</text>
+</svg>

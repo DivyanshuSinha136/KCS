@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-labelledby="t d">
+<title id="t">slice icon</title>
+<desc id="d">Animated icon: slice.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="95" height="95" rx="22" fill="#161b22" stroke="#30363d"/><rect x=".5" y=".5" width="95" height="95" rx="22" fill="#2dd4bf" opacity=".06"/><rect x="12" y="38" width="72" height="22" rx="5" fill="none" stroke="#2dd4bf" stroke-width="3"/><rect x="34" y="38" width="30" height="22" rx="3" fill="#2dd4bf" fill-opacity=".35"><animate attributeName="x" values="14;54;14" dur="3s" repeatCount="indefinite"/></rect><path d="M20 24 L28 38 M76 24 L68 38" stroke="#2dd4bf" stroke-width="3" stroke-linecap="round"/>
+</svg>

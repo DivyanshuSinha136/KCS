@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 344" width="900" height="344" role="img" aria-labelledby="t d">
+<title id="t">Element sizes</title>
+<desc id="d">u8 and bool take 1 byte, u16 takes 2, i32 takes 4, int, float and pointers take 8.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="343" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">ELEMENT SIZES</text><text x="30" y="60" font-size="19" font-weight="700">The element type decides the bytes per cell</text>
+<text x="30" y="110" font-size="13.5" font-weight="700" class="m" style="fill:#a5d6ff">u8 · bool</text>
+<rect x="250" y="88" width="60" height="32" rx="8" fill="#a5d6ff" fill-opacity=".2" stroke="#a5d6ff"><animate attributeName="width" values="0;60;60" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="320" y="110" font-size="13" class="m">1 byte</text>
+<text x="30" y="160" font-size="13.5" font-weight="700" class="m" style="fill:#2dd4bf">u16</text>
+<rect x="250" y="138" width="120" height="32" rx="8" fill="#2dd4bf" fill-opacity=".2" stroke="#2dd4bf"><animate attributeName="width" values="0;120;120" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="380" y="160" font-size="13" class="m">2 bytes</text>
+<text x="30" y="210" font-size="13.5" font-weight="700" class="m" style="fill:#7ee787">i32</text>
+<rect x="250" y="188" width="240" height="32" rx="8" fill="#7ee787" fill-opacity=".2" stroke="#7ee787"><animate attributeName="width" values="0;240;240" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="500" y="210" font-size="13" class="m">4 bytes</text>
+<text x="30" y="260" font-size="13.5" font-weight="700" class="m" style="fill:#f0b429">int · float · pointer</text>
+<rect x="250" y="238" width="480" height="32" rx="8" fill="#f0b429" fill-opacity=".2" stroke="#f0b429"><animate attributeName="width" values="0;480;480" keyTimes="0;.3;1" dur="5s" repeatCount="indefinite"/></rect>
+<text x="740" y="260" font-size="13" class="m">8 bytes</text>
+<text x="30" y="300" font-size="12.5" style="fill:#8b949e">measured: sizeof(u8[5]) = 5 · u16[3] = 6 · i32[2] = 8 · bool[3] = 3 · float[2] = 16 · int[5] = 40 · P[3] = 48 (P has two ints)</text>
+<text x="30" y="320" font-size="12.5" style="fill:#8b949e">float is a 64-bit double; int is the register width (8 bytes on 64-bit targets)</text>
+</svg>
