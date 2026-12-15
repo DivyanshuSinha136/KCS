@@ -1,0 +1,36 @@
+// Declaring, creating, copying and nesting structs.
+struct Point { x: int, y: int }
+struct Rect  { min: Point, max: Point }
+struct User  { name: string, age: int, tags: int[3], score: float, ok: bool }
+
+var origin: Point;                                  // globals start zeroed (and cannot have a struct initializer)
+
+fn mk() -> Point { return Point { y: 2, x: 1 }; }   // field order does not matter
+fn grow(p: Point) -> Point { var q = p; q.x += 1; return q; }   // p is a copy
+
+fn main() -> int {
+    let a = Point { x: 1 };                         // fields you leave out are zero
+    println(a);                                     // Point { x: 1, y: 0 }
+    let z = Point {}; println(z);                   // Point { x: 0, y: 0 }  (print needs a variable, not a literal)
+    println(origin);                                // Point { x: 0, y: 0 }
+
+    var c = a; c.x = 9;                             // assignment copies
+    println(a.x, c.x);                              // 1 9
+
+    let m1 = mk(); let m2 = grow(m1);
+    println(m1, m2);                                // Point { x: 1, y: 2 } Point { x: 2, y: 2 }
+
+    let r = Rect { min: Point { x: 1, y: 1 }, max: Point { x: 4, y: 5 } };
+    var r2 = r; r2.max.x = 100;                     // nested structs are copied too
+    println(r.max.x, r2.max.x);                     // 4 100
+
+    var u = User { name: "ann", age: 30, tags: [1, 2, 3], score: 1.5, ok: true };
+    println(u);
+    var u2 = u; u2.tags[0] = 99;                    // an array field is copied with the struct
+    println(u.tags[0], u2.tags[0]);                 // 1 99
+
+    var pts: Point[3];                              // an array of structs (zeroed)
+    for (i in 0..3) { pts[i] = Point { x: i, y: i * i }; }
+    println(pts[2].y);                              // 4
+    return 0;
+}

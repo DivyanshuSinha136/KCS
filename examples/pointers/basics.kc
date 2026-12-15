@@ -1,0 +1,33 @@
+// Declaring, taking addresses, following, moving. Output in the comments.
+struct P { x: int, y: int }
+var g: int = 5;
+var gp: *int = &g;                       // a global pointer to a global
+
+fn main() -> int {
+    var x = 10;
+    let p = &x;                          // p: *int, inferred
+    *p = 20;
+    println(x);                          // 20
+    var q: *int;                         // a local pointer starts as null
+    println(q == null);                  // true
+
+    var a: int[4] = [1, 2, 3, 4];
+    let pa = &a[0];
+    println(*(pa + 2), pa[3]);           // 3 4
+    let pb = pa + 3;
+    println(pb - pa, pb > pa);           // 3 true
+    var r = pa; r++; r += 1;
+    println(*r);                         // 3
+    r--; println(*r);                    // 2
+
+    let pp = &p;                         // pointer to pointer
+    **pp = 30; println(x);               // 30
+
+    var s = P { x: 1, y: 2 };
+    let ps = &s;
+    ps->x = 7; ps.y = 8; (*ps).x += 1;   // three ways to reach a field
+    println(s.x, s.y);                   // 8 8
+    let py = &s.y; *py = 99; println(s.y);   // 99
+    *gp = 6; println(g);                 // 6
+    return 0;
+}

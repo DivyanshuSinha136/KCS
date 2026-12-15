@@ -1,0 +1,5 @@
+timeout: -1 in time: 2
+select winner: 200
+try in tasks: 12 0
+channel sum: 1900
+mutex counter: 120

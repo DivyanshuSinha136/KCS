@@ -1,0 +1,23 @@
+// The built-in array helpers: qsort, bsearch, sum, any, all, find, reduce, each.
+fn cmp(a: int, b: int) -> int { return a - b; }
+fn pos(x: int) -> bool { return x > 0; }
+fn add(a: int, b: int) -> int { return a + b; }
+fn show(x: int) { println(x); }
+
+fn main() -> int {
+    var a: int[6] = [5, 2, 9, 1, 7, 3];
+    qsort(a, cmp);
+    println(a);                          // [1, 2, 3, 5, 7, 9]
+    println(bsearch(a, 7, cmp), bsearch(a, 4, cmp));   // 4 -1
+    println(sum(a), any(a, pos), all(a, pos));
+    println(find(a, pos), find_index(a, pos));
+    println(reduce(a, add), reduce(a, add, 100));
+    each(a, show);
+
+    // counting
+    var cnt: int[10];
+    var xs: int[5] = [3, 1, 4, 1, 5];
+    for (x in xs) { cnt[x]++; }
+    println(cnt);
+    return 0;
+}

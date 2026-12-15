@@ -1,0 +1,18 @@
+// Two- and three-dimensional arrays are stored row after row.
+fn main() -> int {
+    var m: int[3][4];
+    for (i in 0..3) { for (j in 0..4) { m[i][j] = i * 10 + j; } }
+    println(m);
+    println(len(m), len(m[0]), sizeof(int[3][4]));
+
+    var flat: *int = &m[0][0];           // the same memory as one long row
+    println(flat[5], m[1][1]);           // 11 11
+
+    var id: int[3][3];
+    for (i in 0..3) { for (j in 0..3) { id[i][j] = i == j ? 1 : 0; } }
+    for (i in 0..3) { println(id[i]); }
+
+    var cube: int[2][2][2] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]];
+    println(cube[1][0][1]);              // 6
+    return 0;
+}

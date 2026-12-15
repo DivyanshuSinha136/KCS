@@ -1,0 +1,10 @@
+// greetlib -- a tiny example library: greetings and a counter.
+struct Greeter { name: string, count: int }
+
+impl Greeter {
+    fn hello(self) -> string { self.count++; return f"Hello, {self.name}!"; }
+    fn times(self) -> int { return self.count; }
+}
+
+fn shout(s: string) -> string { return f"{s}!!!"; }
+fn clamp_add(a: int, b: int, limit: int) -> int { let s = a + b; return s > limit ? limit : s; }

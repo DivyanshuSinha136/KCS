@@ -1,0 +1,29 @@
+// Arrays of structs, and arrays inside structs.
+struct P { x: int, y: int }
+struct Buf { n: int, data: int[3] }
+
+fn poke(b: *Buf) { b->data[0] = 111; }
+
+fn main() -> int {
+    var ps: P[3];
+    ps[0].x = 1; ps[0].y = 2;
+    ps[2] = P { x: 7, y: 8 };
+    println(ps);
+    println(sizeof(P[3]), len(ps));      // 48 3
+
+    var pp: *P = &ps[0];
+    println(pp[2].y, (pp + 1)->x);       // 8 0
+
+    var lits: P[2] = [P { x: 1, y: 2 }, P { x: 3, y: 4 }];
+    println(lits[1].y);
+
+    // an array inside a struct is copied with the struct
+    var a: Buf;
+    a.n = 1; a.data[0] = 5; a.data[1] = 6;
+    var b = a;
+    b.data[0] = 50;
+    println(a.data, b.data);             // [5, 6, 0] [50, 6, 0]
+    poke(&a);
+    println(a.data);                     // [111, 6, 0]
+    return 0;
+}

@@ -1,0 +1,30 @@
+// Arrays of strings, sorting, searching, strings inside structs.
+struct User { name: string, age: int }
+
+var days: string[3] = ["mon", "tue", "wed"];
+
+fn cmp(a: string, b: string) -> int { return strcmp(a, b); }
+
+fn longest(p: *string, n: int) -> string {
+    var best = p[0];
+    for (i in 1..n) { if (len(p[i]) > len(best)) { best = p[i]; } }
+    return best;
+}
+
+fn greet(u: *User) -> string { return f"{u->name} is {u->age}"; }
+
+fn main() -> int {
+    var names: string[4] = ["pear", "apple", "fig", "banana"];
+    println(len(names), sizeof(string[4]), longest(names, 4));   // 4 32 banana
+
+    qsort(names, cmp);
+    println(names);                                  // [apple, banana, fig, pear]
+    println(bsearch(names, "fig", cmp), bsearch(names, "kiwi", cmp));   // 2 -1
+    for (n in names) { println(n); }
+
+    println(days[1], days);
+
+    var u = User { name: "Ada", age: 36 };
+    println(u, greet(&u));
+    return 0;
+}

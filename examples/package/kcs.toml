@@ -1,0 +1,10 @@
+[package]
+name        = "greetlib"
+version     = "1.2.0"
+description = "Greetings and a counter, as an example package"
+license     = "MIT"
+repository  = "https://github.com/you/greetlib"
+entry       = "greetlib.kc"
+
+[test]
+dir = "tests"

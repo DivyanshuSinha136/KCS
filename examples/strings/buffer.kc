@@ -1,0 +1,32 @@
+// Building text by hand in a byte buffer. A literal is read-only; a u8 array is not.
+fn append(buf: *u8, cap: int, s: string) {
+    var n = strlen(buf);
+    var i = 0;
+    while (s[i] != 0 && n + i < cap - 1) { buf[n + i] = s[i]; i++; }
+    buf[n + i] = 0;
+}
+
+fn main() -> int {
+    var buf: u8[32] = "hello";              // copied into the array: writable
+    buf[0] = 'J';
+    println(buf, strlen(buf), len(buf));     // Jello 5 32
+
+    append(buf, len(buf), ", world");
+    println(buf);                            // Jello, world
+
+    append(buf, len(buf), " -- and a very long tail that is cut off");
+    println(buf, strlen(buf));               // 31 characters at most
+
+    var p: *u8 = buf;                        // an array is usable as a string
+    println(p[1], strlen(p));
+
+    var copy: u8[32];
+    memcpy(&copy[0], &buf[0], strlen(buf) + 1);   // + 1 copies the NUL
+    println(copy);
+
+    var d = strdup("heap");                  // a writable heap copy of a literal
+    d[0] = 'H';
+    println(d);
+    free(d);
+    return 0;
+}

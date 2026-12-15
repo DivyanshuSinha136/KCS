@@ -1,0 +1,43 @@
+// Pointers in functions: out-parameters, arrays, struct arrays, **Node, callbacks, function pointers, generics, 2D data.
+struct Node { value: int, next: *Node }
+struct P { x: int, y: int }
+fn swap(a: *int, b: *int) { let t = *a; *a = *b; *b = t; }
+fn divmod(a: int, b: int, q: *int, r: *int) { *q = a / b; *r = a % b; }
+fn sum(p: *int, n: int) -> int { var s = 0; for (i in 0..n) { s += p[i]; } return s; }
+fn fill(p: *P, n: int) { for (i in 0..n) { p[i].x = i; p[i].y = i * i; } }
+fn push(head: **Node, v: int) {
+    let n = alloc(sizeof(Node)) as *Node;
+    n->value = v; n->next = *head; *head = n;
+}
+fn apply(f: fn(int) -> int, x: int) -> int { return f(x); }
+fn dbl(x: int) -> int { return x * 2; }
+fn first<T>(p: *T) -> T { return *p; }
+fn main() -> int {
+    var a = 1; var b = 2; swap(&a, &b); println(a, b);
+    var q: int; var r: int; divmod(17, 5, &q, &r); println(q, r);
+    var arr: int[5] = [1, 2, 3, 4, 5];
+    println(sum(&arr[0], 5));
+    println(sum(arr, 5));                 // array decays?
+    println(sum(&arr[2], 3));
+    var ps: P[3]; fill(&ps[0], 3); println(ps[2].y);
+    var head: *Node = null;
+    push(&head, 1); push(&head, 2); push(&head, 3);
+    var n = head; var t = 0; while (n != null) { t = t * 10 + n->value; n = n->next; } println(t);
+    println(apply(dbl, 21));
+    var fp: fn(int) -> int = dbl; println(fp(4));
+    let addr = fnaddr(dbl); println(callp(addr, 8));
+    println(first(&a)); println(first(&arr[1]));
+    // pointer to array
+    let pa = &arr; println((*pa)[3]);
+    // pointer arithmetic over structs
+    let pp = &ps[0]; println((pp + 2)->y);
+    // 2D via pointer-to-pointer
+    let rows = alloc(3 * sizeof(*int)) as **int;
+    for (i in 0..3) { rows[i] = alloc(3 * sizeof(int)) as *int; for (j in 0..3) { rows[i][j] = i * 3 + j; } }
+    println(rows[2][1]);
+    for (i in 0..3) { free(rows[i]); } free(rows);
+    // memcpy/memset
+    var dst: int[5]; memcpy(&dst[0], &arr[0], 5 * sizeof(int)); println(dst[4]);
+    memset(&dst[0], 0, 5 * sizeof(int)); println(dst[4]);
+    return 0;
+}

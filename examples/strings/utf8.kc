@@ -1,0 +1,32 @@
+// UTF-8: len() counts bytes. ord() and chr() convert one character.
+fn char_bytes(lead: int) -> int {
+    if (lead < 0x80) { return 1; }
+    if (lead < 0xE0) { return 2; }
+    if (lead < 0xF0) { return 3; }
+    return 4;
+}
+
+fn count_chars(s: string) -> int {
+    var i = 0;
+    var n = 0;
+    var total = strlen(s);
+    while (i < total) { i += char_bytes(s[i]); n++; }
+    return n;
+}
+
+fn main() -> int {
+    var u = "héllo, 世界";
+    println(u, len(u), count_chars(u));                    // 14 bytes, 9 characters
+    println(ord("é"), ord("世"), ord("A"));                 // 233 19990 65
+    println(chr(233), chr(19990), chr(65));                // é 世 A
+
+    var i = 0;
+    while (i < strlen(u)) {                                // walk one character at a time
+        var w = char_bytes(u[i]);
+        var one = u[i..i + w];
+        println(f"{one} is U+{itoa(ord(one), 16)} ({w} bytes)");
+        free(one);
+        i += w;
+    }
+    return 0;
+}

@@ -1,0 +1,22 @@
+// A binary search tree built from *Node pointers, then freed; also *void and is_freed.
+struct Node { value: int, left: *Node, right: *Node }
+fn takes_void(p: *void) -> bool { return p != null; }
+fn insert(root: *Node, v: int) -> *Node {
+    if (root == null) { let n = alloc(sizeof(Node)) as *Node; n->value = v; return n; }
+    if (v < root->value) { root->left = insert(root->left, v); } else { root->right = insert(root->right, v); }
+    return root;
+}
+fn walk(n: *Node) { if (n == null) { return; } walk(n->left); print(n->value); walk(n->right); }
+fn destroy(n: *Node) { if (n == null) { return; } destroy(n->left); destroy(n->right); free(n); }
+fn main() -> int {
+    var x = 1; let p = &x;
+    println(takes_void(p));
+    let v: *void = p; let back: *int = v; println(*back);
+    var root: *Node = null;
+    let ks: int[6] = [5, 2, 8, 1, 9, 3];
+    for (k in ks) { root = insert(root, k); }
+    walk(root);
+    destroy(root);
+    let m = alloc(8); println(is_freed(m)); free(m); println(is_freed(m));
+    return 0;
+}

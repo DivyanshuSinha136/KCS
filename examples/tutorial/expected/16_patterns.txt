@@ -1,0 +1,5 @@
+grades: -1 0 1 2 3 4 5
+points: 1 15 30 99
+colors: 1 0
+results: 120 4 -7
+const fn: 16 3628800 16 800

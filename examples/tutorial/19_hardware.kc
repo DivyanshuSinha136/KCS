@@ -1,0 +1,25 @@
+// x86-64 hardware intrinsics that run in user mode (privileged ones such as lgdt or wrmsr need ring 0)
+fn main() -> int {
+    var regs: u32[4];
+    let top = cpuid(0, 0, &regs[0]);                  // highest basic leaf; eax, ebx, ecx, edx go to regs
+    println("cpuid works:", top > 0, "vendor id is 12 bytes:", regs[1] != 0);
+
+    let t1 = rdtsc();
+    let t2 = rdtsc();
+    println("time stamp counter advances:", t2 >= t1);
+
+    println("popcnt(0xF0F0):", popcnt(0xF0F0), " ctz(8):", ctz(8), " clz(1):", clz(1), " ctz(0):", ctz(0));
+    println("rotl:", rotl(1, 63) < 0, " bswap(0x0102):", bswap(0x0102) >> 48);
+
+    var a: u8[16];
+    var b: u8[16];
+    for (i in 0..16) { a[i] = i * 3; }
+    rep_movsb(&b[0], &a[0], 16);
+    rep_stosb(&a[0], 7, 8);
+    println("rep movsb copy:", b[5], " rep stosb fill:", a[0], a[7], a[8]);
+
+    var n = 5;
+    let old = atomic_or(&n, 8);
+    println("atomic_or old/new:", old, n);
+    return 0;
+}

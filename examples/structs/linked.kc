@@ -1,0 +1,25 @@
+// Structs holding pointers and function pointers: a linked list and an operation table.
+struct Node { value: int, next: *Node }
+struct Ops  { name: string, f: fn(int, int) -> int }
+impl Ops { fn call(self, a: int, b: int) -> int { return self.f(a, b); } }
+
+fn add(a: int, b: int) -> int { return a + b; }
+fn mul(a: int, b: int) -> int { return a * b; }
+
+fn push(head: **Node, v: int) {
+    let n = alloc(sizeof(Node)) as *Node;
+    n->value = v; n->next = *head; *head = n;
+}
+fn total(head: *Node) -> int { var s = 0; var n = head; while (n != null) { s += n->value; n = n->next; } return s; }
+fn release(head: *Node) { var n = head; while (n != null) { let nx = n->next; free(n); n = nx; } }
+
+fn main() -> int {
+    var head: *Node = null;
+    for (i in 1..5) { push(&head, i); }              // 4 -> 3 -> 2 -> 1
+    println(head->value, total(head));               // 4 10
+    release(head);
+
+    var tbl: Ops[2] = [Ops { name: "add", f: add }, Ops { name: "mul", f: mul }];
+    for (i in 0..2) { println(tbl[i].name, tbl[i].call(6, 7)); }   // add 13 / mul 42
+    return 0;
+}

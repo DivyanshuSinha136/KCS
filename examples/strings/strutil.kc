@@ -1,0 +1,111 @@
+// A small string toolkit written in KingCobra: the things other languages
+// call starts_with, trim, split, replace, join ... are plain functions.
+
+fn starts_with(s: string, prefix: string) -> bool {
+    var n = strlen(prefix);
+    return strncmp(s, prefix, n) == 0;
+}
+
+fn ends_with(s: string, suffix: string) -> bool {
+    var a = strlen(s);
+    var b = strlen(suffix);
+    if (b > a) { return false; }
+    return strcmp(&s[a - b], suffix) == 0;
+}
+
+fn contains(s: string, part: string) -> bool { return strstr(s, part) >= 0; }
+
+fn count_char(s: string, c: int) -> int {
+    var n = 0;
+    for (ch in s) { if (ch == c) { n++; } }
+    return n;
+}
+
+fn upper(s: string) -> string {
+    var n = strlen(s);
+    var out = alloc(n + 1) as *u8;          // alloc is zeroed, so out[n] is already 0
+    for (i in 0..n) { out[i] = toupper(s[i]) as u8; }
+    return out;
+}
+
+fn reverse(s: string) -> string {
+    var n = strlen(s);
+    var out = alloc(n + 1) as *u8;
+    for (i in 0..n) { out[i] = s[n - 1 - i]; }
+    return out;
+}
+
+fn is_palindrome(s: string) -> bool {
+    var lo = 0;
+    var hi = strlen(s) - 1;
+    while (lo < hi) {
+        if (s[lo] != s[hi]) { return false; }
+        lo++; hi--;
+    }
+    return true;
+}
+
+fn repeat(s: string, times: int) -> string {
+    var n = strlen(s);
+    var out = alloc(n * times + 1) as *u8;
+    for (k in 0..times) { for (i in 0..n) { out[k * n + i] = s[i]; } }
+    return out;
+}
+
+fn trim(s: string) -> string {
+    var lo = 0;
+    var hi = strlen(s);
+    while (lo < hi && isspace(s[lo])) { lo++; }
+    while (hi > lo && isspace(s[hi - 1])) { hi--; }
+    return s[lo..hi];                       // a new heap string
+}
+
+fn replace_char(s: string, from: int, to: int) -> string {
+    var n = strlen(s);
+    var out = alloc(n + 1) as *u8;
+    for (i in 0..n) { out[i] = s[i] == from ? to as u8 : s[i]; }
+    return out;
+}
+
+// split on a character; fills parts[] with new strings and returns how many
+fn split(s: string, sep: int, parts: *string, max: int) -> int {
+    var count = 0;
+    var start = 0;
+    var n = strlen(s);
+    for (i in 0..n + 1) {
+        if (i == n || s[i] == sep) {
+            if (count < max) { parts[count] = s[start..i]; count++; }
+            start = i + 1;
+        }
+    }
+    return count;
+}
+
+fn join(parts: *string, n: int, sep: string) -> string {
+    var total = 1;
+    for (i in 0..n) { total += strlen(parts[i]) + strlen(sep); }
+    var out = alloc(total) as *u8;
+    var pos = 0;
+    for (i in 0..n) {
+        if (i > 0) { for (k in 0..strlen(sep)) { out[pos] = sep[k]; pos++; } }
+        for (k in 0..strlen(parts[i])) { out[pos] = parts[i][k]; pos++; }
+    }
+    return out;
+}
+
+fn main() -> int {
+    println(starts_with("kingcobra", "king"), ends_with("kingcobra", "cobra"), ends_with("a", "abc"), contains("kingcobra", "gco"));
+    println(count_char("banana", 'a'), upper("kingcobra"), reverse("kcs"), is_palindrome("level"), is_palindrome("kobra"));
+    println(repeat("ab", 3));
+    var t = trim("   padded text \n");
+    println(f"[{t}]", len(t));
+
+    var parts: string[8];
+    var n = split("one,two,,four", ',', parts, 8);
+    println(n);
+    for (i in 0..n) { println(i, f"[{parts[i]}]"); }
+    var j = join(parts, n, "-");
+    println(j);
+    println(replace_char("a-b-c", '-', '_'));
+    return 0;
+}

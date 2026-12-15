@@ -1,0 +1,10 @@
+fn main() -> int {
+    println("hello from riscv64 bare metal");
+    let xs: int[3] = [3, 1, 2];
+    var s = 0;
+    for (x in xs) { s += x; }
+    println(f"sum = {s}");
+    let p = alloc(16);
+    printf("heap at %s\n", p != null ? "ok" : "null");
+    return 0;
+}

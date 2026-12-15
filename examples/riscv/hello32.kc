@@ -1,0 +1,6 @@
+import "mcu.kc";
+fn main() -> int {
+    putln("hello from riscv32");
+    print_hex(0xBEEF); putc('\n');
+    return 0;
+}

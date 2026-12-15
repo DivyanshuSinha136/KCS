@@ -1,0 +1,34 @@
+// Making strings from values, and values from strings.
+struct P { x: int, y: float }
+
+fn sq(n: int) -> int { return n * n; }
+
+fn main() -> int {
+    var n = 7;
+    var name = "Ada";
+    var pi = 3.14159;
+    var arr: int[3] = [1, 2, 3];
+    var p = P { x: 1, y: 2.5 };
+
+    // f-strings: any expression inside { }
+    println(f"n = {n}, next = {n + 1}, sq = {sq(n)}");
+    println(f"hello {name}! pi={pi} ok={true} arr={arr} p={p}");
+    println(f"braces {{literal}} {n}");
+    println(f"cond: {n > 5 ? "big" : "small"}");
+    var s = f"len={len(name)}";            // an f-string is a heap string
+    println(s, len(s));
+    free(s);
+
+    // printf-style
+    printf("%5d|%-5d|%05d|%s|%c|%.2f|%x\n", 42, 7, 9, "str", 'Z', 3.14159, 255);
+    var t = sprintf("%d-%s-%x", 42, "ab", 255);
+    println(t);
+    free(t);
+
+    // number <-> string
+    println(str(7), str(2.5), str(true), itoa(255, 16), itoa(-42), itoa(255, 2));
+    println(atoi("123"), atoi("  -45x"), atoi("zz"), atol("9000000000"));
+    println(strtol("ff", 16), strtol("0x1f", 0), strtol("777", 8));
+    println(atof("2.5"), strtod("1e3"), int("42"), float("2.5"));
+    return 0;
+}

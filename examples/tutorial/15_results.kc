@@ -1,0 +1,26 @@
+// Result<T, E>, the ? operator, and checked arithmetic
+fn parse_digit(c: int) -> Result<int, int> {
+    if (c < '0' || c > '9') { return Err(c); }          // the bad character is the error
+    return Ok(c - '0');
+}
+
+fn two_digits(a: int, b: int) -> Result<int, int> {
+    let x = parse_digit(a)?;                            // on Err: return it from two_digits at once
+    let y = parse_digit(b)?;
+    return Ok(x * 10 + y);
+}
+
+fn main() -> int {
+    var good = two_digits('4', '2');
+    println("ok?", good.is_ok(), "value", good.unwrap());
+
+    var bad = two_digits('4', 'x');
+    println("err?", bad.is_err(), "error", bad.error, "fallback", bad.unwrap_or(-1));
+
+    var sum = 0;
+    let max = 9223372036854775807;
+    println("1 + 2 fits:", checked_add(1, 2, &sum), sum);
+    println("max + 1 fits:", checked_add(max, 1, &sum));
+    println("wrapping max + 1 =", wrapping_add(max, 1));
+    return 0;
+}

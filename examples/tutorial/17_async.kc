@@ -1,0 +1,71 @@
+// tasks, await, select with timeout, try/catch inside a task, channels, a mutex and a wait group
+var shared: int;
+
+async fn slow(ms: int, v: int) -> int { await sleep ms * 1ms; return v; }
+
+async fn guarded(id: int) -> int {
+    try {
+        await sleep 5ms;                             // await inside try: the handler chain is per task
+        if (id == 1) { throw 11; }
+        return 0;
+    } catch (e) {
+        await yield;
+        return e + id;
+    }
+}
+
+async fn producer(ch: *Chan<int>, n: int) {
+    for (i in 0..n) { ch->send(i * 10); }
+    ch->close();
+}
+
+async fn consumer(ch: *Chan<int>) -> int {
+    var sum = 0;
+    var v = 0;
+    while (ch->recv(&v)) { sum += v; }               // false once closed and drained
+    return sum;
+}
+
+async fn bump(m: *Mutex, wg: *WaitGroup, n: int) {
+    for (i in 0..n) {
+        m->lock();
+        let old = shared;
+        await yield;                                 // another task runs while the lock is held
+        shared = old + 1;
+        m->unlock();
+    }
+    wg->done();
+}
+
+async fn main() -> int {
+    let late = await slow(80, 1) timeout 5ms else -1;       // the task keeps running, we stop waiting
+    let ok = await slow(1, 2) timeout 2s else -1;
+    println("timeout:", late, "in time:", ok);
+
+    let x = slow(60, 100);
+    let y = slow(5, 200);
+    var winner = 0;
+    select {
+        case x { winner = await x; }
+        case y { winner = await y; }
+        timeout 5s { winner = -1; }
+    }
+    println("select winner:", winner);
+
+    let a = guarded(1);
+    let b = guarded(2);
+    println("try in tasks:", await a, await b);
+
+    var ch = Chan<int>.new(2);
+    producer(&ch, 20);
+    let c = consumer(&ch);
+    println("channel sum:", await c);
+
+    var m = Mutex.new();
+    var wg = WaitGroup.new();
+    wg.add(3);
+    for (i in 0..3) { bump(&m, &wg, 40); }
+    wg.wait();
+    println("mutex counter:", shared);
+    return 0;
+}

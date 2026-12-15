@@ -1,0 +1,8 @@
+import "mcu.kc";
+fn main() -> int {
+    let x: float = 1.5;
+    let y = x * 4.0 + 0.25;
+    print_int((y * 100.0) as int); putc('\n');
+    print_int(sizeof(float)); putc('\n');
+    return 0;
+}

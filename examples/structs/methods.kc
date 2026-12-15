@@ -1,0 +1,45 @@
+// impl blocks: methods, self, functions without self, generics, pointers to structs.
+enum Kind { Dog, Cat }
+struct Pet   { name: string, kind: Kind, owner: *Owner }    // *Owner is fine before Owner is declared
+struct Owner { name: string, pets: int }
+struct Pair<T> { a: T, b: T }
+struct Stack { data: int[8], n: int }
+struct Point { x: int, y: int }
+
+impl Point {
+    fn len2(self) -> int { return self.x * self.x + self.y * self.y; }
+    fn shift(self, dx: int, dy: int) { self.x += dx; self.y += dy; }   // self is a pointer: this changes the caller's struct
+    fn origin() -> Point { return Point { x: 0, y: 0 }; }              // no self: Point.origin()
+}
+impl Pair<T> {
+    fn sum(self) -> T { return self.a + self.b; }
+    fn swap(self) { let t = self.a; self.a = self.b; self.b = t; }
+}
+impl Stack {
+    fn push(self, v: int) -> bool { if (self.n >= 8) { return false; } self.data[self.n] = v; self.n++; return true; }
+    fn pop(self) -> int { self.n--; return self.data[self.n]; }
+}
+
+fn by_value(p: Pair<int>)    { p.a = 99; }
+fn by_pointer(p: *Pair<int>) { p.a = 99; }
+
+fn main() -> int {
+    var p = Point { x: 3, y: 4 };
+    println(p.len2());                    // 25
+    p.shift(10, 10); println(p);          // Point { x: 13, y: 14 }
+    let o = Point.origin(); println(o);   // Point { x: 0, y: 0 }
+
+    var pr = Pair<int> { a: 1, b: 2 };
+    println(pr.sum()); pr.swap(); println(pr.a, pr.b);    // 3 / 2 1
+    by_value(pr);   println(pr.a);        // 2   (a copy was changed)
+    by_pointer(&pr); println(pr.a);       // 99
+    var fp = Pair<float> { a: 1.5, b: 2.0 }; println(fp.sum());   // 3.5
+
+    var s: Stack; s.push(5); s.push(6);
+    println(s.pop(), s.n);                // 6 1
+
+    var ann = Owner { name: "ann", pets: 1 };
+    let rex = Pet { name: "rex", kind: Kind.Dog, owner: &ann };
+    println(rex.owner->name, rex.kind as int);   // ann 0
+    return 0;
+}

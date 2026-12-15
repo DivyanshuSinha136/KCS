@@ -1,0 +1,32 @@
+// Arrays: declare, fill, index, measure, loop.
+const N = 4;
+
+var table: int[N] = [1, 2, 3, 4];      // a global array needs constant values
+var zeros: int[8] = [0; 8];            // [value; count] repeats one value
+
+fn main() -> int {
+    var a: int[5] = [10, 20, 30, 40, 50];
+    var b: int[5];                     // no initializer: every cell is 0
+    var p: int[3] = [7, 8];            // short literal: the rest is 0
+    println(a, b, p);
+
+    println(len(a), sizeof(int[5]), sizeof(u8[4]), sizeof(float[3]));
+
+    a[2] = 99;
+    a[0] += 5;
+    a[4]++;
+    println(a, a[1], a[len(a) - 1]);
+
+    // iterate
+    for (x in a) { println(x); }
+    for (i, x in a) { println(i, x); }
+    for (i in 0..len(a)) { a[i] = a[i] / 10; }
+    println(a);
+
+    // text in a byte array
+    var s: u8[8] = "hi";
+    println(s, len(s), s[0], s[2]);
+
+    println(table, len(table), zeros);
+    return 0;
+}

@@ -1,0 +1,62 @@
+// match patterns, exhaustiveness, const fn and static_assert
+enum Color { Red, Green, Blue }
+struct Pt { x: int, y: int }
+
+const fn square(x: int) -> int { return x * x; }
+const fn fact(n: int) -> int { if (n <= 1) { return 1; } return n * fact(n - 1); }
+const SIDE = square(4);                  // computed while compiling
+const F10 = fact(10);
+var cells: int[SIDE];                    // an array of 16 elements
+static_assert(F10 == 3628800, "fact");
+
+fn grade(n: int) -> int {
+    return match (n) {
+        ..0 => -1,                       // below zero
+        0 => 0,
+        1..=9 => 1,                      // 1 through 9
+        10..100 => 2,                    // 10 through 99
+        100 | 200 => 3,                  // alternatives
+        k if k % 2 == 0 => 4,            // binding + guard
+        _ => 5,
+    };
+}
+
+fn where_is(p: Pt) -> int {
+    return match (p) {
+        Pt { x: 0, y: 0 } => 1,
+        Pt { x: 0, y } => 10 + y,        // binds y
+        Pt { x, y } if x == y => 30,
+        _ => 99,
+    };
+}
+
+fn warm(c: Color) -> int {
+    return match (c) {                   // every member is named: no default arm needed
+        Color.Red => 1,
+        Color.Green | Color.Blue => 0,
+    };
+}
+
+fn describe(r: Result<int, int>) -> int {
+    match (r) {
+        Ok(v) if v > 10 => { return 100 + v; }
+        Ok(v) => { return v; }
+        Err(e) => { return -e; }
+    }
+    return 0;
+}
+
+fn half(x: int) -> Result<int, int> {
+    if (x % 2 != 0) { return Err(x); }
+    return Ok(x / 2);
+}
+
+fn main() -> int {
+    println("grades:", grade(-5), grade(0), grade(7), grade(50), grade(200), grade(300), grade(301));
+    println("points:", where_is(Pt { x: 0, y: 0 }), where_is(Pt { x: 0, y: 5 }), where_is(Pt { x: 3, y: 3 }), where_is(Pt { x: 1, y: 2 }));
+    println("colors:", warm(Color.Red), warm(Color.Blue));
+    println("results:", describe(half(40)), describe(half(8)), describe(half(7)));
+    cells[SIDE - 1] = F10 % 1000;
+    println("const fn:", SIDE, F10, len(cells), cells[15]);
+    return 0;
+}

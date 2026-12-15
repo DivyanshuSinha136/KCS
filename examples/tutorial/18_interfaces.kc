@@ -1,0 +1,33 @@
+// interfaces, dyn dispatch and generic bounds
+interface Shape {
+    fn area(self) -> int;
+    fn grow(self, by: int);
+}
+struct Square { side: int }
+struct Rect { w: int, h: int }
+
+impl Shape for Square {
+    fn area(self) -> int { return self->side * self->side; }
+    fn grow(self, by: int) { self->side += by; }
+}
+impl Shape for Rect {
+    fn area(self) -> int { return self->w * self->h; }
+    fn grow(self, by: int) { self->w += by; self->h += by; }
+}
+
+fn total(s: dyn Shape) -> int { return s.area(); }                 // dynamic dispatch: data pointer + method table
+fn doubled<T: Shape>(x: *T) -> int { return x->area() * 2; }      // static dispatch: one copy per type
+
+fn main() -> int {
+    var sq = Square { side: 3 };
+    var re = Rect { w: 2, h: 5 };
+    let shapes: dyn Shape[2] = [dyn Shape(&sq), &re as dyn Shape];
+    var sum = 0;
+    for (i in 0..2) {
+        println("before:", total(shapes[i]));
+        shapes[i].grow(1);
+        sum += total(shapes[i]);
+    }
+    println("after growing:", sum, "doubled square:", doubled(&sq));
+    return 0;
+}

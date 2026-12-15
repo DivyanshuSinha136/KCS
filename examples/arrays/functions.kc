@@ -1,0 +1,49 @@
+// Arrays and functions: an array becomes a pointer, so pass the length too.
+fn total(p: *int, n: int) -> int {
+    var t = 0;
+    for (i in 0..n) { t += p[i]; }
+    return t;
+}
+
+fn bump(p: *int, n: int) {
+    for (i in 0..n) { p[i]++; }
+}
+
+fn fill_squares(out: *int, n: int) {   // "return" an array through a parameter
+    for (i in 0..n) { out[i] = i * i; }
+}
+
+fn reverse(p: *int, n: int) {
+    var lo = 0;
+    var hi = n - 1;
+    while (lo < hi) {
+        var t = p[lo]; p[lo] = p[hi]; p[hi] = t;
+        lo++; hi--;
+    }
+}
+
+fn index_of(p: *int, n: int, want: int) -> int {
+    for (i in 0..n) { if (p[i] == want) { return i; } }
+    return -1;
+}
+
+fn main() -> int {
+    var a: int[4] = [1, -2, 3, 4];
+    println(total(a, len(a)));          // 6
+    bump(a, len(a));
+    println(a);                         // [2, -1, 4, 5]
+
+    var sq: int[5];
+    fill_squares(sq, len(sq));
+    println(sq);                        // [0, 1, 4, 9, 16]
+
+    reverse(sq, len(sq));
+    println(sq, index_of(sq, len(sq), 4), index_of(sq, len(sq), 7));
+
+    // copy: assignment is not allowed, memcpy is
+    var copy: int[5];
+    memcpy(&copy[0], &sq[0], sizeof(int[5]));
+    copy[0] = 100;
+    println(sq[0], copy[0]);
+    return 0;
+}

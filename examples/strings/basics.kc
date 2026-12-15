@@ -1,0 +1,27 @@
+// Strings: literals, escapes, length, indexing, loops, slices, comparison.
+fn main() -> int {
+    var s = "hello";                       // a string is a *u8, NUL-terminated
+    println(s, len(s), strlen(s), typeof(s));
+    println(s[0], s[1], s[5]);             // bytes: 104 101 0 (the NUL)
+
+    println("tab\there \"quoted\" back\\slash \x41\x42");
+    println("a" "b" "c");                  // adjacent literals are joined
+    println('A', '\n', '\0', 'A' + 1);     // a char literal is an integer
+
+    for (ch in "abc") { println(ch); }     // each byte
+    for (i, ch in "xyz") { println(i, ch); }
+
+    var t = "hello world";
+    println(t[0..5], t[6..], t[..5], t[3..8]);   // slices are new strings
+
+    // compare with strcmp, never with ==
+    var a = "apple";
+    var b = strdup("apple");               // same text, different address
+    println(a == b, strcmp(a, b) == 0);    // false true
+    println(strcmp("a", "b"), strcmp("b", "a"), strcmp("a", "a"));   // -1 1 0
+    free(b);
+
+    // search
+    println(strchr("hello", 'l'), strrchr("hello", 'l'), strstr("hello", "ll"), strstr("hello", "z"));  // 2 3 2 -1
+    return 0;
+}

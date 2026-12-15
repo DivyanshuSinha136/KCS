@@ -1,0 +1,5 @@
+ok? true value 42
+err? true error 120 fallback -1
+1 + 2 fits: true 3
+max + 1 fits: false
+wrapping max + 1 = -9223372036854775808

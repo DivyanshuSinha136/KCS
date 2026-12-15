@@ -1,0 +1,18 @@
+// Size, alignment, padding, packed structs and unions.
+struct Point { x: int, y: int }
+struct Mixed  { a: u8, b: int, c: u8, d: u16, e: u8 }     // padding between the fields
+struct Sorted { b: int, d: u16, a: u8, c: u8, e: u8 }     // the same fields, largest first
+packed struct Hdr { a: u8, b: u32, c: u16 }               // no padding at all
+union Word { whole: u32, half: u16[2], bytes: u8[4] }
+
+fn main() -> int {
+    println(sizeof(Point), alignof(Point));                          // 16 8
+    println(sizeof(Mixed), offsetof(Mixed, b), offsetof(Mixed, d));  // 24 8 18
+    println(sizeof(Sorted));                                         // 16
+    println(sizeof(Hdr), offsetof(Hdr, b), offsetof(Hdr, c), alignof(Hdr));   // 7 1 5 1
+
+    var w: Word;
+    w.whole = 0x11223344;
+    println(w.half[0], w.bytes[3], sizeof(Word));                    // 13124 17 4
+    return 0;
+}

@@ -1,0 +1,13 @@
+// riscv64 Linux: the same language and built-ins as on x86-64
+struct Point { x: int, y: int }
+fn dist2(p: Point) -> int { return p.x * p.x + p.y * p.y; }
+
+fn main(argc: int, argv: **u8) -> int {
+    println(f"{argc} argument(s)");
+    for (i in 0..argc) { println(argv[i]); }
+    let p = Point { x: 3, y: 4 };
+    printf("dist2 = %d, sqrt = %f\n", dist2(p), sqrt(dist2(p) as float));
+    let msg = "raw write\n";
+    syscall(64, 1, msg, len(msg));          // write(1, msg, n)
+    return 7;
+}

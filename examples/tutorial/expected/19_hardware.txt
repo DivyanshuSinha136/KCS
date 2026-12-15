@@ -1,0 +1,6 @@
+cpuid works: true vendor id is 12 bytes: true
+time stamp counter advances: true
+popcnt(0xF0F0): 8  ctz(8): 3  clz(1): 63  ctz(0): 64
+rotl: true  bswap(0x0102): 513
+rep movsb copy: 15  rep stosb fill: 7 7 24
+atomic_or old/new: 5 13

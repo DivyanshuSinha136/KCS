@@ -1,0 +1,58 @@
+// A very small kernel: boot banner, timer tick, round-robin run-to-completion tasks, poweroff.
+import "rv.kc";
+
+const MAX_TASKS = 4;
+const QEMU_FINISHER = 0x100000;                 // QEMU virt "test finisher": write 0x5555 to power off
+
+struct Task { name: string, run: fn(int) -> int, arg: int, done: bool }
+
+var tasks: Task[4];
+var n_tasks: int;
+var ticks_seen: int;
+
+fn trap_handler() {                             // every trap lands here (mtvec)
+    let c = trap_cause();
+    if (trap_is_interrupt(c) && trap_code(c) == 7) { ticks_seen++; timer_after(5000); return; }
+    puts("trap "); print_hex(c as usize); puts(" at "); print_hex(trap_pc() as usize); putc('\n');
+    while (true) { }
+}
+
+fn spawn(name: string, f: fn(int) -> int, arg: int) -> bool {
+    if (n_tasks >= MAX_TASKS) { return false; }
+    tasks[n_tasks] = Task { name: name, run: f, arg: arg, done: false };
+    n_tasks++;
+    return true;
+}
+
+fn count_to(n: int) -> int { var s = 0; for (i in 1..n + 1) { s += i; } return s; }
+fn fact(n: int) -> int { var r = 1; for (i in 2..n + 1) { r *= i; } return r; }
+fn crc_of(n: int) -> int { var b: u8[8]; for (i in 0..8) { b[i] = (i * n) as u8; } return crc32(&b[0], 8) as int & 0xFFFF; }
+
+fn schedule() {
+    var left = n_tasks;
+    while (left > 0) {
+        for (i in 0..n_tasks) {
+            if (!tasks[i].done) {
+                let r = tasks[i].run(tasks[i].arg);
+                puts("  task "); puts(tasks[i].name); puts(" -> "); print_int(r); putc('\n');
+                tasks[i].done = true; left--;
+            }
+        }
+    }
+}
+
+fn main() -> int {
+    putln("minikernel 0.1 booting");
+    puts("hart "); print_int(hart_id()); putc('\n');
+    timer_irq_start(5000);
+    spawn("sum", count_to, 100);
+    spawn("fact", fact, 10);
+    spawn("crc", crc_of, 3);
+    schedule();
+    puts("ticks seen: "); print_int(ticks_seen > 0 ? 1 : 0); putc('\n');
+    irq_disable();
+    putln("power off");
+    *(QEMU_FINISHER as *u32) = 0x5555;
+    while (true) { wfi(); }
+    return 0;
+}

@@ -1,0 +1,22 @@
+// a periodic machine-timer interrupt, counted in the handler and reported from main
+import "rv.kc";
+
+var ticks_seen: int;
+const PERIOD: usize = 2000;
+
+fn trap_handler() {                       // installed in mtvec by the boot code
+    let cause = trap_cause();
+    if (trap_is_interrupt(cause) && trap_code(cause) == 7) {   // machine timer
+        ticks_seen++;
+        timer_after(PERIOD);              // re-arm: moving mtimecmp also clears the interrupt
+    }
+}
+
+fn main() -> int {
+    putln("timer demo");
+    timer_irq_start(PERIOD);
+    while (ticks_seen < 3) { }          // on real hardware: { wfi(); } sleeps until the next interrupt
+    irq_disable();
+    puts("ticks: "); print_int(ticks_seen); putc('\n');
+    return 0;
+}

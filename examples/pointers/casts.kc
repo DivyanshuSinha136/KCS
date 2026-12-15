@@ -1,0 +1,38 @@
+// Casting pointers: addresses as integers, byte views, widths, signs, float bits, *void.
+struct Hdr { tag: u8, len: u16, id: u32 }
+
+fn main() -> int {
+    var x = 0x0102030405060708;
+    let p = &x;
+    let addr = p as int;                       // pointer -> integer
+    let back = addr as *int;                   // integer -> pointer
+    println(*back == x);                       // true
+
+    let b = p as *u8;                          // the same memory as bytes (little endian)
+    println(b[0], b[1], b[7]);                 // 8 7 1
+    let h = p as *u16; println(h[0]);          // 1800   (0x0708)
+    let w = p as *u32; println(w[0], w[1]);    // 84281096 16909060
+    let sb = p as *i8; println(sb[0]);         // 8
+
+    var v: u8 = 200;
+    println(*(&v), *(&v as *i8));              // 200 -56  (the type decides the sign)
+
+    var f: float = 1.0;
+    println((&f as *u64)[0] == 0x3FF0000000000000);   // true: the bits of 1.0
+    println(f as int);                         // 1: a value conversion, not the bits
+
+    let vp: *void = p;                         // any pointer converts to *void ...
+    let ip: *int = vp;                         // ... and back, without `as`
+    println(*ip == x);                         // true
+
+    var w32: int = 0;
+    *(&w32 as *u32) = 0x1FFFFFFFF;             // a 32-bit store keeps the low 32 bits
+    println(w32);                              // 4294967295
+
+    let raw = alloc(sizeof(Hdr));              // memory is untyped until you say what it is
+    let hh = raw as *Hdr;
+    hh->tag = 7; hh->len = 300; hh->id = 123456;
+    println(hh->tag, hh->len, hh->id, sizeof(Hdr));   // 7 300 123456 8
+    free(raw);
+    return 0;
+}
