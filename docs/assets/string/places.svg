@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 380" width="900" height="380" role="img" aria-labelledby="t d">
+<title id="t">Where text lives</title>
+<desc id="d">String literals are read-only, u8 arrays on the stack are writable copies, and heap strings are writable and must be freed.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="379" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">WHERE TEXT LIVES</text><text x="30" y="60" font-size="19" font-weight="700">Three homes, three sets of rules</text>
+<rect x="30" y="84" width="265" height="230" rx="14" fill="#161b22" stroke="#ff7b72" stroke-opacity=".85"/><text x="46" y="112" font-size="15" font-weight="800" style="fill:#ff7b72">a literal</text>
+<text x="46" y="144" font-size="12" class="m">var s = "hello";</text><text x="46" y="168" font-size="12" style="fill:#8b949e">read-only image</text>
+<rect x="46" y="186" width="233" height="46" rx="9" fill="#ff7b72" fill-opacity=".1" stroke="#ff7b72" stroke-opacity=".6"/><text x="58" y="214" font-size="12.5" class="m">s[0] = 'J';</text>
+<text x="46" y="262" font-size="13" font-weight="700" style="fill:#ff7b72">Segmentation fault (exit 139)</text>
+<g transform="translate(242 100)"><rect x="0" y="10" width="24" height="18" rx="4" fill="#ff7b72" fill-opacity=".3" stroke="#ff7b72" stroke-width="2"/><path d="M5 10 V6 Q5 -2 12 -2 Q19 -2 19 6 V10" fill="none" stroke="#ff7b72" stroke-width="2"><animate attributeName="opacity" values="1;.3;1" dur="2s" repeatCount="indefinite"/></path></g>
+<rect x="315" y="84" width="265" height="230" rx="14" fill="#161b22" stroke="#7ee787" stroke-opacity=".85"/><text x="331" y="112" font-size="15" font-weight="800" style="fill:#7ee787">a byte array</text>
+<text x="331" y="144" font-size="12" class="m">var b: u8[16] = "hello";</text><text x="331" y="168" font-size="12" style="fill:#8b949e">the stack — a private copy</text>
+<rect x="331" y="186" width="233" height="46" rx="9" fill="#7ee787" fill-opacity=".1" stroke="#7ee787" stroke-opacity=".6"/><text x="343" y="214" font-size="12.5" class="m">b[0] = 'J';</text>
+<text x="331" y="262" font-size="13" font-weight="700" style="fill:#7ee787">works</text>
+<rect x="600" y="84" width="265" height="230" rx="14" fill="#161b22" stroke="#58a6ff" stroke-opacity=".85"/><text x="616" y="112" font-size="15" font-weight="800" style="fill:#58a6ff">the heap</text>
+<text x="616" y="144" font-size="12" class="m">var d = strdup("hello");</text><text x="616" y="168" font-size="12" style="fill:#8b949e">alloc / strdup / f-string / slice</text>
+<rect x="616" y="186" width="233" height="46" rx="9" fill="#58a6ff" fill-opacity=".1" stroke="#58a6ff" stroke-opacity=".6"/><text x="628" y="214" font-size="12.5" class="m">d[0] = 'J';  free(d);</text>
+<text x="616" y="262" font-size="13" font-weight="700" style="fill:#58a6ff">works, and you free it</text>
+<text x="30" y="350" font-size="12.5" style="fill:#8b949e">to change text, start from a copy: a u8 array, or strdup(literal)</text>
+</svg>

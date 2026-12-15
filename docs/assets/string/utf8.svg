@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 340" width="900" height="340" role="img" aria-labelledby="t d">
+<title id="t">UTF-8</title>
+<desc id="d">The text héllo世 is six characters but nine bytes; é takes two bytes and 世 takes three.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="339" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">UTF-8</text><text x="30" y="60" font-size="19" font-weight="700">len() counts bytes, not characters</text>
+<text x="78.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#7ee787">h</text>
+<rect x="50" y="126" width="56" height="48" rx="8" fill="#7ee787" fill-opacity=".16" stroke="#7ee787"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="0.2s" repeatCount="indefinite"/></rect><text x="78" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">68</text>
+<text x="78.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">1 byte</text>
+<text x="183.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#d2a8ff">é</text>
+<rect x="124" y="126" width="56" height="48" rx="8" fill="#d2a8ff" fill-opacity=".16" stroke="#d2a8ff"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.0s" repeatCount="indefinite"/></rect><text x="152" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">C3</text>
+<rect x="186" y="126" width="56" height="48" rx="8" fill="#d2a8ff" fill-opacity=".16" stroke="#d2a8ff"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.0s" repeatCount="indefinite"/></rect><text x="214" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">A9</text>
+<text x="183.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">2 bytes</text>
+<text x="288.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#7ee787">l</text>
+<rect x="260" y="126" width="56" height="48" rx="8" fill="#7ee787" fill-opacity=".16" stroke="#7ee787"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="0.2s" repeatCount="indefinite"/></rect><text x="288" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">6C</text>
+<text x="288.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">1 byte</text>
+<text x="362.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#7ee787">l</text>
+<rect x="334" y="126" width="56" height="48" rx="8" fill="#7ee787" fill-opacity=".16" stroke="#7ee787"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.0s" repeatCount="indefinite"/></rect><text x="362" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">6C</text>
+<text x="362.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">1 byte</text>
+<text x="436.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#7ee787">o</text>
+<rect x="408" y="126" width="56" height="48" rx="8" fill="#7ee787" fill-opacity=".16" stroke="#7ee787"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="0.4s" repeatCount="indefinite"/></rect><text x="436" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">6F</text>
+<text x="436.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">1 byte</text>
+<text x="572.0" y="112" text-anchor="middle" font-size="24" font-weight="800" style="fill:#f0b429">世</text>
+<rect x="482" y="126" width="56" height="48" rx="8" fill="#f0b429" fill-opacity=".16" stroke="#f0b429"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.2s" repeatCount="indefinite"/></rect><text x="510" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">E4</text>
+<rect x="544" y="126" width="56" height="48" rx="8" fill="#f0b429" fill-opacity=".16" stroke="#f0b429"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.2s" repeatCount="indefinite"/></rect><text x="572" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">B8</text>
+<rect x="606" y="126" width="56" height="48" rx="8" fill="#f0b429" fill-opacity=".16" stroke="#f0b429"><animate attributeName="fill-opacity" values=".12;.5;.12" dur="5s" begin="1.2s" repeatCount="indefinite"/></rect><text x="634" y="156" text-anchor="middle" font-size="14" font-weight="700" class="m">96</text>
+<text x="572.0" y="194" text-anchor="middle" font-size="11" style="fill:#8b949e">3 bytes</text>
+<text x="30" y="240" font-size="13.5" class="m">"héllo世": <tspan style="fill:#f0b429">len = 9 bytes</tspan>, <tspan style="fill:#7ee787">6 characters</tspan></text>
+<text x="30" y="268" font-size="12.5" style="fill:#8b949e">ord("é") = 233 · chr(19990) = "世" · the lead byte tells the length: &lt; 0x80 → 1, &lt; 0xE0 → 2, &lt; 0xF0 → 3, else 4</text>
+<text x="30" y="290" font-size="12.5" style="fill:#8b949e">slicing and indexing work on bytes: cutting inside a character gives broken text</text>
+</svg>

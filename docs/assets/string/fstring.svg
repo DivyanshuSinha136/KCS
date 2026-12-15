@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" width="900" height="320" role="img" aria-labelledby="t d">
+<title id="t">f-strings</title>
+<desc id="d">An f-string joins literal text and evaluated expressions into a new heap string.</desc>
+<defs></defs>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e6edf3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.mut{fill:#8b949e}</style>
+<rect x=".5" y=".5" width="899" height="319" rx="16" fill="#0d1117" stroke="#30363d"/>
+<text x="30" y="34" font-size="12" class="m" letter-spacing="2.5" style="fill:#3fb950">f-STRINGS</text><text x="30" y="60" font-size="19" font-weight="700">Text and expressions, glued into one new string</text>
+<rect x="44" y="96" width="44" height="44" rx="9" fill="#6e7681" fill-opacity="0.04" stroke="#6e7681" stroke-opacity="0.3"/><text x="66.0" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">f"</text>
+<rect x="94" y="96" width="74" height="44" rx="9" fill="#7ee787" fill-opacity="0.16" stroke="#7ee787" stroke-opacity="0.9"/><text x="131.0" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">n = </text>
+<rect x="174" y="96" width="59" height="44" rx="9" fill="#f0b429" fill-opacity="0.16" stroke="#f0b429" stroke-opacity="0.9"/><text x="203.5" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">{n}</text>
+<rect x="239" y="96" width="119" height="44" rx="9" fill="#7ee787" fill-opacity="0.16" stroke="#7ee787" stroke-opacity="0.9"/><text x="298.5" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">, sq = </text>
+<rect x="364" y="96" width="119" height="44" rx="9" fill="#f0b429" fill-opacity="0.16" stroke="#f0b429" stroke-opacity="0.9"/><text x="423.5" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">{sq(n)}</text>
+<rect x="489" y="96" width="29" height="44" rx="9" fill="#6e7681" fill-opacity="0.04" stroke="#6e7681" stroke-opacity="0.3"/><text x="503.5" y="125" text-anchor="middle" font-size="17" font-weight="700" class="m">"</text>
+<text x="44" y="166" font-size="12" style="fill:#7ee787">text is copied</text><text x="330" y="166" font-size="12" style="fill:#f0b429">expressions are evaluated and printed by their type</text>
+<path d="M450 176 L450.0 203.0" stroke="#58a6ff" stroke-width="2.2" fill="none" stroke-dasharray="7 5"><animate attributeName="stroke-dashoffset" from="24" to="0" dur="1.4s" repeatCount="indefinite"/></path><path d="M450 212 L445.0 203.0 L455.0 203.0 Z" fill="#58a6ff"/>
+<rect x="300" y="214" width="300" height="46" rx="12" fill="#161b22" stroke="#58a6ff" stroke-width="2"/><text x="450" y="243" text-anchor="middle" font-size="17" font-weight="800" class="m">n = 7, sq = 49</text>
+<text x="30" y="296" font-size="12.5" style="fill:#8b949e">the result is a heap string: free it when done · {{ and }} print literal braces · any expression, even a nested f-string</text>
+</svg>
