@@ -1,0 +1,407 @@
+// dwarf.kc -- DWARF 4 debug information for `-g` (static x86-64 ELF executables): a line table, functions, parameters, locals
+// (with lexical blocks), global variables and their types.  gdb and lldb can break on file:line, step, print and show backtraces.
+// The code generator calls the dbg_* hooks while it emits code; elf.kc appends the sections built here.
+//
+// Functions compiled by the optimizer (-O1 and up) only get a function entry and its first line: their statements have no addresses of their own.
+
+var dbg_on: int;
+var dl_addr: *int;               // line table rows: code offset, file index, line
+var dl_file: *int;
+var dl_line: *int;
+var dl_n: int;
+var dfiles: int[256];            // source file paths (*u8)
+var dn_files: int;
+var df_sym: *int;                // functions with statement-level information
+var df_v0: *int;
+var df_v1: *int;
+var df_b0: *int;
+var df_b1: *int;
+var df_n: int;
+var dv_name: *int;               // parameters and locals: name, type, frame offset, innermost block, line, flags (1 parameter, 2 the slot holds a pointer to the value)
+var dv_ty: *int;
+var dv_off: *int;
+var dv_blk: *int;
+var dv_line: *int;
+var dv_flag: *int;
+var dv_file: *int;
+var dv_n: int;
+var db_low: *int;                // lexical blocks: code offsets, parent block (-1: the function)
+var db_high: *int;
+var db_par: *int;
+var db_n: int;
+var db_cur: int;
+const DBG_LINES = 1048576;
+const DBG_VARS = 524288;
+const DBG_BLOCKS = 524288;
+const DBG_FUNCS = 65536;
+
+fn dbg_init() {
+    dbg_on = 1;
+    dl_addr = alloc(8 * DBG_LINES) as *int; dl_file = alloc(8 * DBG_LINES) as *int; dl_line = alloc(8 * DBG_LINES) as *int;
+    df_sym = alloc(8 * DBG_FUNCS) as *int; df_v0 = alloc(8 * DBG_FUNCS) as *int; df_v1 = alloc(8 * DBG_FUNCS) as *int; df_b0 = alloc(8 * DBG_FUNCS) as *int; df_b1 = alloc(8 * DBG_FUNCS) as *int;
+    dv_name = alloc(8 * DBG_VARS) as *int; dv_ty = alloc(8 * DBG_VARS) as *int; dv_off = alloc(8 * DBG_VARS) as *int; dv_blk = alloc(8 * DBG_VARS) as *int;
+    dv_line = alloc(8 * DBG_VARS) as *int; dv_flag = alloc(8 * DBG_VARS) as *int; dv_file = alloc(8 * DBG_VARS) as *int;
+    db_low = alloc(8 * DBG_BLOCKS) as *int; db_high = alloc(8 * DBG_BLOCKS) as *int; db_par = alloc(8 * DBG_BLOCKS) as *int;
+}
+
+fn dbg_file_idx(path: *u8) -> int {
+    for (i in 0..dn_files) { if (streq(dfiles[i] as *u8, path)) { return i; } }
+    if (dn_files >= 256) { return 0; }
+    dfiles[dn_files] = path as int;
+    dn_files++;
+    return dn_files - 1;
+}
+
+/// a statement starts at the current code offset
+fn dbg_line(n: *Node) {
+    if (dbg_on == 0 || cur_fn == null || n->line <= 0 || dl_n >= DBG_LINES) { return; }
+    let fi = dbg_file_idx(n->file);
+    let a = tx->len;
+    if (dl_n > 0 && dl_addr[dl_n - 1] == a) { dl_file[dl_n - 1] = fi; dl_line[dl_n - 1] = n->line; return; }
+    if (dl_n > 0 && dl_file[dl_n - 1] == fi && dl_line[dl_n - 1] == n->line) { return; }
+    dl_addr[dl_n] = a; dl_file[dl_n] = fi; dl_line[dl_n] = n->line;
+    dl_n++;
+}
+
+var dbg_sv: int[5];
+fn dbg_save() { dbg_sv[0] = dl_n; dbg_sv[1] = df_n; dbg_sv[2] = dv_n; dbg_sv[3] = db_n; dbg_sv[4] = db_cur; }
+fn dbg_restore() { dl_n = dbg_sv[0]; df_n = dbg_sv[1]; dv_n = dbg_sv[2]; db_n = dbg_sv[3]; db_cur = dbg_sv[4]; }
+
+fn dbg_begin_fn(s: *Sym) {
+    if (dbg_on == 0 || df_n >= DBG_FUNCS) { return; }
+    df_sym[df_n] = s as int; df_v0[df_n] = dv_n; df_v1[df_n] = dv_n; df_b0[df_n] = db_n; df_b1[df_n] = db_n;
+    df_n++;
+    db_cur = -1;
+}
+fn dbg_end_fn() {
+    if (dbg_on == 0 || df_n == 0) { return; }
+    df_v1[df_n - 1] = dv_n; df_b1[df_n - 1] = db_n;
+}
+
+fn dbg_block_enter() -> int {
+    if (dbg_on == 0 || df_n == 0 || db_n >= DBG_BLOCKS) { return -2; }
+    let b = db_n;
+    db_low[b] = tx->len; db_high[b] = tx->len; db_par[b] = db_cur;
+    db_n++;
+    let prev = db_cur;
+    db_cur = b;
+    return prev;                                    // restored by dbg_block_exit
+}
+fn dbg_block_exit(prev: int) {
+    if (prev == -2) { return; }
+    db_high[db_cur] = tx->len;
+    db_cur = prev;
+}
+
+fn dbg_var(name: *u8, t: *Type, off: int, decl: *Node) {
+    if (dbg_on == 0 || df_n == 0 || dv_n >= DBG_VARS || decl == null || name == null || name[0] == '_' && name[1] == '_') { return; }
+    var flag = 0;
+    if (decl->kind == N_PARAM) { flag = 1; if (t->kind == T_STRUCT) { flag = flag | 2; } }
+    dv_name[dv_n] = name as int; dv_ty[dv_n] = t as int; dv_off[dv_n] = off; dv_blk[dv_n] = (flag & 1) != 0 ? -1 : db_cur;
+    dv_line[dv_n] = decl->line; dv_file[dv_n] = dbg_file_idx(decl->file); dv_flag[dv_n] = flag;
+    dv_n++;
+}
+
+// ------------------------------------------------------------------ the sections
+var dw_abbrev: *Buf;
+var dw_info: *Buf;
+var dw_line: *Buf;
+var dt_ty: *int;                 // the types that have a DIE, and where it is
+var dt_off: *int;
+var dt_n: int;
+var rp_pos: *int;                // 4-byte references to patch once every type has an offset
+var rp_ty: *int;
+var rp_n: int;
+
+fn dt_find(t: *Type) -> int {
+    for (i in 0..dt_n) { if (dt_ty[i] == t as int) { return i; } }
+    return -1;
+}
+fn dt_add(t: *Type) {
+    if (t == null || t->kind == T_VOID || dt_find(t) >= 0 || dt_n >= 8000) { return; }
+    dt_ty[dt_n] = t as int; dt_off[dt_n] = 0; dt_n++;
+    if (t->kind == T_PTR || t->kind == T_ARR) { dt_add(t->base); }
+    if (t->kind == T_STRUCT && t->sd != null && t->sd->defined != 0) {
+        var f = t->sd->fields;
+        while (f != null) { dt_add(f->ty); f = f->next; }
+    }
+}
+/// a reference to the DIE of type t (nothing for void)
+fn put_tref(t: *Type) {
+    rp_pos[rp_n] = dw_info->len; rp_ty[rp_n] = t as int; rp_n++;
+    put32(dw_info, 0);
+}
+
+const AB_CU = 1;
+const AB_BASE = 2;
+const AB_PTR = 3;
+const AB_PTRV = 4;
+const AB_STRUCT = 5;
+const AB_UNION = 6;
+const AB_MEMBER = 7;
+const AB_ARRAY = 8;
+const AB_RANGE = 9;
+const AB_FUNC = 10;
+const AB_FUNCT = 11;
+const AB_PARAM = 12;
+const AB_VAR = 13;
+const AB_BLOCK = 14;
+const AB_GLOBAL = 15;
+
+fn ab(code: int, tag: int, children: int) { put_uleb(dw_abbrev, code); put_uleb(dw_abbrev, tag); put8(dw_abbrev, children); }
+fn ab_at(at: int, form: int) { put_uleb(dw_abbrev, at); put_uleb(dw_abbrev, form); }
+fn ab_end() { put8(dw_abbrev, 0); put8(dw_abbrev, 0); }
+
+fn dwarf_abbrevs() {
+    // DW_AT: name 3, byte_size 0xb, encoding 0x3e, type 0x49, data_member_location 0x38, upper_bound 0x2f, low_pc 0x11, high_pc 0x12, frame_base 0x40,
+    //        external 0x3f, decl_file 0x3a, decl_line 0x3b, location 2, producer 0x25, language 0x13, comp_dir 0x1b, stmt_list 0x10
+    // DW_FORM: string 8, data1 0xb, data2 5, data4 6, data8 7, addr 1, ref4 0x13, exprloc 0x18, flag_present 0x19, sec_offset 0x17
+    ab(AB_CU, 0x11, 1); ab_at(0x25, 8); ab_at(0x13, 0xb); ab_at(3, 8); ab_at(0x1b, 8); ab_at(0x11, 1); ab_at(0x12, 7); ab_at(0x10, 0x17); ab_end();
+    ab(AB_BASE, 0x24, 0); ab_at(0xb, 0xb); ab_at(0x3e, 0xb); ab_at(3, 8); ab_end();
+    ab(AB_PTR, 0x0f, 0); ab_at(0xb, 0xb); ab_at(0x49, 0x13); ab_end();
+    ab(AB_PTRV, 0x0f, 0); ab_at(0xb, 0xb); ab_end();
+    ab(AB_STRUCT, 0x13, 1); ab_at(3, 8); ab_at(0xb, 6); ab_end();
+    ab(AB_UNION, 0x17, 1); ab_at(3, 8); ab_at(0xb, 6); ab_end();
+    ab(AB_MEMBER, 0x0d, 0); ab_at(3, 8); ab_at(0x49, 0x13); ab_at(0x38, 6); ab_end();
+    ab(AB_ARRAY, 0x01, 1); ab_at(0x49, 0x13); ab_end();
+    ab(AB_RANGE, 0x21, 0); ab_at(0x2f, 6); ab_end();
+    ab(AB_FUNC, 0x2e, 1); ab_at(0x3f, 0x19); ab_at(3, 8); ab_at(0x3a, 0xb); ab_at(0x3b, 6); ab_at(0x11, 1); ab_at(0x12, 7); ab_at(0x40, 0x18); ab_end();
+    ab(AB_FUNCT, 0x2e, 1); ab_at(0x3f, 0x19); ab_at(3, 8); ab_at(0x3a, 0xb); ab_at(0x3b, 6); ab_at(0x11, 1); ab_at(0x12, 7); ab_at(0x40, 0x18); ab_at(0x49, 0x13); ab_end();
+    ab(AB_PARAM, 0x05, 0); ab_at(3, 8); ab_at(0x3a, 0xb); ab_at(0x3b, 6); ab_at(0x49, 0x13); ab_at(2, 0x18); ab_end();
+    ab(AB_VAR, 0x34, 0); ab_at(3, 8); ab_at(0x3a, 0xb); ab_at(0x3b, 6); ab_at(0x49, 0x13); ab_at(2, 0x18); ab_end();
+    ab(AB_BLOCK, 0x0b, 1); ab_at(0x11, 1); ab_at(0x12, 7); ab_end();
+    ab(AB_GLOBAL, 0x34, 0); ab_at(0x3f, 0x19); ab_at(3, 8); ab_at(0x3a, 0xb); ab_at(0x3b, 6); ab_at(0x49, 0x13); ab_at(2, 0x18); ab_end();
+    put8(dw_abbrev, 0);
+}
+
+fn die_type(t: *Type) {
+    let k = t->kind;
+    if (k == T_INT || k == T_BOOL || k == T_FLT) {
+        put_uleb(dw_info, AB_BASE);
+        put8(dw_info, t->size);
+        var enc = 7;                                                    // DW_ATE_unsigned
+        if (k == T_BOOL) { enc = 2; }
+        else if (k == T_FLT) { enc = 4; }
+        else if (t->sgn != 0) { enc = t->size == 1 ? 6 : 5; }
+        else if (t->size == 1) { enc = 8; }
+        put8(dw_info, enc);
+        var nm: *u8 = t->name;
+        if (nm == null) { nm = k == T_BOOL ? "bool" : (k == T_FLT ? (t->size == 4 ? "f32" : "f64") : cat2(t->sgn != 0 ? "i" : "u", int_str(t->size * 8))); }
+        put_cstr(dw_info, nm);
+    } else if (k == T_PTR && t->base != null && t->base->kind != T_VOID) {
+        put_uleb(dw_info, AB_PTR); put8(dw_info, 8); put_tref(t->base);
+    } else if (k == T_PTR || k == T_FN) {
+        put_uleb(dw_info, AB_PTRV); put8(dw_info, 8);
+    } else if (k == T_ARR) {
+        put_uleb(dw_info, AB_ARRAY); put_tref(t->base);
+        put_uleb(dw_info, AB_RANGE); put32(dw_info, t->len > 0 ? t->len - 1 : 0);
+        put8(dw_info, 0);
+    } else if (k == T_STRUCT) {
+        put_uleb(dw_info, t->sd != null && t->sd->is_union != 0 ? AB_UNION : AB_STRUCT);
+        put_cstr(dw_info, t->sd != null && t->sd->name != null ? t->sd->name : "struct");
+        put32(dw_info, t->size);
+        if (t->sd != null && t->sd->defined != 0) {
+            var f = t->sd->fields;
+            while (f != null) {
+                put_uleb(dw_info, AB_MEMBER); put_cstr(dw_info, f->name); put_tref(f->ty); put32(dw_info, f->off);
+                f = f->next;
+            }
+        }
+        put8(dw_info, 0);
+    } else {
+        put_uleb(dw_info, AB_PTRV); put8(dw_info, 8);
+    }
+}
+
+fn die_loc_fbreg(off: int, deref: int) {
+    let tmp = buf_new();
+    put8(tmp, 0x91);
+    put_sleb(tmp, off);
+    if (deref != 0) { put8(tmp, 0x06); }
+    put_uleb(dw_info, tmp->len);
+    put_bytes(dw_info, tmp->p, tmp->len);
+}
+
+fn die_vars(fi: int, blk: int) {
+    for (v in df_v0[fi]..df_v1[fi]) {
+        if (dv_blk[v] != blk) { continue; }
+        let isp = (dv_flag[v] & 1) != 0;
+        put_uleb(dw_info, isp ? AB_PARAM : AB_VAR);
+        put_cstr(dw_info, dv_name[v] as *u8);
+        put8(dw_info, dv_file[v] + 1);
+        put32(dw_info, dv_line[v]);
+        put_tref(dv_ty[v] as *Type);
+        die_loc_fbreg(dv_off[v], (dv_flag[v] & 2) != 0 ? 1 : 0);
+    }
+}
+
+fn die_block(fi: int, b: int, has: *int) {
+    put_uleb(dw_info, AB_BLOCK);
+    put64(dw_info, base_text + db_low[b]);
+    put64(dw_info, db_high[b] - db_low[b]);
+    die_vars(fi, b);
+    for (c in df_b0[fi]..df_b1[fi]) { if (db_par[c] == b && has[c] != 0) { die_block(fi, c, has); } }
+    put8(dw_info, 0);
+}
+
+fn die_func(s: *Sym, fi: int, start_off: int) {
+    let size = fn_size(s->off, start_off);
+    let rt = s->node != null ? s->node->ty : null;
+    let has_ret = rt != null && rt->kind != T_VOID;
+    put_uleb(dw_info, has_ret ? AB_FUNCT : AB_FUNC);
+    put_cstr(dw_info, s->name);
+    put8(dw_info, s->node != null ? dbg_file_idx(s->node->file) + 1 : 1);
+    put32(dw_info, s->node != null ? s->node->line : 0);
+    put64(dw_info, base_text + s->off);
+    put64(dw_info, size);
+    put8(dw_info, 1); put8(dw_info, 0x56);                          // frame base: DW_OP_reg6 (rbp, valid after the prologue)
+    if (has_ret) { put_tref(rt); }
+    if (fi >= 0) {
+        die_vars(fi, -1);
+        let nb = df_b1[fi] - df_b0[fi];
+        let has = alloc(8 * (db_n + 1)) as *int;
+        var b = df_b1[fi] - 1;
+        while (b >= df_b0[fi]) {                                    // a block is needed when it, or a block inside it, declares a variable
+            var any = has[b];
+            for (v in df_v0[fi]..df_v1[fi]) { if (dv_blk[v] == b) { any = 1; } }
+            has[b] = any;
+            if (any != 0 && db_par[b] >= 0) { has[db_par[b]] = 1; }
+            b--;
+        }
+        for (c in df_b0[fi]..df_b1[fi]) { if (db_par[c] == -1 && has[c] != 0) { die_block(fi, c, has); } }
+    }
+    put8(dw_info, 0);
+}
+
+fn dbg_collect_types() {
+    for (v in 0..dv_n) { dt_add(dv_ty[v] as *Type); }
+    var s = m_syms_head;
+    while (s != null) {
+        if (s->kind == S_FUNC && s->is_ext == 0 && s->defined != 0 && s->node != null) { dt_add(s->node->ty); }
+        else if (s->kind == S_GLOBAL && s->is_ext == 0 && s->ty != null) { dt_add(s->ty); }
+        s = s->next;
+    }
+}
+
+/// build .debug_abbrev, .debug_info and .debug_line (call after the final section addresses are known)
+fn dwarf_build(start_off: int) {
+    dw_abbrev = buf_new(); dw_info = buf_new(); dw_line = buf_new();
+    dt_ty = alloc(8 * 8192) as *int; dt_off = alloc(8 * 8192) as *int;
+    rp_pos = alloc(8 * 262144) as *int; rp_ty = alloc(8 * 262144) as *int;
+    dwarf_abbrevs();
+    let comp_dir = alloc(4096);
+#ifdef __WINDOWS__
+    comp_dir[0] = '/'; comp_dir[1] = 0;                            // -g is for Linux executables; kcs.exe never emits DWARF
+#else
+    if (os_getcwd(comp_dir, 4090) <= 0) { comp_dir[0] = '/'; comp_dir[1] = 0; }
+#endif
+    dbg_collect_types();
+    // ---- .debug_info
+    put32(dw_info, 0); put16(dw_info, 4); put32(dw_info, 0); put8(dw_info, 8);
+    put_uleb(dw_info, AB_CU);
+    put_cstr(dw_info, "kcs");
+    put8(dw_info, 0x0c);                                              // DW_LANG_C99: gdb prints values the way KingCobra declares them
+    put_cstr(dw_info, dn_files > 0 ? dfiles[0] as *u8 : "main.kc");
+    put_cstr(dw_info, comp_dir);
+    put64(dw_info, base_text);
+    put64(dw_info, m_text->len);
+    put32(dw_info, 0);
+    for (i in 0..dt_n) { dt_off[i] = dw_info->len; die_type(dt_ty[i] as *Type); }
+    let seen = map_new(4096);
+    for (fi in 0..df_n) {
+        let s = df_sym[fi] as *Sym;
+        if (s->defined == 0 || s->node == null || s->off >= m_text->len) { continue; }
+        map_put(seen, s->name, "1");
+        die_func(s, fi, start_off);
+    }
+    var s = m_syms_head;
+    while (s != null) {
+        if (s->kind == S_FUNC && s->is_ext == 0 && s->defined != 0 && s->node != null && s->off < m_text->len && map_get(seen, s->name) == null) { die_func(s, -1, start_off); }
+        else if (s->kind == S_GLOBAL && s->is_ext == 0 && s->ty != null && s->name[0] != '.') {
+            put_uleb(dw_info, AB_GLOBAL);
+            put_cstr(dw_info, s->name);
+            put8(dw_info, s->node != null ? dbg_file_idx(s->node->file) + 1 : 1);
+            put32(dw_info, s->node != null ? s->node->line : 0);
+            put_tref(s->ty);
+            put8(dw_info, 9); put8(dw_info, 0x03); put64(dw_info, sec_base(s->sec) + s->off);          // DW_OP_addr
+        }
+        s = s->next;
+    }
+    put8(dw_info, 0);
+    for (i in 0..rp_n) {
+        let ti = dt_find(rp_ty[i] as *Type);
+        patch32(dw_info, rp_pos[i], ti >= 0 ? dt_off[ti] : 0);
+    }
+    patch32(dw_info, 0, dw_info->len - 4);
+    // ---- .debug_line
+    dwarf_lines(comp_dir, start_off);
+}
+
+fn put_sleb(b: *Buf, v0: int) {
+    var v = v0;
+    while (true) {
+        let byte = v & 127;
+        v = v >> 7;
+        if ((v == 0 && (byte & 64) == 0) || (v == -1 && (byte & 64) != 0)) { put8(b, byte); break; }
+        put8(b, byte | 128);
+    }
+}
+
+fn dwarf_lines(comp_dir: *u8, start_off: int) {
+    // every function gets a row at its first byte (optimized functions have no other); statements add theirs
+    var s = m_syms_head;
+    while (s != null) {
+        if (s->kind == S_FUNC && s->is_ext == 0 && s->defined != 0 && s->node != null && s->off < m_text->len && dl_n < DBG_LINES) {
+            dl_addr[dl_n] = s->off; dl_file[dl_n] = dbg_file_idx(s->node->file); dl_line[dl_n] = s->node->line; dl_n++;
+        }
+        s = s->next;
+    }
+    // sort the rows by address (stable merge sort on an index array)
+    let idx = alloc(8 * (dl_n + 1)) as *int;
+    let tmp = alloc(8 * (dl_n + 1)) as *int;
+    for (i in 0..dl_n) { idx[i] = i; }
+    var w = 1;
+    while (w < dl_n) {
+        var lo = 0;
+        while (lo < dl_n) {
+            let mid = lo + w < dl_n ? lo + w : dl_n;
+            let hi = lo + 2 * w < dl_n ? lo + 2 * w : dl_n;
+            var a = lo; var b = mid; var k = lo;
+            while (a < mid && b < hi) { if (dl_addr[idx[b]] < dl_addr[idx[a]]) { tmp[k] = idx[b]; b++; } else { tmp[k] = idx[a]; a++; } k++; }
+            while (a < mid) { tmp[k] = idx[a]; a++; k++; }
+            while (b < hi) { tmp[k] = idx[b]; b++; k++; }
+            lo = lo + 2 * w;
+        }
+        for (i in 0..dl_n) { idx[i] = tmp[i]; }
+        w = w * 2;
+    }
+    let o = dw_line;
+    put32(o, 0); put16(o, 4); put32(o, 0);                          // unit_length, version, header_length (patched)
+    put8(o, 1); put8(o, 1); put8(o, 1); put8(o, 251); put8(o, 14); put8(o, 13);       // min_inst_length, max_ops, default_is_stmt, line_base -5, line_range, opcode_base
+    for (c in 0..12) { put8(o, c == 1 || c == 2 || c == 3 || c == 4 || c == 8 || c == 11 ? 1 : 0); }
+    put8(o, 0);                                                     // no include directories
+    for (f in 0..dn_files) {
+        let p = dfiles[f] as *u8;
+        if (p[0] == '/') { put_cstr(o, p); } else { put_cstr(o, cat3(comp_dir, "/", p)); }
+        put8(o, 0); put8(o, 0); put8(o, 0);
+    }
+    put8(o, 0);
+    patch32(o, 6, o->len - 10);
+    // the program: only standard opcodes (set file, advance line, advance pc, copy)
+    put8(o, 0); put8(o, 9); put8(o, 2); put64(o, base_text + (dl_n > 0 ? dl_addr[idx[0]] : 0));    // DW_LNE_set_address
+    var cur_addr = base_text + (dl_n > 0 ? dl_addr[idx[0]] : 0);
+    var cur_line = 1;
+    var cur_file = 1;
+    for (r in 0..dl_n) {
+        let i = idx[r];
+        let a = base_text + dl_addr[i];
+        if (r + 1 < dl_n && dl_addr[idx[r + 1]] == dl_addr[i]) { continue; }       // two rows at one address: the later one wins
+        if (dl_file[i] + 1 != cur_file) { put8(o, 4); put_uleb(o, dl_file[i] + 1); cur_file = dl_file[i] + 1; }
+        if (dl_line[i] != cur_line) { put8(o, 3); put_sleb(o, dl_line[i] - cur_line); cur_line = dl_line[i]; }
+        if (a != cur_addr) { put8(o, 2); put_uleb(o, a - cur_addr); cur_addr = a; }
+        put8(o, 1);                                                 // DW_LNS_copy
+    }
+    put8(o, 2); put_uleb(o, base_text + m_text->len - cur_addr);
+    put8(o, 0); put8(o, 1); put8(o, 1);                             // DW_LNE_end_sequence
+    patch32(o, 0, o->len - 4);
+}

@@ -1,0 +1,36 @@
+// ticket.kc -- stateless TLS 1.3 session tickets (RFC 8446 section 4.6.1).
+//
+// The server keeps no per-session state: everything it needs to resume (the resumption PSK, cipher suite, issue
+// time, ALPN, server name) is encrypted into the ticket under a server-held ticket key and handed to the client.
+//
+//   ticket = key_name (16) || nonce (12) || ChaCha20-Poly1305( key, nonce, aad = key_name, plaintext ) || tag (16)
+//
+// A ticket key is 48 bytes: a 16-byte public key name (selects the key on the way back in) and a 32-byte secret.
+// Keys rotate: the newest seals, the newest TKEY_MAX keys open, so tickets survive a rotation.
+import "util.kc";
+import "chachapoly.kc";
+import "rng.kc";
+
+const TKEY_MAX = 3;                  // keys remembered per context: current + 2 previous
+const TKEY_SIZE = 48;
+const TICKET_OVERHEAD = 16 + 12 + 16;
+
+// out must hold plen + TICKET_OVERHEAD bytes. Returns the ticket length, or 0 if the system RNG failed.
+static fn ticket_seal(key: *u8, plain: *u8, plen: int, out: *u8) -> int {
+    kmemcpy(out, key, 16);
+    if (os_random(out + 16, 12) == 0) { return 0; }
+    chachapoly_seal(key + 16, out + 16, key, 16, plain, plen, out + 28);
+    return plen + TICKET_OVERHEAD;
+}
+// keys: nkeys * TKEY_SIZE bytes, newest first. Returns the plaintext length (into `plain`, which must hold tlen bytes), or -1.
+static fn ticket_open(keys: *u8, nkeys: int, t: *u8, tlen: int, plain: *u8) -> int {
+    if (tlen < TICKET_OVERHEAD + 1) { return -1; }
+    for (i in 0..nkeys) {
+        let k = keys + i * TKEY_SIZE;
+        if (kct_eq(k, t, 16) != 0) {
+            if (chachapoly_open(k + 16, t + 16, k, 16, t + 28, tlen - 28, plain) != 0) { return tlen - TICKET_OVERHEAD; }
+            return -1;
+        }
+    }
+    return -1;
+}

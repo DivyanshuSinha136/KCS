@@ -1,0 +1,98 @@
+// keccak.kc -- Keccak-f[1600], SHA-3 (FIPS 202) and the SHAKE XOFs, used by ML-KEM (mlkem.kc).
+//
+// A sponge is a plain `int[KK_SIZE]`: 25 state lanes, then rate, absorb/squeeze position, domain
+// byte and a "squeezing" flag. No heap, no globals: callers declare `var k: int[KK_SIZE];`.
+// Lanes are little-endian, exactly as in FIPS 202. All operations are data-independent in time.
+import "util.kc";
+
+const KK_SIZE = 29;
+const KK_RATE = 25;
+const KK_POS = 26;
+const KK_DOM = 27;
+const KK_SQZ = 28;
+
+static var KK_RC: int[24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+];
+static var KK_ROT: int[24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+static var KK_PI: int[24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+
+static fn rotl64(x: int, n: int) -> int { return (x << n) | (x >>> (64 - n)); }
+
+static fn keccak_f(st: *int) {
+    var bc: int[5];
+    for (round in 0..24) {
+        for (i in 0..5) { bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20]; }
+        for (i in 0..5) {
+            let t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+            for (j in 0..5) { st[5 * j + i] ^= t; }
+        }
+        var t = st[1];
+        for (i in 0..24) {
+            let j = KK_PI[i];
+            let b0 = st[j];
+            st[j] = rotl64(t, KK_ROT[i]);
+            t = b0;
+        }
+        for (j in 0..5) {
+            for (i in 0..5) { bc[i] = st[5 * j + i]; }
+            for (i in 0..5) { st[5 * j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5]; }
+        }
+        st[0] ^= KK_RC[round];
+    }
+}
+
+static fn kk_init(k: *int, rate: int, dom: int) {
+    for (i in 0..KK_SIZE) { k[i] = 0; }
+    k[KK_RATE] = rate; k[KK_DOM] = dom;
+}
+static fn kk_absorb(k: *int, d: *u8, n: int) {
+    let rate = k[KK_RATE];
+    var pos = k[KK_POS];
+    for (i in 0..n) {
+        k[pos >> 3] ^= (d[i] as int) << (8 * (pos & 7));
+        pos++;
+        if (pos == rate) { keccak_f(k); pos = 0; }
+    }
+    k[KK_POS] = pos;
+}
+// pad (domain byte + final 0x80) and switch to squeezing
+static fn kk_finish(k: *int) {
+    let rate = k[KK_RATE];
+    let pos = k[KK_POS];
+    k[pos >> 3] ^= k[KK_DOM] << (8 * (pos & 7));
+    k[(rate - 1) >> 3] ^= 0x80 << (8 * ((rate - 1) & 7));
+    keccak_f(k);
+    k[KK_POS] = 0; k[KK_SQZ] = 1;
+}
+static fn kk_squeeze(k: *int, out: *u8, n: int) {
+    let rate = k[KK_RATE];
+    var pos = k[KK_POS];
+    for (i in 0..n) {
+        if (pos == rate) { keccak_f(k); pos = 0; }
+        out[i] = (k[pos >> 3] >>> (8 * (pos & 7))) & 255;
+        pos++;
+    }
+    k[KK_POS] = pos;
+}
+
+static fn sha3_256(d: *u8, n: int, out: *u8) {
+    var k: int[KK_SIZE]; kk_init(&k[0], 136, 0x06); kk_absorb(&k[0], d, n); kk_finish(&k[0]); kk_squeeze(&k[0], out, 32);
+    kwipe(&k[0] as *u8, 8 * KK_SIZE);
+}
+static fn sha3_512(d: *u8, n: int, out: *u8) {
+    var k: int[KK_SIZE]; kk_init(&k[0], 72, 0x06); kk_absorb(&k[0], d, n); kk_finish(&k[0]); kk_squeeze(&k[0], out, 64);
+    kwipe(&k[0] as *u8, 8 * KK_SIZE);
+}
+static fn shake128(d: *u8, n: int, out: *u8, olen: int) {
+    var k: int[KK_SIZE]; kk_init(&k[0], 168, 0x1f); kk_absorb(&k[0], d, n); kk_finish(&k[0]); kk_squeeze(&k[0], out, olen);
+}
+static fn shake256(d: *u8, n: int, out: *u8, olen: int) {
+    var k: int[KK_SIZE]; kk_init(&k[0], 136, 0x1f); kk_absorb(&k[0], d, n); kk_finish(&k[0]); kk_squeeze(&k[0], out, olen);
+    kwipe(&k[0] as *u8, 8 * KK_SIZE);
+}

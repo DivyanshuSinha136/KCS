@@ -39,5 +39,5 @@ static fn rotr64(x: int, n: int) -> int { return (x >>> n) | (x << (64 - n)); }
 
 // Heap: heap.kc (private allocator, zeroed memory).
 import "heap.kc";
-static fn kalloc(n: int) -> *u8 { return talloc(n) as *u8; }
+static fn kalloc(n: int) -> *u8 { return kzalloc(n) as *u8; }
 static fn kfree_wipe(p: *u8, n: int) { if (p == null) { return; } kwipe(p, n); kfree(p as int); }

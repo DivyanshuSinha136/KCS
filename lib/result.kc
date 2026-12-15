@@ -1,0 +1,25 @@
+// result.kc -- Result<T, E>: a value or an error, loaded by kcs by itself when a program mentions `Result<`.
+//
+//   fn parse_digit(c: int) -> Result<int, int> {
+//       if c < '0' || c > '9' { return Err(c); }          // Ok(..) / Err(..) in `return` and in `let x: Result<..> = `
+//       return Ok(c - '0');
+//   }
+//   fn sum2(a: int, b: int) -> Result<int, int> {
+//       let x = parse_digit(a)?;                           // `?` returns the Err of its operand from this function
+//       let y = parse_digit(b)?;
+//       return Ok(x + y);
+//   }
+//
+// Anywhere else: Result<int, int>.of(5) and Result<int, int>.fail(7).  The error type is the same along a `?` chain; `Result<int, E>` also
+// serves as "success or error without a value" (Ok(0)).
+struct Result<T, E> { ok: bool, value: T, error: E }
+
+impl Result<T, E> {
+    fn of(v: T) -> Result<T, E> { return Result<T, E> { ok: true, value: v }; }
+    fn fail(e: E) -> Result<T, E> { return Result<T, E> { ok: false, error: e }; }
+    fn is_ok(self) -> bool { return self->ok; }
+    fn is_err(self) -> bool { return !self->ok; }
+    fn unwrap_or(self, d: T) -> T { if (self->ok) { return self->value; } return d; }
+    fn unwrap(self) -> T { assert(self->ok, "Result.unwrap() on an Err"); return self->value; }
+    fn expect(self, msg: *u8) -> T { assert(self->ok, msg); return self->value; }
+}

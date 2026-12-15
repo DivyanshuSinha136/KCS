@@ -1,0 +1,24 @@
+// kernel_x86.kc -- a tiny x86-64 kernel: GDT, IDT, a timer interrupt handler, serial output.
+//   kcs examples/kernel_x86.kc --target=flat --base 0x10000 --stack 0x90000 -I lib -o kernel.bin
+//   (a bootloader must load kernel.bin at 0x10000 in 64-bit mode and jump to its first byte)
+import "x86.kc";
+var gdt: int[8];
+var idt: u8[4096];
+var ticks: int;
+fn isr_timer(frame: *int) { ticks++; pic_eoi(0); }                  // frame[0] = interrupted rip
+fn isr_err_gp(frame: *int, code: int) {                              // #GP: report and halt
+    com_puts(COM1, "general protection fault\n");
+    while (true) { hlt(); }
+}
+fn kmain() {
+    com_init(COM1, 115200);
+    gdt_flat64(&gdt[0]); gdt_load(&gdt[0], 5); gdt_reload_segments();
+    idt_set(&idt[0], 13, fnaddr(isr_err_gp));
+    idt_set(&idt[0], 0x20, fnaddr(isr_timer));
+    idt_load(&idt[0]);
+    pic_remap(0x20, 0x28); pic_mask_all(); pic_unmask(0);
+    pit_set_frequency(100);
+    sti();
+    var shown = 0;
+    while (true) { if (ticks / 100 != shown) { shown = ticks / 100; com_puts(COM1, "tick\n"); } hlt(); }
+}

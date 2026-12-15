@@ -155,7 +155,7 @@ fn __bi_sys_exec_chunk(n: int) -> int {
 #else
 fn __bi_sys_write(fd: int, p: *u8, n: int) -> int { return syscall(1, fd, p, n); }
 fn __bi_sys_read(fd: int, p: *u8, n: int) -> int { return syscall(0, fd, p, n); }
-fn __bi_sys_exit(code: int) { syscall(60, code); }
+fn __bi_sys_exit(code: int) { syscall(231, code); }
 fn __bi_sys_chunk(n: int) -> int {
     let p = syscall(9, 0, n, 3, 0x22, -1, 0);                             // mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS)
     if (p < 0 && p > -4096) { return 0; }
@@ -351,6 +351,30 @@ fn memcmp(a: *void, b: *void, n: int) -> int {
 fn align_up(v: int, a: int) -> int { return (v + a - 1) / a * a; }
 fn align_down(v: int, a: int) -> int { return v / a * a; }
 fn is_aligned(v: int, a: int) -> bool { return v % a == 0; }
+
+// Explicit overflow handling (also under --check, whose traps only cover the plain operators; u64 arithmetic wraps).
+fn wrapping_add(a: int, b: int) -> int { return ((a as u64) + (b as u64)) as int; }
+fn wrapping_sub(a: int, b: int) -> int { return ((a as u64) - (b as u64)) as int; }
+fn wrapping_mul(a: int, b: int) -> int { return ((a as u64) * (b as u64)) as int; }
+/// the sum in *out; false when it does not fit (*out then holds the wrapped value)
+fn checked_add(a: int, b: int, out: *int) -> bool {
+    let r = wrapping_add(a, b);
+    *out = r;
+    return !(((a ^ r) & (b ^ r)) < 0);
+}
+fn checked_sub(a: int, b: int, out: *int) -> bool {
+    let r = wrapping_sub(a, b);
+    *out = r;
+    return !(((a ^ b) & (a ^ r)) < 0);
+}
+fn checked_mul(a: int, b: int, out: *int) -> bool {
+    let r = wrapping_mul(a, b);
+    *out = r;
+    if (a == 0 || b == 0) { return true; }
+    if (a == -1) { return b != (-9223372036854775807 - 1); }
+    if (b == -1) { return a != (-9223372036854775807 - 1); }
+    return r / a == b;
+}
 
 // ------------------------------------------------------------------ closures, slices
 // A closure is a pointer to a 32-byte code stub:  mov r10, env ; mov r11, code ; jmp r11.  The captured variables live in the
@@ -757,6 +781,18 @@ fn __bi_assert_fail(msg: *u8, file: *u8, line: int, detail: *u8) {
 
 fn __bi_assert(cond: bool, msg: *u8, file: *u8, line: int) {
     if (!cond) { __bi_assert_fail(msg, file, line, null); }
+}
+
+/// kcs --check: kind 1 integer overflow, 2 array index out of bounds, 3 division by zero
+fn __bi_check_fail(kind: int, file: *u8, line: int, detail: int) {
+    let f = __bi_fnew();
+    __bi_fstr(f, file); __bi_fput(f, ':'); __bi_fint(f, line);
+    if (kind == 1) { __bi_fstr(f, ": integer overflow"); }
+    else if (kind == 2) { __bi_fstr(f, ": array index out of bounds (length "); __bi_fint(f, detail); __bi_fput(f, ')'); }
+    else { __bi_fstr(f, ": division by zero"); }
+    __bi_fstr(f, " (program built with --check)\n");
+    __bi_sys_write(2, f->p, f->len);
+    __bi_sys_exit(101);
 }
 
 fn __bi_asserteq_i(a: int, b: int, msg: *u8, file: *u8, line: int) {

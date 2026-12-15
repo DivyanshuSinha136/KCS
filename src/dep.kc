@@ -106,7 +106,7 @@ fn dep_from_spec(d: *Dep, spec: *u8) {
     var left = spec;
     var ver = "";
     if (at >= 0) { left = sub_str(spec, 0, at); ver = spec + at + 1; }
-    if (at < 0 && is_digit_c(spec[0])) { left = ""; ver = spec; }          // just a version: the registry package called like the dependency
+    if (at < 0 && (is_digit_c(spec[0]) || spec[0] == '^' || spec[0] == '~' || spec[0] == '>' || spec[0] == '<' || spec[0] == '=' || spec[0] == '*')) { left = ""; ver = spec; }          // just a version: the registry package called like the dependency
     if (left[0] == 0) { d->kind = DK_REG; d->key = d->name; d->ver = ver; return; }
     if (is_git_url(left) || find_char(left, '/') >= 0 || find_char(left, '.') >= 0) { d->kind = DK_GIT; d->key = left; d->ver = ver; return; }
     d->kind = DK_REG; d->key = left; d->ver = ver;
@@ -208,6 +208,13 @@ fn lock_best(kind: *u8, key: *u8) -> int {
 
 /// the lock entry for a requirement; ver may be "" (any locked version of it)
 fn lock_find(kind: *u8, key: *u8, ver: *u8) -> int {
+    if (ver[0] != 0 && semver_is_range(ver)) {                 // a range: the highest locked version that satisfies it
+        var best = -1;
+        for (i in 0..lk_n) {
+            if (streq(lk_kind[i] as *u8, kind) && streq(lk_key[i] as *u8, key) && semver_match(lk_ver[i] as *u8, ver) && (best < 0 || ver_cmp(lk_ver[i] as *u8, lk_ver[best] as *u8) > 0)) { best = i; }
+        }
+        return best;
+    }
     for (i in 0..lk_n) {
         if (streq(lk_kind[i] as *u8, kind) && streq(lk_key[i] as *u8, key) && (ver[0] == 0 || streq(lk_ver[i] as *u8, ver))) { return i; }
     }
@@ -285,7 +292,8 @@ var rg_yanked: bool;
 /// pick a version of a registry package from its index text:  "" or "latest" = the highest that is not yanked
 fn reg_pick(text: *u8, want: *u8) -> bool {
     rg_ver = null; rg_yanked = false;
-    let any = want[0] == 0 || streq(want, "latest");
+    let any = want[0] == 0 || streq(want, "latest") || streq(want, "*");
+    let is_range = !any && semver_is_range(want);
     var i = 0;
     // pass 1: the yanked versions
     var yanked = "";
@@ -320,6 +328,8 @@ fn reg_pick(text: *u8, want: *u8) -> bool {
                 let is_y = str_contains(yanked, cat3(" ", v, " "));
                 if (any) {
                     if (!is_y && (rg_ver == null || ver_cmp(v, rg_ver) > 0)) { rg_ver = v; rg_loc = f[1] as *u8; rg_commit = f[2] as *u8; rg_hash = f[3] as *u8; }
+                } else if (is_range) {
+                    if (!is_y && semver_match(v, want) && (rg_ver == null || ver_cmp(v, rg_ver) > 0)) { rg_ver = v; rg_loc = f[1] as *u8; rg_commit = f[2] as *u8; rg_hash = f[3] as *u8; }
                 } else if (streq(v, want)) {
                     rg_ver = v; rg_loc = f[1] as *u8; rg_commit = f[2] as *u8; rg_hash = f[3] as *u8; rg_yanked = is_y;
                 }

@@ -1,0 +1,266 @@
+// mlkem.kc -- ML-KEM-768 (FIPS 203, the standardised Kyber): a post-quantum key-encapsulation mechanism.
+// Used by TLS for the X25519MLKEM768 hybrid key exchange (named group 0x11EC).
+//
+// Parameters: n = 256, q = 3329, k = 3, eta1 = eta2 = 2, du = 10, dv = 4.
+//   encapsulation key 1184 bytes, decapsulation key 2400, ciphertext 1088, shared secret 32.
+//
+// Constant-time notes: no secret-dependent branch or table index anywhere. Division by q uses an exact
+// multiply-and-shift (valid for 0 <= a < 2^28; every intermediate here is < 2^26), never `%` or `/` on data.
+// Decapsulation does the FO transform's re-encryption comparison with kct_eq and a mask select, so a
+// forged ciphertext yields the pseudo-random "implicit rejection" secret, not an error.
+import "util.kc";
+import "keccak.kc";
+
+const MLKEM_EK = 1184;
+const MLKEM_DK = 2400;
+const MLKEM_CT = 1088;
+const MLKEM_SS = 32;
+
+static var MLK_ZETA: int[128];
+static var MLK_GAMMA: int[128];
+static var MLK_READY: int;
+
+static fn mlk_modq(a: int) -> int { return a - 3329 * ((a * 330282857) >> 40); }     // exact for 0 <= a < 2^28
+static fn mlk_divq(a: int) -> int { return (a * 330282857) >> 40; }
+
+static fn mlk_brv7(x: int) -> int { var r = 0; for (i in 0..7) { r = (r << 1) | ((x >> i) & 1); } return r; }
+static fn mlk_pow17(e: int) -> int { var r = 1; for (i in 0..e) { r = (r * 17) % 3329; } return r; }
+static fn mlk_init() {
+    if (MLK_READY != 0) { return; }
+    for (i in 0..128) { MLK_ZETA[i] = mlk_pow17(mlk_brv7(i)); MLK_GAMMA[i] = mlk_pow17(2 * mlk_brv7(i) + 1); }
+    MLK_READY = 1;
+}
+
+// ---------------------------------------------------------------- polynomials (256 ints, canonical in [0, q))
+static fn mlk_ntt(f: *int) {
+    var i = 1; var len = 128;
+    while (len >= 2) {
+        var start = 0;
+        while (start < 256) {
+            let z = MLK_ZETA[i]; i++;
+            for (j in start..start + len) {
+                let t = mlk_modq(z * f[j + len]);
+                f[j + len] = mlk_modq(f[j] + 3329 - t);
+                f[j] = mlk_modq(f[j] + t);
+            }
+            start += 2 * len;
+        }
+        len = len >> 1;
+    }
+}
+static fn mlk_invntt(f: *int) {
+    var i = 127; var len = 2;
+    while (len <= 128) {
+        var start = 0;
+        while (start < 256) {
+            let z = MLK_ZETA[i]; i--;
+            for (j in start..start + len) {
+                let t = f[j];
+                f[j] = mlk_modq(t + f[j + len]);
+                f[j + len] = mlk_modq(z * (f[j + len] + 3329 - t));
+            }
+            start += 2 * len;
+        }
+        len = len << 1;
+    }
+    for (j in 0..256) { f[j] = mlk_modq(f[j] * 3303); }
+}
+// r += a * b in the NTT domain (BaseCaseMultiply on the 128 degree-1 residues)
+static fn mlk_mul_acc(r: *int, a: *int, b: *int) {
+    for (i in 0..128) {
+        let a0 = a[2 * i]; let a1 = a[2 * i + 1]; let b0 = b[2 * i]; let b1 = b[2 * i + 1];
+        let c0 = mlk_modq(a0 * b0 + mlk_modq(a1 * b1) * MLK_GAMMA[i]);
+        let c1 = mlk_modq(a0 * b1 + a1 * b0);
+        r[2 * i] = mlk_modq(r[2 * i] + c0);
+        r[2 * i + 1] = mlk_modq(r[2 * i + 1] + c1);
+    }
+}
+static fn mlk_add(r: *int, a: *int) { for (i in 0..256) { r[i] = mlk_modq(r[i] + a[i]); } }
+static fn mlk_zero(r: *int, n: int) { for (i in 0..n) { r[i] = 0; } }
+
+// ByteEncode_d / ByteDecode_d (FIPS 203 algorithms 5 and 6); `out` gets 32*d bytes
+static fn mlk_encode(f: *int, d: int, out: *u8) {
+    var acc = 0; var bits = 0; var o = 0;
+    for (i in 0..256) {
+        acc = acc | (f[i] << bits); bits += d;
+        while (bits >= 8) { out[o] = acc & 255; o++; acc = acc >> 8; bits -= 8; }
+    }
+}
+static fn mlk_decode(src: *u8, d: int, f: *int) {
+    var acc = 0; var bits = 0; var p = 0;
+    let mask = (1 << d) - 1;
+    for (i in 0..256) {
+        while (bits < d) { acc = acc | ((src[p] as int) << bits); p++; bits += 8; }
+        f[i] = acc & mask; acc = acc >> d; bits -= d;
+    }
+}
+static fn mlk_compress(x: int, d: int) -> int { return mlk_divq((x << d) + 1664) & ((1 << d) - 1); }
+static fn mlk_decompress(y: int, d: int) -> int { return (y * 3329 + (1 << (d - 1))) >> d; }
+
+// SampleNTT: rejection sampling from SHAKE128(rho || b32 || b33) (public data only)
+static fn mlk_sample_ntt(a: *int, rho: *u8, b32: int, b33: int) {
+    var seed: u8[34];
+    for (i in 0..32) { seed[i] = rho[i]; }
+    seed[32] = b32; seed[33] = b33;
+    var k: int[KK_SIZE];
+    kk_init(&k[0], 168, 0x1f); kk_absorb(&k[0], &seed[0], 34); kk_finish(&k[0]);
+    var j = 0; var c: u8[3];
+    while (j < 256) {
+        kk_squeeze(&k[0], &c[0], 3);
+        let d1 = (c[0] as int) + 256 * ((c[1] as int) & 15);
+        let d2 = ((c[1] as int) >> 4) + 16 * (c[2] as int);
+        if (d1 < 3329) { a[j] = d1; j++; }
+        if (d2 < 3329 && j < 256) { a[j] = d2; j++; }
+    }
+}
+static fn mlk_gen_matrix(A: *int, rho: *u8) {
+    for (i in 0..3) { for (j in 0..3) { mlk_sample_ntt(A + (i * 3 + j) * 256, rho, j, i); } }
+}
+// SamplePolyCBD_2(PRF_2(s, ctr)) -- branch-free
+static fn mlk_noise(f: *int, s: *u8, ctr: int) {
+    var sin: u8[33]; var prf: u8[128];
+    for (i in 0..32) { sin[i] = s[i]; }
+    sin[32] = ctr;
+    shake256(&sin[0], 33, &prf[0], 128);
+    for (m in 0..128) {
+        let b = prf[m] as int;
+        for (h in 0..2) {
+            let n = (b >> (4 * h)) & 15;
+            let x = (n & 1) + ((n >> 1) & 1);
+            let y = ((n >> 2) & 1) + ((n >> 3) & 1);
+            f[2 * m + h] = mlk_modq(x + 3329 - y);
+        }
+    }
+    kwipe(&prf[0], 128);
+}
+
+// ---------------------------------------------------------------- K-PKE
+// w: scratch for the matrix (9 polys); result written to ek (1184 bytes) and dkpke (1152 bytes)
+static fn kpke_keygen(d: *u8, ek: *u8, dkpke: *u8) {
+    mlk_init();
+    var gin: u8[33]; var g: u8[64];
+    for (i in 0..32) { gin[i] = d[i]; }
+    gin[32] = 3;
+    sha3_512(&gin[0], 33, &g[0]);                                   // (rho, sigma)
+    let w = kzalloc(8 * 256 * (9 + 3 + 3 + 3)) as *int;
+    let A = w; let s = w + 9 * 256; let e = s + 3 * 256; let t = e + 3 * 256;
+    mlk_gen_matrix(A, &g[0]);
+    var ctr = 0;
+    for (i in 0..3) { mlk_noise(s + i * 256, &g[32], ctr); ctr++; }
+    for (i in 0..3) { mlk_noise(e + i * 256, &g[32], ctr); ctr++; }
+    for (i in 0..3) { mlk_ntt(s + i * 256); mlk_ntt(e + i * 256); }
+    for (i in 0..3) {
+        mlk_zero(t + i * 256, 256);
+        for (j in 0..3) { mlk_mul_acc(t + i * 256, A + (i * 3 + j) * 256, s + j * 256); }
+        mlk_add(t + i * 256, e + i * 256);
+    }
+    for (i in 0..3) { mlk_encode(t + i * 256, 12, ek + i * 384); mlk_encode(s + i * 256, 12, dkpke + i * 384); }
+    for (i in 0..32) { ek[1152 + i] = g[i]; }
+    kwipe(&g[0], 64);
+    kwipe(w as *u8, 8 * 256 * 18);
+    kfree(w as int);
+}
+// returns 0, or -1 when ek has a coefficient >= q (FIPS 203 input check)
+static fn kpke_encrypt(ek: *u8, m: *u8, r: *u8, ct: *u8) -> int {
+    mlk_init();
+    let w = kzalloc(8 * 256 * (9 + 3 + 3 + 3 + 3 + 1 + 1)) as *int;
+    let A = w; let y = A + 9 * 256; let e1 = y + 3 * 256; let t = e1 + 3 * 256; let u = t + 3 * 256;
+    let e2 = u + 3 * 256; let v = e2 + 256;
+    for (i in 0..3) {
+        mlk_decode(ek + i * 384, 12, t + i * 256);
+        for (j in 0..256) { if (t[i * 256 + j] >= 3329) { kfree(w as int); return -1; } }
+    }
+    mlk_gen_matrix(A, ek + 1152);
+    var ctr = 0;
+    for (i in 0..3) { mlk_noise(y + i * 256, r, ctr); ctr++; }
+    for (i in 0..3) { mlk_noise(e1 + i * 256, r, ctr); ctr++; }
+    mlk_noise(e2, r, ctr);
+    for (i in 0..3) { mlk_ntt(y + i * 256); }
+    for (i in 0..3) {                                                // u = NTT^-1(A^T * y) + e1
+        mlk_zero(u + i * 256, 256);
+        for (j in 0..3) { mlk_mul_acc(u + i * 256, A + (j * 3 + i) * 256, y + j * 256); }
+        mlk_invntt(u + i * 256);
+        mlk_add(u + i * 256, e1 + i * 256);
+    }
+    mlk_zero(v, 256);                                                // v = NTT^-1(t^T * y) + e2 + mu
+    for (j in 0..3) { mlk_mul_acc(v, t + j * 256, y + j * 256); }
+    mlk_invntt(v);
+    mlk_add(v, e2);
+    for (i in 0..256) {
+        let bit = ((m[i >> 3] as int) >> (i & 7)) & 1;
+        v[i] = mlk_modq(v[i] + bit * 1665);
+    }
+    var tmp: int[256];
+    for (i in 0..3) {
+        for (j in 0..256) { tmp[j] = mlk_compress(u[i * 256 + j], 10); }
+        mlk_encode(&tmp[0], 10, ct + i * 320);
+    }
+    for (j in 0..256) { tmp[j] = mlk_compress(v[j], 4); }
+    mlk_encode(&tmp[0], 4, ct + 960);
+    kwipe(w as *u8, 8 * 256 * 23);
+    kfree(w as int);
+    return 0;
+}
+static fn kpke_decrypt(dkpke: *u8, ct: *u8, m: *u8) {
+    mlk_init();
+    let w = kzalloc(8 * 256 * (3 + 3 + 1 + 1)) as *int;
+    let u = w; let s = u + 3 * 256; let v = s + 3 * 256; let x = v + 256;
+    var tmp: int[256];
+    for (i in 0..3) {
+        mlk_decode(ct + i * 320, 10, &tmp[0]);
+        for (j in 0..256) { u[i * 256 + j] = mlk_decompress(tmp[j], 10); }
+        mlk_ntt(u + i * 256);
+        mlk_decode(dkpke + i * 384, 12, s + i * 256);
+    }
+    mlk_decode(ct + 960, 4, &tmp[0]);
+    for (j in 0..256) { v[j] = mlk_decompress(tmp[j], 4); }
+    mlk_zero(x, 256);
+    for (j in 0..3) { mlk_mul_acc(x, s + j * 256, u + j * 256); }
+    mlk_invntt(x);
+    for (i in 0..32) { m[i] = 0; }
+    for (i in 0..256) {
+        let wv = mlk_modq(v[i] + 3329 - x[i]);
+        m[i >> 3] = (m[i >> 3] as int) | (mlk_compress(wv, 1) << (i & 7));
+    }
+    kwipe(w as *u8, 8 * 256 * 8);
+    kfree(w as int);
+}
+
+// ---------------------------------------------------------------- ML-KEM-768 (internal, deterministic forms)
+// d, z: 32 random bytes each. ek: 1184 bytes out, dk: 2400 bytes out.
+static fn mlkem_keygen(d: *u8, z: *u8, ek: *u8, dk: *u8) {
+    kpke_keygen(d, ek, dk);
+    for (i in 0..1184) { dk[1152 + i] = ek[i]; }
+    sha3_256(ek, 1184, dk + 2336);
+    for (i in 0..32) { dk[2368 + i] = z[i]; }
+}
+// m: 32 random bytes. ct: 1088 bytes out, ss: 32 bytes out. Returns -1 if ek is malformed.
+static fn mlkem_encaps(ek: *u8, m: *u8, ct: *u8, ss: *u8) -> int {
+    var gin: u8[64]; var g: u8[64];
+    for (i in 0..32) { gin[i] = m[i]; }
+    sha3_256(ek, 1184, &gin[32]);
+    sha3_512(&gin[0], 64, &g[0]);                                    // (K, r)
+    if (kpke_encrypt(ek, m, &g[32], ct) != 0) { kwipe(&g[0], 64); return -1; }
+    for (i in 0..32) { ss[i] = g[i]; }
+    kwipe(&g[0], 64); kwipe(&gin[0], 64);
+    return 0;
+}
+static fn mlkem_decaps(dk: *u8, ct: *u8, ss: *u8) {
+    var m: u8[32]; var gin: u8[64]; var g: u8[64]; var kbar: u8[32];
+    kpke_decrypt(dk, ct, &m[0]);
+    for (i in 0..32) { gin[i] = m[i]; gin[32 + i] = dk[2336 + i]; }
+    sha3_512(&gin[0], 64, &g[0]);                                    // (K', r')
+    // implicit-rejection key: J(z || c) = SHAKE256(z || c, 32)
+    let jin = kalloc(32 + 1088);
+    for (i in 0..32) { jin[i] = dk[2368 + i]; }
+    for (i in 0..1088) { jin[32 + i] = ct[i]; }
+    shake256(jin, 1120, &kbar[0], 32);
+    kfree_wipe(jin, 1120);
+    let ct2 = kalloc(1088);
+    kpke_encrypt(dk + 1152, &m[0], &g[32], ct2);
+    let eq = kct_eq(ct, ct2, 1088);
+    kfree(ct2 as int);
+    let mask = 0 - eq;                                               // all ones when the ciphertext re-encrypts correctly
+    for (i in 0..32) { ss[i] = (((g[i] as int) & mask) | ((kbar[i] as int) & ~mask)) & 255; }
+    kwipe(&m[0], 32); kwipe(&g[0], 64); kwipe(&gin[0], 64); kwipe(&kbar[0], 32);
+}

@@ -44,7 +44,7 @@ static fn h_unmap(p: int, n: int) { syscall(73, p, n); }       // munmap
 static fn h_unmap(p: int, n: int) { syscall(11, p, n); }       // munmap
 #endif
 #endif
-static fn talloc(n: int) -> *u8 {
+static fn kzalloc(n: int) -> *u8 {
     if (n < 0 || n > 0x40000000) { h_die(); }
     let need = n + 16;
     if (need > 65536) {

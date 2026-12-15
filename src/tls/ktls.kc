@@ -2,7 +2,7 @@
 // All integer arguments/results are 64-bit (`long` in C); see include/ktls.h.
 import "tls.kc";
 
-fn kt_version() -> *u8 { return "KTLS 1.1.0 (TLS 1.3)"; }
+fn kt_version() -> *u8 { return "KTLS 2.0.0 (TLS 1.3)"; }
 
 // ---------------------------------------------------------------- primitives
 fn kt_random(buf: *u8, n: int) -> int { return os_random(buf, n); }
@@ -33,8 +33,11 @@ fn kt_aesgcm_open(key: *u8, klen: int, nonce: *u8, aad: *u8, aadlen: int, ct: *u
     if (klen != 16 && klen != 32) { return 0; }
     return aesgcm_open(key, klen, nonce, aad, aadlen, ct, ctlen, out);
 }
-fn kt_x25519(out: *u8, scalar: *u8, point: *u8) { x25519(out, scalar, point); }
+// NOTE (macOS): kcs writes a dylib's export trie as flat edges in definition order, and dyld takes the first edge that matches a prefix of
+// the name it looks up. kt_x25519 is a prefix of kt_x25519_base, so the LONGER name must be defined first or dlsym("kt_x25519_base") fails.
+// (tests/mac_misc.c resolves all all exports through a dyld-equivalent trie walk and would catch a regression.)
 fn kt_x25519_base(out: *u8, scalar: *u8) { x25519_base(out, scalar); }
+fn kt_x25519(out: *u8, scalar: *u8, point: *u8) { x25519(out, scalar, point); }
 fn kt_ed25519_pubkey(seed: *u8, pk: *u8) { ed25519_pubkey(seed, pk); }
 fn kt_ed25519_sign(seed: *u8, pk: *u8, msg: *u8, n: int, sig: *u8) { ed25519_sign(seed, pk, msg, n, sig); }
 fn kt_ed25519_verify(pk: *u8, msg: *u8, n: int, sig: *u8) -> int { return ed25519_verify(pk, msg, n, sig); }
@@ -45,18 +48,15 @@ fn kt_ctx_free(c: *Ctx) { ctx_free(c); }
 fn kt_ctx_add_trust_der(c: *Ctx, der: *u8, n: int) -> int { return ctx_add_trust(c, der, n); }
 // returns the number of certificates added
 fn kt_ctx_add_trust_pem(c: *Ctx, pem: *u8, n: int) -> int { return ctx_pem(c, pem, n, 1); }
-// our own identity: certificate chain (leaf first, PEM) + Ed25519 private seed (32 bytes). Returns number of certs or <=0.
-fn kt_ctx_set_identity(c: *Ctx, chain_pem: *u8, n: int, ed25519_seed: *u8) -> int {
-    let cnt = ctx_pem(c, chain_pem, n, 0);
-    if (cnt <= 0) { return cnt; }
-    kmemcpy(c->seed, ed25519_seed, 32);
-    var pk: u8[32];
-    ed25519_pubkey(c->seed, &pk[0]);
-    let leaf = c->chain[0] as *X509;
-    if (leaf->key_type != 1 || kct_eq(leaf->key, &pk[0], 32) == 0) { return -1; }    // key must match the certificate
-    c->have_key = 1;
-    return cnt;
+// our own identity from a PEM private key: "PRIVATE KEY" (PKCS#8), "EC PRIVATE KEY" (SEC1) or "RSA PRIVATE KEY" (PKCS#1).
+// Ed25519, ECDSA P-256/P-384 and RSA (2048..8192 bit, signs RSA-PSS) are supported; the key must match the leaf certificate.
+// Returns the number of certificates, or <= 0 (-1: key does not match the leaf, -2: key not understood).
+// (defined before kt_ctx_set_identity: macOS export-trie order, see the note above)
+fn kt_ctx_set_identity_key(c: *Ctx, chain_pem: *u8, n: int, key_pem: *u8, klen: int) -> int {
+    return ctx_set_identity(c, chain_pem, n, privkey_from_pem(key_pem, klen));
 }
+// our own identity: certificate chain (leaf first, PEM) + Ed25519 private seed (32 bytes). Returns number of certs or <=0.
+fn kt_ctx_set_identity(c: *Ctx, chain_pem: *u8, n: int, ed25519_seed: *u8) -> int { return ctx_set_ed25519(c, chain_pem, n, ed25519_seed); }
 fn kt_ctx_set_alpn(c: *Ctx, protos: *u8, n: int) -> int {      // wire format: (len byte + name)*
     var pos = 0;
     while (pos < n) { let l: int = protos[pos]; if (l == 0) { return -1; } pos += 1 + l; }
@@ -69,6 +69,22 @@ fn kt_ctx_set_flags(c: *Ctx, flags: int) { c->flags = flags; }
 // bitmask of enabled suites: 1 = AES-128-GCM, 2 = AES-256-GCM, 4 = ChaCha20-Poly1305 (0 = all)
 fn kt_ctx_set_suites(c: *Ctx, mask: int) { c->suites = mask; }
 fn kt_ctx_set_time(c: *Ctx, unix_time: int) { c->now = unix_time; }
+// key-exchange groups: 1 = X25519, 2 = X25519MLKEM768 (post-quantum hybrid), 4 = secp256r1, 8 = secp384r1 (0 = all)
+fn kt_ctx_set_groups(c: *Ctx, mask: int) { c->groups = mask; }
+// session tickets (server): how many NewSessionTickets to send per handshake (0 = none) and their lifetime in seconds (max 7 days)
+fn kt_ctx_set_tickets(c: *Ctx, count: int, lifetime: int) { c->ntickets = count < 0 ? 0 : (count > 8 ? 8 : count); c->ticket_life = lifetime; }
+// install a 48-byte ticket key (16-byte name + 32-byte secret) so several processes can resume each other's tickets.
+// The newest key seals tickets; the two previous keys still open them.
+fn kt_ctx_set_ticket_key(c: *Ctx, key48: *u8) -> int {
+    if (c->tkeys == null) { c->tkeys = kalloc(TKEY_MAX * TKEY_SIZE); }
+    var i = TKEY_MAX - 1;
+    while (i > 0) { kmemcpy(c->tkeys + i * TKEY_SIZE, c->tkeys + (i - 1) * TKEY_SIZE, TKEY_SIZE); i--; }
+    kmemcpy(c->tkeys, key48, TKEY_SIZE);
+    if (c->ntkeys < TKEY_MAX) { c->ntkeys++; }
+    return 0;
+}
+// generate a fresh random ticket key (the previous ones keep working for resumption). Returns 0, or -1 if the RNG failed.
+fn kt_ctx_rotate_ticket_key(c: *Ctx) -> int { return ctx_rotate_tkey(c) != 0 ? 0 : -1; }
 
 // ---------------------------------------------------------------- connection
 fn kt_conn_new(c: *Ctx, is_server: int, host: *u8, hlen: int) -> *Tls { return tls_new(c, is_server, host, hlen); }
@@ -102,3 +118,64 @@ fn kt_conn_peer_cert(t: *Tls, index: int, out: *u8, cap: int) -> int {
     if (c->der_len <= cap) { kmemcpy(out, c->der, c->der_len); }
     return c->der_len;
 }
+
+// ---------------------------------------------------------------- resumption, exporter, key log, introspection
+fn kt_conn_resumed(t: *Tls) -> int { return t->resumed; }                      // 1 when this handshake resumed a session (PSK)
+fn kt_conn_group(t: *Tls) -> int { return t->group; }                          // negotiated key-exchange group id (0x001d, 0x11ec, 0x0017, 0x0018)
+fn kt_conn_sigscheme(t: *Tls) -> int { return t->peer_scheme; }                // signature scheme of the peer's CertificateVerify (0 if none)
+// client: number of resumable sessions received so far (NewSessionTickets), newest first
+fn kt_conn_session_count(t: *Tls) -> int { return t->nsess; }
+// client: serialise session `index` into out. Returns its length (copied only if cap suffices) or -1. The blob is SECRET key material.
+fn kt_conn_session_export(t: *Tls, index: int, out: *u8, cap: int) -> int { return tls_session_export(t, index, out, cap); }
+// client: offer this session in the next ClientHello (call before kt_conn_start). 0 ok; -1 malformed, -2 other server name, -3 expired, -4 too late
+fn kt_conn_set_session(t: *Tls, blob: *u8, n: int) -> int { return tls_set_session(t, blob, n); }
+// RFC 8446 7.5 / RFC 5705 keying-material exporter. Returns 0, or -1 before the handshake completes / on bad arguments.
+fn kt_conn_export(t: *Tls, label: *u8, llen: int, context: *u8, clen: int, out: *u8, olen: int) -> int {
+    return tls_export(t, label, llen, context, clen, out, olen);
+}
+// drain NSS-format key log lines (needs flag 16); returns the number of bytes copied. Feed to Wireshark's "(Pre)-Master-Secret log filename".
+fn kt_conn_keylog(t: *Tls, out: *u8, cap: int) -> int { return tls_keylog(t, out, cap); }
+// human-readable text for a kt_conn_error() value (a TLS alert description; 0x1xx = received from the peer)
+fn kt_alert_text(code: int) -> *u8 {
+    let c = code & 0xff;
+    let remote = (code & 0x100) != 0;
+    if (code == 0) { return "no error"; }
+    if (c == 10) { return remote ? "peer: unexpected message" : "unexpected message"; }
+    if (c == 20) { return remote ? "peer: bad record MAC" : "bad record MAC"; }
+    if (c == 22) { return remote ? "peer: record overflow" : "record overflow"; }
+    if (c == 40) { return remote ? "peer: handshake failure (no common parameters)" : "handshake failure (no common parameters)"; }
+    if (c == 42) { return remote ? "peer: bad certificate" : "bad certificate"; }
+    if (c == 45) { return remote ? "peer: certificate expired" : "certificate expired"; }
+    if (c == 47) { return remote ? "peer: illegal parameter" : "illegal parameter"; }
+    if (c == 48) { return remote ? "peer: unknown certificate authority" : "unknown certificate authority"; }
+    if (c == 50) { return remote ? "peer: decode error" : "decode error"; }
+    if (c == 51) { return remote ? "peer: decrypt error (signature / Finished mismatch)" : "decrypt error (signature / Finished mismatch)"; }
+    if (c == 70) { return remote ? "peer: protocol version" : "protocol version"; }
+    if (c == 80) { return remote ? "peer: internal error" : "internal error"; }
+    if (c == 109) { return remote ? "peer: missing extension" : "missing extension"; }
+    if (c == 116) { return remote ? "peer: certificate required" : "certificate required"; }
+    if (c == 120) { return remote ? "peer: no application protocol" : "no application protocol"; }
+    return "TLS alert";
+}
+
+// ---------------------------------------------------------------- post-quantum / hashing primitives
+// ML-KEM-768 (FIPS 203). Sizes: ek 1184, dk 2400, ct 1088, shared secret 32 bytes.
+fn kt_mlkem768_keygen(ek: *u8, dk: *u8) -> int {
+    var dz: u8[64];
+    if (os_random(&dz[0], 64) == 0) { return -1; }
+    mlkem_keygen(&dz[0], &dz[32], ek, dk);
+    kwipe(&dz[0], 64);
+    return 0;
+}
+fn kt_mlkem768_encaps(ek: *u8, ct: *u8, ss: *u8) -> int {          // 0 ok, -1 malformed key / RNG failure
+    var m: u8[32];
+    if (os_random(&m[0], 32) == 0) { return -1; }
+    let r = mlkem_encaps(ek, &m[0], ct, ss);
+    kwipe(&m[0], 32);
+    return r;
+}
+fn kt_mlkem768_decaps(dk: *u8, ct: *u8, ss: *u8) { mlkem_decaps(dk, ct, ss); }
+fn kt_sha3_256(d: *u8, n: int, out: *u8) { sha3_256(d, n, out); }
+fn kt_sha3_512(d: *u8, n: int, out: *u8) { sha3_512(d, n, out); }
+fn kt_shake128(d: *u8, n: int, out: *u8, olen: int) { shake128(d, n, out, olen); }
+fn kt_shake256(d: *u8, n: int, out: *u8, olen: int) { shake256(d, n, out, olen); }

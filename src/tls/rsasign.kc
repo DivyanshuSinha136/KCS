@@ -1,0 +1,257 @@
+// rsasign.kc -- RSA private-key operations for TLS: RSASSA-PSS signing (RFC 8017) with CRT.
+//
+// The private key (d, p, q, dp, dq, qinv) is SECRET, so unlike bn.kc/pkverify.kc (public data only) this file is
+// written without secret-dependent branches or memory indexes:
+//   * Montgomery contexts for p and q are built with masked reductions (the moduli are secret);
+//   * exponentiation uses a fixed 4-bit window; the table entry is fetched by scanning every entry with masks,
+//     and a multiply is performed for every window (a zero nibble multiplies by 1);
+//   * reduction of the input modulo p / q is a fixed shift-and-subtract loop with masked subtraction;
+//   * the CRT recombination is straight-line limb arithmetic.
+// Before a signature is released it is verified with the public key (guards against fault / CRT errors that would
+// otherwise reveal p or q), and a signature that does not verify is never returned.
+import "util.kc";
+import "der.kc";
+import "sha2.kc";
+import "bn.kc";
+import "pkverify.kc";
+import "ecc.kc";
+import "rng.kc";
+
+struct RsaKey {
+    nlen: int, n: *u8, elen: int, e: *u8,
+    plen: int, p: *u8, qlen: int, q: *u8,
+    dplen: int, dp: *u8, dqlen: int, dq: *u8, qilen: int, qi: *u8,
+    pub: *u8, publen: int
+}
+
+// ---------------------------------------------------------------- key parsing (PKCS#1 RSAPrivateKey)
+// reads the positive INTEGER at pos; returns its stripped value (pointer into b, length via *vl) or null
+static fn rs_int(b: *u8, pos: int, end: int, h: *int, vl: *int) -> *u8 {
+    if (der_at(b, pos, end, h) == 0 || h[0] != 2) { return null; }
+    var s = h[1]; let e = h[2];
+    if (e - s < 1 || (b[s] & 0x80) != 0) { return null; }
+    while (e - s > 1 && b[s] == 0) { s++; }
+    vl[0] = e - s;
+    return b + s;
+}
+static fn rs_dup(src: *u8, n: int) -> *u8 { let d = kalloc(n); kmemcpy(d, src, n); return d; }
+static fn rsa_key_free(k: *RsaKey) {
+    if (k == null) { return; }
+    kfree_wipe(k->n, k->nlen); kfree_wipe(k->e, k->elen); kfree_wipe(k->p, k->plen); kfree_wipe(k->q, k->qlen);
+    kfree_wipe(k->dp, k->dplen); kfree_wipe(k->dq, k->dqlen); kfree_wipe(k->qi, k->qilen);
+    kfree(k->pub as int); kfree(k as int);
+}
+// canonical DER RSAPublicKey (the form X.509 certificates carry) into a fresh buffer
+static fn rs_build_pub(k: *RsaKey) {
+    let nb = k->nlen + ((k->n[0] & 0x80) != 0 ? 1 : 0);
+    let eb = k->elen + ((k->e[0] & 0x80) != 0 ? 1 : 0);
+    let body = 2 + (nb >= 128 ? (nb >= 256 ? 2 : 1) : 0) + nb + 2 + eb;
+    let hdr = body >= 256 ? 4 : (body >= 128 ? 3 : 2);
+    k->pub = kalloc(hdr + body); k->publen = hdr + body;
+    var o = 0; let q = k->pub;
+    q[o] = 0x30; o++;
+    if (body >= 256) { q[o] = 0x82; q[o + 1] = body >> 8; q[o + 2] = body & 255; o += 3; }
+    else if (body >= 128) { q[o] = 0x81; q[o + 1] = body; o += 2; }
+    else { q[o] = body; o++; }
+    q[o] = 2; o++;
+    if (nb >= 256) { q[o] = 0x82; q[o + 1] = nb >> 8; q[o + 2] = nb & 255; o += 3; }
+    else if (nb >= 128) { q[o] = 0x81; q[o + 1] = nb; o += 2; }
+    else { q[o] = nb; o++; }
+    if (nb != k->nlen) { q[o] = 0; o++; }
+    kmemcpy(q + o, k->n, k->nlen); o += k->nlen;
+    q[o] = 2; q[o + 1] = eb; o += 2;
+    if (eb != k->elen) { q[o] = 0; o++; }
+    kmemcpy(q + o, k->e, k->elen);
+}
+static fn rsa_key_parse(der: *u8, len: int) -> *RsaKey {
+    var h: int[3]; var g: int[3]; var vl: int[1];
+    if (der_at(der, 0, len, &h[0]) == 0 || h[0] != 0x30 || h[2] != len) { return null; }
+    var pos = h[1];
+    if (der_at(der, pos, h[2], &g[0]) == 0 || g[0] != 2 || g[2] - g[1] != 1 || der[g[1]] != 0) { return null; }   // version 0 (two-prime)
+    pos = g[2];
+    var f: int[9]; var fl: int[9];
+    for (i in 0..8) {
+        let v = rs_int(der, pos, h[2], &g[0], &vl[0]);
+        if (v == null) { return null; }
+        f[i] = v as int; fl[i] = vl[0]; pos = g[2];
+    }
+    if (pos != h[2]) { return null; }
+    // order: n e d p q dp dq qinv  (d is parsed but unused: CRT only)
+    let nlen = fl[0];
+    if (nlen < 256 || nlen > 1024 || ((f[0] as *u8)[0] & 0x80) == 0 || ((f[0] as *u8)[nlen - 1] & 1) == 0) { return null; }
+    if (fl[1] < 1 || fl[1] > 4 || ((f[1] as *u8)[fl[1] - 1] & 1) == 0 || (fl[1] == 1 && (f[1] as *u8)[0] < 3)) { return null; }
+    if (fl[3] < nlen / 2 - 1 || fl[3] > nlen / 2 + 1 || fl[4] < nlen / 2 - 1 || fl[4] > nlen / 2 + 1) { return null; }
+    if (((f[3] as *u8)[fl[3] - 1] & 1) == 0 || ((f[4] as *u8)[fl[4] - 1] & 1) == 0) { return null; }
+    let k = kzalloc(sizeof(RsaKey)) as *RsaKey;
+    k->nlen = nlen; k->n = rs_dup(f[0] as *u8, nlen);
+    k->elen = fl[1]; k->e = rs_dup(f[1] as *u8, fl[1]);
+    k->plen = fl[3]; k->p = rs_dup(f[3] as *u8, fl[3]);
+    k->qlen = fl[4]; k->q = rs_dup(f[4] as *u8, fl[4]);
+    k->dplen = fl[5]; k->dp = rs_dup(f[5] as *u8, fl[5]);
+    k->dqlen = fl[6]; k->dq = rs_dup(f[6] as *u8, fl[6]);
+    k->qilen = fl[7]; k->qi = rs_dup(f[7] as *u8, fl[7]);
+    rs_build_pub(k);
+    return k;
+}
+
+// ---------------------------------------------------------------- constant-time modular arithmetic on secret moduli
+// r (nl limbs) = (2r + bit) mod m, with r < m on entry; masked subtraction
+static fn rs_dbl_mod(r: *int, bit: int, m: *int, nl: int) {
+    var carry = bit; var br = 0;
+    for (j in 0..nl) {                                                 // pass 1: does 2r+bit reach m?
+        let v = (r[j] << 1) | carry; let tj = v & 0xffffffff; carry = v >>> 32;
+        let d = tj - m[j] - br; br = (d >>> 63) & 1;
+    }
+    let mask = 0 - (carry | (1 - br));
+    carry = bit; br = 0;
+    for (j in 0..nl) {                                                 // pass 2: recompute and select
+        let v = (r[j] << 1) | carry; let tj = v & 0xffffffff; carry = v >>> 32;
+        let d = tj - m[j] - br; let uj = d & 0xffffffff; br = (d >>> 63) & 1;
+        r[j] = (uj & mask) | (tj & ~mask);
+    }
+}
+// Montgomery context for a secret odd modulus (like mont_new, but without data-dependent branches)
+static fn cmont_new(mbytes: *u8, len: int) -> *Mont {
+    let c = kzalloc(sizeof(Mont)) as *Mont;
+    let n = (len + 3) / 4;
+    c->n = n;
+    c->m = kzalloc(n * 8 * 3 + 8) as *int;
+    c->rr = c->m + n; c->one = c->m + 2 * n;
+    bn_from_bytes(c->m, n, mbytes, len);
+    let m0 = c->m[0];
+    var inv = m0;
+    for (i in 0..5) { inv = (inv * (2 - ((m0 * inv) & 0xffffffff))) & 0xffffffff; }
+    c->n0 = (0 - inv) & 0xffffffff;
+    var x: int[BN_MAXLIMBS];
+    x[0] = 1;
+    for (i in 0..64 * n) {
+        rs_dbl_mod(&x[0], 0, c->m, n);
+        if (i == 32 * n - 1) { for (j in 0..n) { c->one[j] = x[j]; } }
+    }
+    for (j in 0..n) { c->rr[j] = x[j]; }
+    return c;
+}
+// r (ml limbs) = c (cl limbs) mod m, fixed shift-and-subtract
+static fn rs_reduce(r: *int, ml: int, c: *int, cl: int, m: *int) {
+    for (j in 0..ml) { r[j] = 0; }
+    var i = cl - 1;
+    while (i >= 0) {
+        var b = 31;
+        while (b >= 0) { rs_dbl_mod(r, (c[i] >>> b) & 1, m, ml); b--; }
+        i--;
+    }
+}
+// out = base^e mod m. base < m (plain), e a secret big-endian exponent. Fixed 4-bit windows, masked table scan.
+static fn rs_modexp(out: *int, base: *int, e: *u8, elen: int, mc: *Mont) {
+    let n = mc->n;
+    let tab = kzalloc(8 * 16 * n) as *int;
+    var acc: int[BN_MAXLIMBS]; var sel: int[BN_MAXLIMBS]; var ab: int[BN_MAXLIMBS];
+    mont_to_ct(&ab[0], base, mc);
+    for (i in 0..n) { tab[i] = mc->one[i]; tab[n + i] = ab[i]; }
+    for (j in 2..16) { cmont_mul(tab + j * n, tab + (j - 1) * n, &ab[0], mc); }
+    for (i in 0..n) { acc[i] = mc->one[i]; }
+    for (bi in 0..elen) {
+        for (half in 0..2) {
+            for (d in 0..4) { cmont_mul(&acc[0], &acc[0], &acc[0], mc); }
+            let w = half == 0 ? ((e[bi] as int) >> 4) : ((e[bi] as int) & 15);
+            for (i in 0..n) { sel[i] = 0; }
+            for (j in 0..16) {
+                let mask = ((j ^ w) - 1) >> 63;
+                for (i in 0..n) { sel[i] = sel[i] | (tab[j * n + i] & mask); }
+            }
+            cmont_mul(&acc[0], &acc[0], &sel[0], mc);
+        }
+    }
+    var one: int[BN_MAXLIMBS];
+    one[0] = 1;
+    cmont_mul(out, &acc[0], &one[0], mc);
+    kwipe(tab as *u8, 8 * 16 * n); kfree(tab as int);
+    kwipe(&acc[0] as *u8, 8 * BN_MAXLIMBS); kwipe(&ab[0] as *u8, 8 * BN_MAXLIMBS);
+}
+// r = a - b mod m (a, b < m), masked
+static fn rs_sub_mod(r: *int, a: *int, b: *int, m: *int, nl: int) {
+    var br = 0;
+    for (j in 0..nl) { let d = a[j] - b[j] - br; br = (d >>> 63) & 1; }
+    let mask = 0 - br;
+    br = 0; var carry = 0;
+    for (j in 0..nl) {
+        let d = a[j] - b[j] - br; let tj = d & 0xffffffff; br = (d >>> 63) & 1;
+        let sj = (tj + m[j] + carry); carry = sj >>> 32;
+        r[j] = ((sj & 0xffffffff) & mask) | (tj & ~mask);
+    }
+}
+static fn mont_to_ct(r: *int, a: *int, c: *Mont) { cmont_mul(r, a, c->rr, c); }
+
+// s = em^d mod n via CRT. em, sig: nlen bytes. Returns 1 when the result verifies against the public key.
+static fn rsa_private_op(k: *RsaKey, em: *u8, sig: *u8) -> int {
+    let nlen = k->nlen;
+    let nl = (nlen + 3) / 4;
+    let mp = cmont_new(k->p, k->plen); let mq = cmont_new(k->q, k->qlen);
+    let pl = mp->n; let ql = mq->n;
+    var c: int[BN_MAXLIMBS]; var cp: int[BN_MAXLIMBS]; var cq: int[BN_MAXLIMBS];
+    var m1: int[BN_MAXLIMBS]; var m2: int[BN_MAXLIMBS]; var m2p: int[BN_MAXLIMBS];
+    var diff: int[BN_MAXLIMBS]; var h: int[BN_MAXLIMBS]; var qi: int[BN_MAXLIMBS]; var qim: int[BN_MAXLIMBS];
+    var res: int[BN_MAXLIMBS];
+    bn_from_bytes(&c[0], nl, em, nlen);
+    rs_reduce(&cp[0], pl, &c[0], nl, mp->m);
+    rs_reduce(&cq[0], ql, &c[0], nl, mq->m);
+    rs_modexp(&m1[0], &cp[0], k->dp, k->dplen, mp);
+    rs_modexp(&m2[0], &cq[0], k->dq, k->dqlen, mq);
+    rs_reduce(&m2p[0], pl, &m2[0], ql, mp->m);                          // m2 mod p
+    rs_sub_mod(&diff[0], &m1[0], &m2p[0], mp->m, pl);
+    bn_from_bytes(&qi[0], pl, k->qi, k->qilen);
+    cmont_mul(&qim[0], &qi[0], mp->rr, mp);                               // qinv * R
+    cmont_mul(&h[0], &diff[0], &qim[0], mp);                              // (m1 - m2) * qinv mod p
+    // res = m2 + h * q
+    let rl = pl + ql;
+    for (i in 0..rl + 1) { res[i] = 0; }
+    for (i in 0..pl) {
+        var carry = 0;
+        for (j in 0..ql) { let s = res[i + j] + h[i] * mq->m[j] + carry; res[i + j] = s & 0xffffffff; carry = s >>> 32; }
+        res[i + ql] = carry;
+    }
+    var carry2 = 0;
+    for (i in 0..rl) { let s = res[i] + (i < ql ? m2[i] : 0) + carry2; res[i] = s & 0xffffffff; carry2 = s >>> 32; }
+    bn_to_bytes(&res[0], rl, sig, nlen);
+    // fault check: sig^e must give back em
+    var chk: u8[1024];
+    let kk = rsa_public_op(k->pub, k->publen, sig, nlen, &chk[0]);
+    var ok = 0;
+    if (kk == nlen) { ok = kct_eq(&chk[0], em, nlen); }
+    mont_free(mp); mont_free(mq);
+    for (i in 0..BN_MAXLIMBS) { m1[i] = 0; m2[i] = 0; m2p[i] = 0; cp[i] = 0; cq[i] = 0; h[i] = 0; diff[i] = 0; }
+    return ok;
+}
+
+// RSASSA-PSS-SIGN with SHA-2 hash index `hash` (0 = SHA-256, 1 = SHA-384, 2 = SHA-512), MGF1 over the same hash,
+// salt length = hash length (the TLS 1.3 profile). sig must hold nlen bytes. Returns nlen, or 0 on failure.
+static fn rsa_pss_sign(k: *RsaKey, hash: int, msg: *u8, mlen: int, sig: *u8) -> int {
+    if (hash < 0 || hash > 2) { return 0; }
+    let nlen = k->nlen;
+    let hl = hash_len(hash);
+    var top = 7; while (top > 0 && ((k->n[0] >> top) & 1) == 0) { top--; }
+    let modbits = (nlen - 1) * 8 + top + 1;
+    let embits = modbits - 1;
+    let emlen = (embits + 7) / 8;
+    if (emlen < 2 * hl + 2) { return 0; }
+    var salt: u8[64]; var mh: u8[64]; var mp: u8[200]; var hh: u8[64];
+    if (os_random(&salt[0], hl) == 0) { return 0; }
+    hash_oneshot(hash, msg, mlen, &mh[0]);
+    for (i in 0..8) { mp[i] = 0; }
+    for (i in 0..hl) { mp[8 + i] = mh[i]; mp[8 + hl + i] = salt[i]; }
+    hash_oneshot(hash, &mp[0], 8 + 2 * hl, &hh[0]);
+    let dblen = emlen - hl - 1;
+    var db: u8[1024]; var mask: u8[1024]; var em: u8[1024];
+    for (i in 0..dblen) { db[i] = 0; }
+    db[dblen - hl - 1] = 1;
+    for (i in 0..hl) { db[dblen - hl + i] = salt[i]; }
+    mgf1(hash, &hh[0], hl, &mask[0], dblen);
+    for (i in 0..dblen) { em[(nlen - emlen) + i] = db[i] ^ mask[i]; }
+    for (i in 0..nlen - emlen) { em[i] = 0; }
+    em[nlen - emlen] = em[nlen - emlen] & (0xff >> (8 * emlen - embits));
+    for (i in 0..hl) { em[nlen - emlen + dblen + i] = hh[i]; }
+    em[nlen - 1] = 0xbc;
+    let ok = rsa_private_op(k, &em[0], sig);
+    kwipe(&salt[0], 64); kwipe(&db[0], 1024); kwipe(&mask[0], 1024);
+    return ok != 0 ? nlen : 0;
+}

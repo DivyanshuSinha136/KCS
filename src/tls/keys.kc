@@ -1,0 +1,120 @@
+// keys.kc -- private keys for TLS identities: PEM "PRIVATE KEY" (PKCS#8), "EC PRIVATE KEY" (SEC1) and
+// "RSA PRIVATE KEY" (PKCS#1). Supported: Ed25519, ECDSA P-256 / P-384, RSA 2048..8192 bits.
+// Encrypted keys ("ENCRYPTED PRIVATE KEY") are not supported: decrypt them first.
+import "util.kc";
+import "der.kc";
+import "x509.kc";
+import "curve25519.kc";
+import "ecc.kc";
+import "rsasign.kc";
+
+const PK_ED25519 = 1;
+const PK_RSA = 2;
+const PK_P256 = 3;
+const PK_P384 = 4;
+
+struct PrivKey { kind: int, d: *u8, dlen: int, rsa: *RsaKey, pub: *u8, publen: int }
+
+static fn privkey_free(k: *PrivKey) {
+    if (k == null) { return; }
+    if (k->d != null) { kfree_wipe(k->d, k->dlen); }
+    if (k->rsa != null) { rsa_key_free(k->rsa); }
+    if (k->pub != null && k->rsa == null) { kfree(k->pub as int); }
+    kfree(k as int);
+}
+static fn pk_finish(k: *PrivKey) -> *PrivKey {            // derive the public key bytes; null on failure
+    if (k->kind == PK_ED25519) {
+        k->pub = kalloc(32); k->publen = 32; ed25519_pubkey(k->d, k->pub);
+    } else if (k->kind == PK_P256 || k->kind == PK_P384) {
+        let size = k->kind == PK_P256 ? 32 : 48;
+        k->pub = kalloc(1 + 2 * size); k->publen = 1 + 2 * size;
+        if (ec_pubkey(k->kind, k->d, k->pub) == 0) { privkey_free(k); return null; }
+    } else if (k->kind == PK_RSA) {
+        k->pub = k->rsa->pub; k->publen = k->rsa->publen;
+    }
+    return k;
+}
+static fn pk_new(kind: int) -> *PrivKey { let k = kzalloc(sizeof(PrivKey)) as *PrivKey; k->kind = kind; return k; }
+
+// SEC1 ECPrivateKey; ktype_hint = 3/4 when the curve is known from elsewhere (PKCS#8), else 0
+static fn pk_parse_sec1(der: *u8, len: int, ktype_hint: int) -> *PrivKey {
+    var h: int[3]; var g: int[3]; var o: int[3];
+    if (der_at(der, 0, len, &h[0]) == 0 || h[0] != 0x30 || h[2] != len) { return null; }
+    var pos = h[1];
+    if (der_at(der, pos, len, &g[0]) == 0 || g[0] != 2 || g[2] - g[1] != 1 || der[g[1]] != 1) { return null; }
+    pos = g[2];
+    if (der_at(der, pos, len, &g[0]) == 0 || g[0] != 4) { return null; }
+    let sp = g[1]; let sl = g[2] - g[1];
+    pos = g[2];
+    var kt = ktype_hint;
+    if (pos < len && der_at(der, pos, len, &g[0]) != 0 && g[0] == 0xa0) {
+        if (der_at(der, g[1], g[2], &o[0]) != 0 && o[0] == 6) {
+            if (oid_eq(der + o[1], o[2] - o[1], &OID_P256[0], 8) != 0) { kt = PK_P256; }
+            else if (oid_eq(der + o[1], o[2] - o[1], &OID_P384[0], 5) != 0) { kt = PK_P384; }
+            else { return null; }
+        }
+    }
+    if (kt == 0) { kt = sl <= 32 ? PK_P256 : PK_P384; }
+    let size = kt == PK_P256 ? 32 : 48;
+    if (sl < 1 || sl > size) { return null; }
+    let k = pk_new(kt);
+    k->d = kalloc(size); k->dlen = size;
+    kmemcpy(k->d + (size - sl), der + sp, sl);
+    if (ec_scalar_ok(kt, k->d) == 0) { privkey_free(k); return null; }
+    return pk_finish(k);
+}
+static fn pk_parse_rsa(der: *u8, len: int) -> *PrivKey {
+    let r = rsa_key_parse(der, len);
+    if (r == null) { return null; }
+    let k = pk_new(PK_RSA);
+    k->rsa = r;
+    return pk_finish(k);
+}
+static fn pk_parse_pkcs8(der: *u8, len: int) -> *PrivKey {
+    var h: int[3]; var g: int[3]; var a: int[3]; var o: int[3]; var pm: int[3]; var q: int[3];
+    if (der_at(der, 0, len, &h[0]) == 0 || h[0] != 0x30 || h[2] != len) { return null; }
+    var pos = h[1];
+    if (der_at(der, pos, len, &g[0]) == 0 || g[0] != 2 || g[2] - g[1] != 1 || der[g[1]] > 1) { return null; }
+    pos = g[2];
+    if (der_at(der, pos, len, &a[0]) == 0 || a[0] != 0x30) { return null; }
+    if (der_at(der, a[1], a[2], &o[0]) == 0 || o[0] != 6) { return null; }
+    let oid = der + o[1]; let oidn = o[2] - o[1];
+    pos = a[2];
+    if (der_at(der, pos, len, &g[0]) == 0 || g[0] != 4) { return null; }
+    let ip = der + g[1]; let il = g[2] - g[1];
+    if (oid_eq(oid, oidn, &OID_ED25519[0], 3) != 0) {
+        if (il != 34 || ip[0] != 4 || ip[1] != 32) { return null; }
+        let k = pk_new(PK_ED25519);
+        k->d = kalloc(32); k->dlen = 32; kmemcpy(k->d, ip + 2, 32);
+        return pk_finish(k);
+    }
+    if (oid_eq(oid, oidn, &OID_RSA_ENC[0], 9) != 0) { return pk_parse_rsa(ip, il); }
+    if (oid_eq(oid, oidn, &OID_EC_PUB[0], 7) != 0) {
+        var kt = 0;
+        if (der_at(der, o[2], a[2], &pm[0]) != 0 && pm[0] == 6) {
+            if (oid_eq(der + pm[1], pm[2] - pm[1], &OID_P256[0], 8) != 0) { kt = PK_P256; }
+            else if (oid_eq(der + pm[1], pm[2] - pm[1], &OID_P384[0], 5) != 0) { kt = PK_P384; }
+        }
+        if (kt == 0) { return null; }
+        return pk_parse_sec1(ip, il, kt);
+    }
+    return null;
+}
+// first usable private key in a PEM text, or null
+static fn privkey_from_pem(pem: *u8, n: int) -> *PrivKey {
+    var out: int[1]; var pos = 0;
+    var m = pem_next(pem, n, &pos, "PRIVATE KEY", 11, &out[0]);
+    if (m > 0) { let d = out[0] as *u8; let k = pk_parse_pkcs8(d, m); kfree_wipe(d, m); return k; }
+    pos = 0; m = pem_next(pem, n, &pos, "EC PRIVATE KEY", 14, &out[0]);
+    if (m > 0) { let d = out[0] as *u8; let k = pk_parse_sec1(d, m, 0); kfree_wipe(d, m); return k; }
+    pos = 0; m = pem_next(pem, n, &pos, "RSA PRIVATE KEY", 15, &out[0]);
+    if (m > 0) { let d = out[0] as *u8; let k = pk_parse_rsa(d, m); kfree_wipe(d, m); return k; }
+    return null;
+}
+// does the key belong to this certificate?
+static fn privkey_matches(k: *PrivKey, c: *X509) -> int {
+    if (c->key_type != k->kind) { return 0; }
+    if (k->kind == PK_RSA) { return (c->key_len == k->publen && kct_eq(c->key, k->pub, k->publen) != 0) ? 1 : 0; }
+    if (c->key_len != k->publen) { return 0; }
+    return kct_eq(c->key, k->pub, k->publen);
+}

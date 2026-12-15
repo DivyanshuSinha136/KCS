@@ -1,0 +1,353 @@
+// ecc.kc -- constant-time NIST P-256 / P-384: ECDH (TLS groups secp256r1/secp384r1) and ECDSA signing.
+//
+// Unlike pkverify.kc (public data only), everything here touches SECRETS (private scalars, nonces), so:
+//   * field arithmetic ends every reduction with a masked select, never a branch on the value;
+//   * points use the COMPLETE projective formulas of Renes-Costello-Batina (2015) for a = -3, so there are
+//     no special cases (doubling, infinity, P + -P) and therefore no secret-dependent control flow;
+//   * scalar multiplication is a fixed 4-bit window: always 4 doublings and one addition per window, and the
+//     table entry is fetched by scanning all 16 entries with masks (no secret-indexed memory access);
+//   * ECDSA nonces are deterministic (RFC 6979, HMAC-DRBG), so a weak or failing RNG cannot leak the key.
+// Branches that remain depend only on public values (curve constants, the public exponent p-2 / n-2, signature r).
+import "util.kc";
+import "consts.kc";
+import "der.kc";
+import "sha2.kc";
+import "hmac.kc";
+import "bn.kc";
+import "pkverify.kc";
+import "rng.kc";
+
+struct Curve { fp: *Mont, fq: *Mont, size: int, bm: *int, ktype: int }
+
+// ---------------------------------------------------------------- constant-time field arithmetic
+static fn cfp_add(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n; let m = c->m;
+    var t: int[ECN]; var u: int[ECN];
+    var carry = 0; var br = 0;
+    for (i in 0..n) { let s = a[i] + b[i] + carry; t[i] = s & 0xffffffff; carry = s >>> 32; }
+    for (i in 0..n) { let d = t[i] - m[i] - br; u[i] = d & 0xffffffff; br = (d >>> 63) & 1; }
+    let mask = 0 - (carry | (1 - br));                               // subtract m when t >= m
+    for (i in 0..n) { r[i] = (u[i] & mask) | (t[i] & ~mask); }
+}
+static fn cfp_sub(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n; let m = c->m;
+    var t: int[ECN]; var u: int[ECN];
+    var carry = 0; var br = 0;
+    for (i in 0..n) { let d = a[i] - b[i] - br; t[i] = d & 0xffffffff; br = (d >>> 63) & 1; }
+    for (i in 0..n) { let s = t[i] + m[i] + carry; u[i] = s & 0xffffffff; carry = s >>> 32; }
+    let mask = 0 - br;                                               // add m back when a < b
+    for (i in 0..n) { r[i] = (u[i] & mask) | (t[i] & ~mask); }
+}
+// Montgomery product (same schedule as mont_mul) with a masked final subtraction. Operands < m.
+static fn cmont_mul(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n; let mod = c->m;
+    var t: int[BN_MAXLIMBS + 2];
+    var u: int[BN_MAXLIMBS];
+    for (i in 0..n) {
+        var carry = 0;
+        let bi = b[i];
+        for (j in 0..n) { let s = t[j] + a[j] * bi + carry; t[j] = s & 0xffffffff; carry = s >>> 32; }
+        var s = t[n] + carry;
+        t[n] = s & 0xffffffff; t[n + 1] = s >>> 32;
+        let mm = (t[0] * c->n0) & 0xffffffff;
+        s = t[0] + mm * mod[0];
+        carry = s >>> 32;
+        for (j in 1..n) { s = t[j] + mm * mod[j] + carry; t[j - 1] = s & 0xffffffff; carry = s >>> 32; }
+        s = t[n] + carry;
+        t[n - 1] = s & 0xffffffff; carry = s >>> 32;
+        t[n] = t[n + 1] + carry;
+    }
+    var br = 0;
+    for (i in 0..n) { let d = t[i] - mod[i] - br; u[i] = d & 0xffffffff; br = (d >>> 63) & 1; }
+    let mask = 0 - ((t[n] & 1) | (1 - br));
+    for (i in 0..n) { r[i] = (u[i] & mask) | (t[i] & ~mask); }
+}
+// r = a^e, e a PUBLIC big-endian exponent (square-and-multiply; the multiply is skipped on public bits only)
+static fn cmont_exp(r: *int, a: *int, e: *u8, elen: int, c: *Mont) {
+    var acc: int[ECN]; var base: int[ECN];
+    let n = c->n;
+    for (i in 0..n) { acc[i] = c->one[i]; base[i] = a[i]; }
+    for (i in 0..elen) {
+        var bit = 7;
+        while (bit >= 0) {
+            cmont_mul(&acc[0], &acc[0], &acc[0], c);
+            if (((e[i] >> bit) & 1) != 0) { cmont_mul(&acc[0], &acc[0], &base[0], c); }
+            bit--;
+        }
+    }
+    for (i in 0..n) { r[i] = acc[i]; }
+}
+
+// ---------------------------------------------------------------- curves
+static fn curve_new(ktype: int) -> *Curve {
+    let cx = kzalloc(sizeof(Curve)) as *Curve;
+    let size = ktype == 3 ? 32 : 48;
+    cx->ktype = ktype; cx->size = size;
+    cx->fp = mont_new(ktype == 3 ? &P256_P[0] : &P384_P[0], size);
+    cx->fq = mont_new(ktype == 3 ? &P256_N[0] : &P384_N[0], size);
+    let n = cx->fp->n;
+    cx->bm = kzalloc(8 * n) as *int;
+    var t: int[ECN];
+    bn_from_bytes(&t[0], n, ktype == 3 ? &P256_B[0] : &P384_B[0], size);
+    mont_to(cx->bm, &t[0], cx->fp);
+    return cx;
+}
+static fn curve_free(cx: *Curve) {
+    if (cx == null) { return; }
+    mont_free(cx->fp); mont_free(cx->fq); kfree(cx->bm as int); kfree(cx as int);
+}
+
+// complete addition, Renes-Costello-Batina Algorithm 4 (a = -3); points are projective (X, Y, Z), Montgomery domain
+static fn ce_add(R: *int, P: *int, Q: *int, cx: *Curve) {
+    let c = cx->fp; let n = c->n; let b = cx->bm;
+    let X1 = P; let Y1 = P + n; let Z1 = P + 2 * n;
+    let X2 = Q; let Y2 = Q + n; let Z2 = Q + 2 * n;
+    var t0: int[ECN]; var t1: int[ECN]; var t2: int[ECN]; var t3: int[ECN]; var t4: int[ECN];
+    var X3: int[ECN]; var Y3: int[ECN]; var Z3: int[ECN];
+    cmont_mul(&t0[0], X1, X2, c); cmont_mul(&t1[0], Y1, Y2, c); cmont_mul(&t2[0], Z1, Z2, c);
+    cfp_add(&t3[0], X1, Y1, c); cfp_add(&t4[0], X2, Y2, c); cmont_mul(&t3[0], &t3[0], &t4[0], c);
+    cfp_add(&t4[0], &t0[0], &t1[0], c); cfp_sub(&t3[0], &t3[0], &t4[0], c); cfp_add(&t4[0], Y1, Z1, c);
+    cfp_add(&X3[0], Y2, Z2, c); cmont_mul(&t4[0], &t4[0], &X3[0], c); cfp_add(&X3[0], &t1[0], &t2[0], c);
+    cfp_sub(&t4[0], &t4[0], &X3[0], c); cfp_add(&X3[0], X1, Z1, c); cfp_add(&Y3[0], X2, Z2, c);
+    cmont_mul(&X3[0], &X3[0], &Y3[0], c); cfp_add(&Y3[0], &t0[0], &t2[0], c); cfp_sub(&Y3[0], &X3[0], &Y3[0], c);
+    cmont_mul(&Z3[0], b, &t2[0], c); cfp_sub(&X3[0], &Y3[0], &Z3[0], c); cfp_add(&Z3[0], &X3[0], &X3[0], c);
+    cfp_add(&X3[0], &X3[0], &Z3[0], c); cfp_sub(&Z3[0], &t1[0], &X3[0], c); cfp_add(&X3[0], &t1[0], &X3[0], c);
+    cmont_mul(&Y3[0], b, &Y3[0], c); cfp_add(&t1[0], &t2[0], &t2[0], c); cfp_add(&t2[0], &t1[0], &t2[0], c);
+    cfp_sub(&Y3[0], &Y3[0], &t2[0], c); cfp_sub(&Y3[0], &Y3[0], &t0[0], c); cfp_add(&t1[0], &Y3[0], &Y3[0], c);
+    cfp_add(&Y3[0], &t1[0], &Y3[0], c); cfp_add(&t1[0], &t0[0], &t0[0], c); cfp_add(&t0[0], &t1[0], &t0[0], c);
+    cfp_sub(&t0[0], &t0[0], &t2[0], c); cmont_mul(&t1[0], &t4[0], &Y3[0], c); cmont_mul(&t2[0], &t0[0], &Y3[0], c);
+    cmont_mul(&Y3[0], &X3[0], &Z3[0], c); cfp_add(&Y3[0], &Y3[0], &t2[0], c); cmont_mul(&X3[0], &t3[0], &X3[0], c);
+    cfp_sub(&X3[0], &X3[0], &t1[0], c); cmont_mul(&Z3[0], &t4[0], &Z3[0], c); cmont_mul(&t1[0], &t3[0], &t0[0], c);
+    cfp_add(&Z3[0], &Z3[0], &t1[0], c);
+    for (i in 0..n) { R[i] = X3[i]; R[n + i] = Y3[i]; R[2 * n + i] = Z3[i]; }
+}
+// complete doubling, RCB Algorithm 6 (a = -3)
+static fn ce_dbl(R: *int, P: *int, cx: *Curve) {
+    let c = cx->fp; let n = c->n; let b = cx->bm;
+    let X = P; let Y = P + n; let Z = P + 2 * n;
+    var t0: int[ECN]; var t1: int[ECN]; var t2: int[ECN]; var t3: int[ECN];
+    var X3: int[ECN]; var Y3: int[ECN]; var Z3: int[ECN];
+    cmont_mul(&t0[0], X, X, c); cmont_mul(&t1[0], Y, Y, c); cmont_mul(&t2[0], Z, Z, c);
+    cmont_mul(&t3[0], X, Y, c); cfp_add(&t3[0], &t3[0], &t3[0], c); cmont_mul(&Z3[0], X, Z, c);
+    cfp_add(&Z3[0], &Z3[0], &Z3[0], c); cmont_mul(&Y3[0], b, &t2[0], c); cfp_sub(&Y3[0], &Y3[0], &Z3[0], c);
+    cfp_add(&X3[0], &Y3[0], &Y3[0], c); cfp_add(&Y3[0], &X3[0], &Y3[0], c); cfp_sub(&X3[0], &t1[0], &Y3[0], c);
+    cfp_add(&Y3[0], &t1[0], &Y3[0], c); cmont_mul(&Y3[0], &X3[0], &Y3[0], c); cmont_mul(&X3[0], &X3[0], &t3[0], c);
+    cfp_add(&t3[0], &t2[0], &t2[0], c); cfp_add(&t2[0], &t2[0], &t3[0], c); cmont_mul(&Z3[0], b, &Z3[0], c);
+    cfp_sub(&Z3[0], &Z3[0], &t2[0], c); cfp_sub(&Z3[0], &Z3[0], &t0[0], c); cfp_add(&t3[0], &Z3[0], &Z3[0], c);
+    cfp_add(&Z3[0], &Z3[0], &t3[0], c); cfp_add(&t3[0], &t0[0], &t0[0], c); cfp_add(&t0[0], &t3[0], &t0[0], c);
+    cfp_sub(&t0[0], &t0[0], &t2[0], c); cmont_mul(&t0[0], &t0[0], &Z3[0], c); cfp_add(&Y3[0], &Y3[0], &t0[0], c);
+    cmont_mul(&t0[0], Y, Z, c); cfp_add(&t0[0], &t0[0], &t0[0], c); cmont_mul(&Z3[0], &t0[0], &Z3[0], c);
+    cfp_sub(&X3[0], &X3[0], &Z3[0], c); cmont_mul(&Z3[0], &t0[0], &t1[0], c); cfp_add(&Z3[0], &Z3[0], &Z3[0], c);
+    cfp_add(&Z3[0], &Z3[0], &Z3[0], c);
+    for (i in 0..n) { R[i] = X3[i]; R[n + i] = Y3[i]; R[2 * n + i] = Z3[i]; }
+}
+static fn ce_set_inf(R: *int, cx: *Curve) {
+    let n = cx->fp->n;
+    for (i in 0..n) { R[i] = 0; R[n + i] = cx->fp->one[i]; R[2 * n + i] = 0; }
+}
+// R = k * P, k a big-endian scalar of klen bytes (fixed work whatever its value)
+static fn ce_mul(R: *int, k: *u8, klen: int, P: *int, cx: *Curve) {
+    let c = cx->fp; let n = c->n; let st = 3 * n;
+    var tab: int[16 * 3 * ECN];
+    var sel: int[3 * ECN]; var acc: int[3 * ECN];
+    ce_set_inf(&tab[0], cx);
+    for (i in 0..st) { tab[st + i] = P[i]; }
+    for (j in 2..16) {
+        if ((j & 1) == 0) { ce_dbl(&tab[j * st], &tab[(j / 2) * st], cx); }
+        else { ce_add(&tab[j * st], &tab[(j - 1) * st], &tab[st], cx); }
+    }
+    ce_set_inf(&acc[0], cx);
+    for (bi in 0..klen) {
+        for (half in 0..2) {
+            for (d in 0..4) { ce_dbl(&acc[0], &acc[0], cx); }
+            let w = half == 0 ? ((k[bi] as int) >> 4) : ((k[bi] as int) & 15);
+            for (i in 0..st) { sel[i] = 0; }
+            for (j in 0..16) {
+                let mask = ((j ^ w) - 1) >> 63;                      // all ones only when j == w
+                for (i in 0..st) { sel[i] = sel[i] | (tab[j * st + i] & mask); }
+            }
+            ce_add(&acc[0], &acc[0], &sel[0], cx);
+        }
+    }
+    for (i in 0..st) { R[i] = acc[i]; }
+    kwipe(&tab[0] as *u8, 8 * 16 * 3 * ECN); kwipe(&sel[0] as *u8, 8 * 3 * ECN); kwipe(&acc[0] as *u8, 8 * 3 * ECN);
+}
+static fn ce_load_g(G: *int, cx: *Curve) {
+    let n = cx->fp->n; let size = cx->size;
+    var t: int[ECN];
+    bn_from_bytes(&t[0], n, cx->ktype == 3 ? &P256_GX[0] : &P384_GX[0], size); mont_to(G, &t[0], cx->fp);
+    bn_from_bytes(&t[0], n, cx->ktype == 3 ? &P256_GY[0] : &P384_GY[0], size); mont_to(G + n, &t[0], cx->fp);
+    for (i in 0..n) { G[2 * n + i] = cx->fp->one[i]; }
+}
+// load an affine point (x, y big-endian) into the Montgomery domain; returns 0 unless it is a valid curve point
+static fn ce_load_point(P: *int, x: *u8, y: *u8, cx: *Curve) -> int {
+    let c = cx->fp; let n = c->n; let size = cx->size;
+    var qx: int[ECN]; var qy: int[ECN]; var t1: int[ECN]; var t2: int[ECN];
+    bn_from_bytes(&qx[0], n, x, size); bn_from_bytes(&qy[0], n, y, size);
+    if (bn_cmp(&qx[0], c->m, n) >= 0 || bn_cmp(&qy[0], c->m, n) >= 0) { return 0; }
+    mont_to(P, &qx[0], c); mont_to(P + n, &qy[0], c);
+    for (i in 0..n) { P[2 * n + i] = c->one[i]; }
+    cmont_mul(&t1[0], P + n, P + n, c);                               // y^2 == x^3 - 3x + b ?
+    cmont_mul(&t2[0], P, P, c); cmont_mul(&t2[0], &t2[0], P, c);
+    cfp_sub(&t2[0], &t2[0], P, c); cfp_sub(&t2[0], &t2[0], P, c); cfp_sub(&t2[0], &t2[0], P, c);
+    cfp_add(&t2[0], &t2[0], cx->bm, c);
+    if (bn_cmp(&t1[0], &t2[0], n) != 0) { return 0; }
+    return 1;
+}
+// projective -> affine big-endian x (and y when y != null). Returns 0 for the point at infinity.
+static fn ce_affine(P: *int, x: *u8, y: *u8, cx: *Curve) -> int {
+    let c = cx->fp; let n = c->n; let size = cx->size;
+    if (bn_is_zero(P + 2 * n, n) != 0) { return 0; }
+    var pm2: u8[48]; var zi: int[ECN]; var t: int[ECN];
+    let pb = cx->ktype == 3 ? &P256_P[0] : &P384_P[0];
+    for (i in 0..size) { pm2[i] = pb[i]; }
+    pm2[size - 1] = pm2[size - 1] - 2;
+    cmont_exp(&zi[0], P + 2 * n, &pm2[0], size, c);
+    cmont_mul(&t[0], P, &zi[0], c); mont_from(&t[0], &t[0], c); bn_to_bytes(&t[0], n, x, size);
+    if (y != null) { cmont_mul(&t[0], P + n, &zi[0], c); mont_from(&t[0], &t[0], c); bn_to_bytes(&t[0], n, y, size); }
+    return 1;
+}
+
+// ---------------------------------------------------------------- scalars / ECDH
+// 1 <= d < n ?  (d: size bytes big-endian)
+static fn ec_scalar_ok(ktype: int, d: *u8) -> int {
+    let size = ktype == 3 ? 32 : 48;
+    var a: int[ECN]; var nn: int[ECN];
+    let nl = size / 4;
+    bn_from_bytes(&a[0], nl, d, size);
+    bn_from_bytes(&nn[0], nl, ktype == 3 ? &P256_N[0] : &P384_N[0], size);
+    if (bn_is_zero(&a[0], nl) != 0 || bn_cmp(&a[0], &nn[0], nl) >= 0) { return 0; }
+    return 1;
+}
+// random private scalar by rejection sampling (the rejection outcome is public and has probability ~2^-32)
+static fn ec_gen_scalar(ktype: int, d: *u8) -> int {
+    let size = ktype == 3 ? 32 : 48;
+    for (tries in 0..64) {
+        if (os_random(d, size) == 0) { return 0; }
+        if (ec_scalar_ok(ktype, d) != 0) { return 1; }
+    }
+    return 0;
+}
+// pub: 0x04 || x || y
+static fn ec_pubkey(ktype: int, d: *u8, pub: *u8) -> int {
+    let cx = curve_new(ktype);
+    let size = cx->size;
+    var G: int[3 * ECN]; var Q: int[3 * ECN];
+    ce_load_g(&G[0], cx);
+    ce_mul(&Q[0], d, size, &G[0], cx);
+    pub[0] = 4;
+    let ok = ce_affine(&Q[0], pub + 1, pub + 1 + size, cx);
+    kwipe(&Q[0] as *u8, 8 * 3 * ECN);
+    curve_free(cx);
+    return ok;
+}
+// ECDH: out = x-coordinate of d * peer (size bytes). Returns 0 if the peer point is invalid.
+static fn ec_ecdh(ktype: int, d: *u8, peer: *u8, plen: int, out: *u8) -> int {
+    let cx = curve_new(ktype);
+    let size = cx->size;
+    var Pt: int[3 * ECN]; var R: int[3 * ECN];
+    var ok = 0;
+    if (plen == 1 + 2 * size && peer[0] == 4 && ce_load_point(&Pt[0], peer + 1, peer + 1 + size, cx) != 0) {
+        ce_mul(&R[0], d, size, &Pt[0], cx);
+        ok = ce_affine(&R[0], out, null, cx);                        // cofactor 1: infinity cannot occur for a valid point and 0 < d < n
+    }
+    kwipe(&R[0] as *u8, 8 * 3 * ECN);
+    curve_free(cx);
+    return ok;
+}
+
+// ---------------------------------------------------------------- ECDSA signing (RFC 6979 + RFC 8446 DER signature)
+static fn der_put_uint(out: *u8, v: *u8, size: int) -> int {            // minimal positive INTEGER; returns bytes written
+    var s = 0;
+    while (s < size - 1 && v[s] == 0) { s++; }
+    var o = 0;
+    out[o] = 2; o++;
+    let hi = (v[s] & 0x80) != 0 ? 1 : 0;
+    out[o] = size - s + hi; o++;
+    if (hi != 0) { out[o] = 0; o++; }
+    for (i in s..size) { out[o] = v[i]; o++; }
+    return o;
+}
+// d: private scalar (size bytes). alg: 0 = SHA-256 (P-256), 1 = SHA-384 (P-384). sig <= 104 bytes. Returns the DER length, 0 on failure.
+static fn ecdsa_sign(ktype: int, d: *u8, msg: *u8, mlen: int, sig: *u8) -> int {
+    if (ktype != 3 && ktype != 4) { return 0; }
+    let cx = curve_new(ktype);
+    let size = cx->size;
+    let alg = ktype == 3 ? 0 : 1;
+    let nb = ktype == 3 ? &P256_N[0] : &P384_N[0];
+    let fq = cx->fq; let nl = fq->n;
+    var h1: u8[64]; var z: u8[48]; var kk: u8[64]; var vv: u8[64]; var buf: u8[160];
+    var e: int[ECN]; var zl: int[ECN];
+    hash_oneshot(alg, msg, mlen, &h1[0]);
+    // e = leftmost qlen bits of the digest (== the whole digest here), z = e mod n (RFC 6979 bits2octets)
+    bn_from_bytes(&e[0], nl, &h1[0], size);
+    for (i in 0..nl) { zl[i] = e[i]; }
+    if (bn_cmp(&zl[0], fq->m, nl) >= 0) { bn_sub(&zl[0], fq->m, nl); }
+    bn_to_bytes(&zl[0], nl, &z[0], size);
+    if (bn_cmp(&e[0], fq->m, nl) >= 0) { bn_sub(&e[0], fq->m, nl); }
+    // HMAC-DRBG init: V = 0x01.., K = 0x00..
+    for (i in 0..size) { vv[i] = 1; kk[i] = 0; }
+    for (step in 0..2) {
+        for (i in 0..size) { buf[i] = vv[i]; }
+        buf[size] = step;
+        for (i in 0..size) { buf[size + 1 + i] = d[i]; buf[size + 1 + size + i] = z[i]; }
+        hmac(alg, &kk[0], size, &buf[0], 1 + 3 * size, &kk[0]);
+        hmac(alg, &kk[0], size, &vv[0], size, &vv[0]);
+    }
+    var G: int[3 * ECN]; var R: int[3 * ECN];
+    var rb: u8[48]; var sb: u8[48]; var kb: u8[48];
+    var rl: int[ECN]; var t1: int[ECN]; var t2: int[ECN]; var t3: int[ECN]; var t4: int[ECN];
+    var nm2: u8[48];
+    for (i in 0..size) { nm2[i] = nb[i]; }
+    nm2[size - 1] = nm2[size - 1] - 2;                               // n is odd and ends in ...51 / ...73, no borrow
+    ce_load_g(&G[0], cx);
+    var done = 0;
+    for (tries in 0..100) {
+        hmac(alg, &kk[0], size, &vv[0], size, &vv[0]);
+        for (i in 0..size) { kb[i] = vv[i]; }
+        if (ec_scalar_ok(ktype, &kb[0]) != 0) {
+            ce_mul(&R[0], &kb[0], size, &G[0], cx);
+            ce_affine(&R[0], &rb[0], null, cx);
+            bn_from_bytes(&rl[0], nl, &rb[0], size);
+            if (bn_cmp(&rl[0], fq->m, nl) >= 0) { bn_sub(&rl[0], fq->m, nl); }          // r = x mod n (r is public)
+            if (bn_is_zero(&rl[0], nl) == 0) {
+                // s = k^-1 (e + r d) mod n, all in the Montgomery domain of n
+                var dl: int[ECN]; var kl: int[ECN];
+                bn_from_bytes(&dl[0], nl, d, size); bn_from_bytes(&kl[0], nl, &kb[0], size);
+                mont_to(&t1[0], &rl[0], fq); mont_to(&t2[0], &dl[0], fq);
+                cmont_mul(&t1[0], &t1[0], &t2[0], fq);                                  // r*d
+                mont_to(&t2[0], &e[0], fq);
+                cfp_add(&t1[0], &t1[0], &t2[0], fq);                                    // e + r*d
+                mont_to(&t3[0], &kl[0], fq);
+                cmont_exp(&t4[0], &t3[0], &nm2[0], size, fq);                           // k^-1
+                cmont_mul(&t1[0], &t1[0], &t4[0], fq);
+                mont_from(&t1[0], &t1[0], fq);
+                kwipe(&dl[0] as *u8, 8 * ECN); kwipe(&kl[0] as *u8, 8 * ECN);
+                if (bn_is_zero(&t1[0], nl) == 0) {
+                    bn_to_bytes(&rl[0], nl, &rb[0], size);
+                    bn_to_bytes(&t1[0], nl, &sb[0], size);
+                    done = 1;
+                }
+            }
+        }
+        if (done != 0) { break; }
+        // RFC 6979 3.2 step h.3: K = HMAC_K(V || 0x00); V = HMAC_K(V)
+        for (i in 0..size) { buf[i] = vv[i]; }
+        buf[size] = 0;
+        hmac(alg, &kk[0], size, &buf[0], size + 1, &kk[0]);
+        hmac(alg, &kk[0], size, &vv[0], size, &vv[0]);
+    }
+    var len = 0;
+    if (done != 0) {
+        var tmp: u8[110];
+        let l1 = der_put_uint(&tmp[0], &rb[0], size);
+        let l2 = der_put_uint(&tmp[l1], &sb[0], size);
+        sig[0] = 0x30; sig[1] = l1 + l2;
+        for (i in 0..l1 + l2) { sig[2 + i] = tmp[i]; }
+        len = 2 + l1 + l2;
+    }
+    kwipe(&kk[0], 64); kwipe(&vv[0], 64); kwipe(&kb[0], 48); kwipe(&buf[0], 160);
+    kwipe(&R[0] as *u8, 8 * 3 * ECN);
+    curve_free(cx);
+    return len;
+}

@@ -3,7 +3,7 @@ import "util.kc";
 
 struct TBuf { p: *u8, len: int, cap: int }
 
-static fn tbuf_new() -> *TBuf { return talloc(sizeof(TBuf)) as *TBuf; }
+static fn tbuf_new() -> *TBuf { return kzalloc(sizeof(TBuf)) as *TBuf; }
 static fn buf_reserve(b: *TBuf, extra: int) {
     if (b->len + extra <= b->cap) { return; }
     var nc = b->cap * 2;

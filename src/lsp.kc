@@ -1,0 +1,422 @@
+// lsp.kc -- `kcs lsp`: a Language Server (JSON-RPC over stdin/stdout) for editors.
+//
+//   diagnostics        errors and warnings from the compiler itself (kcs -fsyntax-only), on open / change / save
+//   completion         keywords, built-in functions and every declaration of the file and of the files it imports
+//   go to definition   fn / struct / enum / interface / const / var / type, in the file or in an imported file
+//   hover              the declaration's signature and its /// comment
+//   document symbols   outline of the declarations
+//   formatting         the `kcs fmt` formatter
+//
+// Full-document synchronisation.  Linux and macOS (the Windows build prints a notice).  Setup for common editors: docs/editors.md.
+// Author: Divyanshu Sinha (MIT License)
+
+#ifdef __WINDOWS__
+fn lsp_cmd(argc: int, argv: **u8) -> int { put_err("kcs: error: the language server is not available in the Windows build yet\n"); return 1; }
+#else
+var lsp_uris: int[64];
+var lsp_texts: int[64];
+var lsp_n: int;
+var lsp_shutdown: int;
+var lsp_in: *u8;
+var lsp_in_len: int;
+
+fn lsp_read_exact(dst: *u8, n: int) -> bool {
+    var got = 0;
+    while (got < n) {
+        if (lsp_in_len > 0) {
+            let take = lsp_in_len < n - got ? lsp_in_len : n - got;
+            for (i in 0..take) { dst[got + i] = lsp_in[i]; }
+            lsp_in = lsp_in + take; lsp_in_len -= take; got += take;
+        } else {
+            let r = syscall(0, 0, lsp_buf(), 65536);
+            if (r <= 0) { return false; }
+            lsp_in = lsp_buf(); lsp_in_len = r;
+        }
+    }
+    return true;
+}
+var lsp_rbuf: *u8;
+fn lsp_buf() -> *u8 { if (lsp_rbuf == null) { lsp_rbuf = alloc(65536 + 8); } return lsp_rbuf; }
+
+/// one message body, or null at end of input
+fn lsp_read_msg() -> *u8 {
+    var clen = -1;
+    var line: u8[256];
+    while (true) {
+        var n = 0;
+        var c: u8[1];
+        while (true) {
+            if (!lsp_read_exact(&c[0], 1)) { return null; }
+            if (c[0] == '\n') { break; }
+            if (n < 250) { line[n] = c[0]; n++; }
+        }
+        while (n > 0 && line[n - 1] == '\r') { n--; }
+        line[n] = 0;
+        if (n == 0) { break; }
+        if (starts_with(&line[0] as *u8, "Content-Length:")) { clen = atoi_((&line[0] as *u8) + 15 + 1); }
+    }
+    if (clen < 0) { return null; }
+    let body = alloc(clen + 1) as *u8;
+    if (!lsp_read_exact(body, clen)) { return null; }
+    body[clen] = 0;
+    return body;
+}
+
+fn lsp_send(body: *Buf) {
+    put8(body, 0);
+    let n = body->len - 1;
+    let h = cat3("Content-Length: ", int_str(n), "\r\n\r\n");
+    sys_write(1, h, slen(h));
+    sys_write(1, body->p, n);
+}
+
+// ---- a very small JSON reader: finds "key": outside of string values
+fn json_key(s: *u8, key: *u8) -> *u8 {
+    let pat = cat3("\"", key, "\":");
+    let pl = slen(pat);
+    var i = 0;
+    var instr = false;
+    while (s[i] != 0) {
+        if (s[i] == '\\' && instr) { i += 2; continue; }
+        if (s[i] == '"') {
+            if (!instr && mem_eq(s + i, pat, pl)) { var p = s + i + pl; while (p[0] == ' ') { p++; } return p; }
+            instr = !instr;
+        }
+        i++;
+    }
+    return null;
+}
+fn json_int(p: *u8) -> int { if (p == null) { return -1; } return atoi_(p); }
+fn hexv(c: int) -> int { if (c >= '0' && c <= '9') { return c - '0'; } if (c >= 'a' && c <= 'f') { return c - 'a' + 10; } if (c >= 'A' && c <= 'F') { return c - 'A' + 10; } return 0; }
+fn json_str(p: *u8) -> *u8 {
+    if (p == null || p[0] != '"') { return null; }
+    let o = buf_new();
+    var i = 1;
+    while (p[i] != 0 && p[i] != '"') {
+        if (p[i] == '\\') {
+            i++;
+            let c = p[i];
+            if (c == 'n') { put8(o, 10); } else if (c == 't') { put8(o, 9); } else if (c == 'r') { put8(o, 13); }
+            else if (c == 'u') {
+                var cp = hexv(p[i + 1]) * 4096 + hexv(p[i + 2]) * 256 + hexv(p[i + 3]) * 16 + hexv(p[i + 4]);
+                i += 4;
+                if (cp >= 0xD800 && cp < 0xDC00 && p[i + 1] == '\\' && p[i + 2] == 'u') {
+                    let lo = hexv(p[i + 3]) * 4096 + hexv(p[i + 4]) * 256 + hexv(p[i + 5]) * 16 + hexv(p[i + 6]);
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 6;
+                }
+                if (cp < 0x80) { put8(o, cp); }
+                else if (cp < 0x800) { put8(o, 0xC0 | (cp >> 6)); put8(o, 0x80 | (cp & 63)); }
+                else if (cp < 0x10000) { put8(o, 0xE0 | (cp >> 12)); put8(o, 0x80 | ((cp >> 6) & 63)); put8(o, 0x80 | (cp & 63)); }
+                else { put8(o, 0xF0 | (cp >> 18)); put8(o, 0x80 | ((cp >> 12) & 63)); put8(o, 0x80 | ((cp >> 6) & 63)); put8(o, 0x80 | (cp & 63)); }
+            }
+            else { put8(o, c); }
+            i++;
+        } else { put8(o, p[i]); i++; }
+    }
+    put8(o, 0);
+    return o->p;
+}
+fn json_esc(o: *Buf, s: *u8) {
+    put8(o, '"');
+    var i = 0;
+    while (s[i] != 0) {
+        let c = s[i];
+        if (c == '"') { put_str(o, "\\\""); }
+        else if (c == '\\') { put_str(o, "\\\\"); }
+        else if (c == '\n') { put_str(o, "\\n"); }
+        else if (c == '\r') { put_str(o, "\\r"); }
+        else if (c == '\t') { put_str(o, "\\t"); }
+        else if (c < 32) { put_str(o, "\\u00"); put8(o, "0123456789abcdef"[c >> 4]); put8(o, "0123456789abcdef"[c & 15]); }
+        else { put8(o, c); }
+        i++;
+    }
+    put8(o, '"');
+}
+
+// ---- documents
+fn lsp_doc(uri: *u8) -> int { for (i in 0..lsp_n) { if (streq(lsp_uris[i] as *u8, uri)) { return i; } } return -1; }
+fn lsp_set(uri: *u8, text: *u8) {
+    var i = lsp_doc(uri);
+    if (i < 0) { if (lsp_n >= 64) { return; } i = lsp_n; lsp_n++; lsp_uris[i] = uri as int; }
+    lsp_texts[i] = text as int;
+}
+fn uri_path(uri: *u8) -> *u8 {
+    if (!starts_with(uri, "file://")) { return uri; }
+    let o = buf_new();
+    var i = 7;
+    while (uri[i] != 0) {
+        if (uri[i] == '%' && uri[i + 1] != 0 && uri[i + 2] != 0) { put8(o, hexv(uri[i + 1]) * 16 + hexv(uri[i + 2])); i += 3; }
+        else { put8(o, uri[i]); i++; }
+    }
+    put8(o, 0);
+    return o->p;
+}
+fn path_uri(p: *u8) -> *u8 { return cat2("file://", p); }
+/// the text of a file: an open document wins over the disk
+fn lsp_text_of(path: *u8) -> *u8 {
+    for (i in 0..lsp_n) { if (streq(uri_path(lsp_uris[i] as *u8), path)) { return lsp_texts[i] as *u8; } }
+    let f = read_file(path);
+    if (f == null) { return null; }
+    return sub_str(f->p, 0, f->len);
+}
+
+// ---- declarations found by scanning the text
+struct LspDecl { name: *u8, kind: *u8, line: int, col: int, sig: *u8, doc: *u8, file: *u8 }
+var lsp_decls: *LspDecl;
+var lsp_ndecl: int;
+
+fn lsp_scan(path: *u8, text: *u8, depth: int) {
+    if (depth > 4 || text == null) { return; }
+    var i = 0;
+    var ln = 0;
+    let doc = buf_new();
+    while (true) {
+        var j = i;
+        while (text[j] != 0 && text[j] != '\n') { j++; }
+        var a = i;
+        var e = j;
+        if (e > a && text[e - 1] == '\r') { e--; }
+        while (a < e && (text[a] == ' ' || text[a] == '\t')) { a++; }
+        let line = sub_str(text, a, e);
+        if (starts_with(line, "///")) { let t = line + 3; put_str(doc, t[0] == ' ' ? t + 1 : t); put8(doc, '\n'); }
+        else {
+            var d = line;
+            if (starts_with(d, "static ")) { d = d + 7; }
+            if (starts_with(d, "async ")) { d = d + 6; }
+            let kw = doc_kind(d);
+            if (kw != null && lsp_ndecl < 8000) {
+                let nm = doc_name(d, kw);
+                if (nm[0] != 0) {
+                    var cut = slen(d);
+                    var q = 0;
+                    var dep = 0;
+                    while (d[q] != 0) { if (d[q] == '(') { dep++; } else if (d[q] == ')') { dep--; } else if (dep <= 0 && (d[q] == '{' || d[q] == ';')) { cut = q; break; } q++; }
+                    var sl = cut; while (sl > 0 && d[sl - 1] == ' ') { sl--; }
+                    let x = &lsp_decls[lsp_ndecl];
+                    x->name = nm; x->kind = kw; x->line = ln; x->col = (d - line) + a + slen(kw) + 1; x->sig = sub_str(d, 0, sl);
+                    put8(doc, 0); x->doc = doc->len > 1 ? sub_str(doc->p, 0, doc->len - 1) : ""; x->file = path;
+                    lsp_ndecl++;
+                }
+                doc->len = 0;
+            } else if (starts_with(line, "import ")) {
+                let q1 = find_char(line, '"');
+                if (q1 >= 0) {
+                    let q2 = q1 + 1 + find_char(line + q1 + 1, '"');
+                    let rel = sub_str(line, q1 + 1, q2);
+                    var full = rel;
+                    if (rel[0] != '/' && rel[0] != '<') { full = cat3(path_parent(path), "/", rel); }
+                    if (rel[0] != '<') { lsp_scan(full, lsp_text_of(full), depth + 1); }
+                }
+                doc->len = 0;
+            } else if (e > a) { doc->len = 0; }
+        }
+        if (text[j] == 0) { break; }
+        i = j + 1; ln++;
+    }
+}
+fn lsp_collect(path: *u8, text: *u8) {
+    if (lsp_decls == null) { lsp_decls = alloc(sizeof(LspDecl) * 8000) as *LspDecl; }
+    lsp_ndecl = 0;
+    lsp_scan(path, text, 0);
+}
+
+/// the identifier under (line, col) of the text
+fn lsp_word_at(text: *u8, line: int, col: int) -> *u8 {
+    var i = 0;
+    var ln = 0;
+    while (ln < line && text[i] != 0) { if (text[i] == '\n') { ln++; } i++; }
+    var k = 0;
+    var p = i;
+    while (k < col && text[p] != 0 && text[p] != '\n') { p++; k++; }
+    var s = p;
+    while (s > i && (is_ident_char(text[s - 1]))) { s--; }
+    var e = p;
+    while (text[e] != 0 && is_ident_char(text[e])) { e++; }
+    if (e == s) { return null; }
+    return sub_str(text, s, e);
+}
+fn is_ident_char(c: int) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128; }
+
+// ---- diagnostics
+fn lsp_publish(uri: *u8) {
+    let di = lsp_doc(uri);
+    if (di < 0) { return; }
+    let path = uri_path(uri);
+    let tmp = cat3(path_parent(path), "/.kcs_lsp_", cat2(int_str(sys_getpid()), ".kc"));
+    let tb = buf_new();
+    put_str(tb, lsp_texts[di] as *u8);
+    write_file(tmp, tb, 420);
+    var args: int[5];
+    args[0] = "/proc/self/exe" as int; args[1] = "-fsyntax-only" as int; args[2] = "-fdiagnostics-color=never" as int; args[3] = tmp as int;
+    let out0 = proc_out(&args[0], 4);
+    let out = out0 != null ? out0 : proc_log;
+    unlink_file(tmp);
+    let o = buf_new();
+    put_str(o, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":"); json_esc(o, uri); put_str(o, ",\"diagnostics\":[");
+    var first = true;
+    var i = 0;
+    let tl = slen(tmp);
+    while (out[i] != 0) {
+        var j = i;
+        while (out[j] != 0 && out[j] != '\n') { j++; }
+        let line = sub_str(out, i, j);
+        // <tmp>:<line>:<col>: error|warning: message [KC....]
+        if (starts_with(line, tmp) && line[tl] == ':') {
+            var p = line + tl + 1;
+            let ln = atoi_(p); while (p[0] >= '0' && p[0] <= '9') { p++; }
+            var col = 1;
+            if (p[0] == ':') { p++; col = atoi_(p); while (p[0] >= '0' && p[0] <= '9') { p++; } }
+            if (p[0] == ':') { p++; }
+            while (p[0] == ' ') { p++; }
+            var sev = 1;
+            if (starts_with(p, "warning")) { sev = 2; }
+            if (starts_with(p, "error") || starts_with(p, "warning") || starts_with(p, "note")) {
+                let colon = find_char(p, ':');
+                var msg = colon >= 0 ? p + colon + 1 : p;
+                while (msg[0] == ' ') { msg++; }
+                if (!first) { put8(o, ','); }
+                first = false;
+                put_str(o, "{\"range\":{\"start\":{\"line\":"); put_str(o, int_str(ln > 0 ? ln - 1 : 0)); put_str(o, ",\"character\":"); put_str(o, int_str(col > 0 ? col - 1 : 0));
+                put_str(o, "},\"end\":{\"line\":"); put_str(o, int_str(ln > 0 ? ln - 1 : 0)); put_str(o, ",\"character\":"); put_str(o, int_str(col + 40));
+                put_str(o, "}},\"severity\":"); put_str(o, int_str(starts_with(p, "note") ? 3 : sev)); put_str(o, ",\"source\":\"kcs\",\"message\":"); json_esc(o, msg); put8(o, '}');
+            }
+        }
+        if (out[j] == 0) { break; }
+        i = j + 1;
+    }
+    put_str(o, "]}}");
+    lsp_send(o);
+}
+
+// ---- requests
+fn lsp_reply(id: *u8, result: *u8) {
+    let o = buf_new();
+    put_str(o, "{\"jsonrpc\":\"2.0\",\"id\":"); put_str(o, id); put_str(o, ",\"result\":"); put_str(o, result); put8(o, '}');
+    lsp_send(o);
+}
+fn lsp_id(body: *u8) -> *u8 {
+    let p = json_key(body, "id");
+    if (p == null) { return null; }
+    var e = 0;
+    while (p[e] != 0 && p[e] != ',' && p[e] != '}') { e++; }
+    return sub_str(p, 0, e);
+}
+fn lsp_kind_num(kw: *u8) -> int {                      // SymbolKind
+    if (streq(kw, "fn")) { return 12; } if (streq(kw, "struct")) { return 23; } if (streq(kw, "enum")) { return 10; }
+    if (streq(kw, "interface")) { return 11; } if (streq(kw, "const")) { return 14; } if (streq(kw, "var")) { return 13; }
+    return 5;
+}
+fn lsp_compl_kind(kw: *u8) -> int {                    // CompletionItemKind
+    if (streq(kw, "fn")) { return 3; } if (streq(kw, "struct")) { return 22; } if (streq(kw, "enum")) { return 13; }
+    if (streq(kw, "interface")) { return 8; } if (streq(kw, "const")) { return 21; } if (streq(kw, "var")) { return 6; }
+    return 1;
+}
+var lsp_keywords: *u8 = "fn let var const struct enum interface impl for if else while do return break continue match case default import as defer try catch throw async await spawn join select timeout listen accept connect send recv close sleep yield true false null sizeof static extern asm in print println str len typeof int float assert assert_eq";
+
+fn lsp_request(body: *u8, method: *u8) {
+    let id = lsp_id(body);
+    let uri = json_str(json_key(body, "uri"));
+    if (streq(method, "initialize")) {
+        lsp_reply(id, "{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kcs\",\"version\":\"2.10\"}}");
+        return;
+    }
+    if (streq(method, "shutdown")) { lsp_shutdown = 1; lsp_reply(id, "null"); return; }
+    let di = uri != null ? lsp_doc(uri) : -1;
+    if (di < 0 || id == null) { if (id != null) { lsp_reply(id, "null"); } return; }
+    let path = uri_path(uri);
+    let text = lsp_texts[di] as *u8;
+    let o = buf_new();
+    let pos = json_key(body, "position");
+    let line = pos != null ? json_int(json_key(pos, "line")) : 0;
+    let col = pos != null ? json_int(json_key(pos, "character")) : 0;
+    if (streq(method, "textDocument/completion")) {
+        lsp_collect(path, text);
+        put8(o, '[');
+        var first = true;
+        var i = 0;
+        var kw = lsp_keywords;
+        while (kw[i] != 0) {
+            var j = i; while (kw[j] != 0 && kw[j] != ' ') { j++; }
+            if (!first) { put8(o, ','); } first = false;
+            put_str(o, "{\"label\":"); json_esc(o, sub_str(kw, i, j)); put_str(o, ",\"kind\":14}");
+            if (kw[j] == 0) { break; }
+            i = j + 1;
+        }
+        for (b in 0..n_bi) { put_str(o, ",{\"label\":"); json_esc(o, bi_list[b] as *u8); put_str(o, ",\"kind\":3,\"detail\":\"built-in\"}"); }
+        for (d in 0..lsp_ndecl) {
+            let x = &lsp_decls[d];
+            put_str(o, ",{\"label\":"); json_esc(o, x->name); put_str(o, ",\"kind\":"); put_str(o, int_str(lsp_compl_kind(x->kind))); put_str(o, ",\"detail\":"); json_esc(o, x->sig); put8(o, '}');
+        }
+        put8(o, ']'); put8(o, 0);
+        lsp_reply(id, o->p); return;
+    }
+    if (streq(method, "textDocument/definition") || streq(method, "textDocument/hover")) {
+        let w = lsp_word_at(text, line, col);
+        if (w == null) { lsp_reply(id, "null"); return; }
+        lsp_collect(path, text);
+        for (d in 0..lsp_ndecl) {
+            let x = &lsp_decls[d];
+            if (!streq(x->name, w)) { continue; }
+            if (streq(method, "textDocument/hover")) {
+                let md = buf_new();
+                put_str(md, "```kc\n"); put_str(md, x->sig); put_str(md, "\n```\n"); if (x->doc[0] != 0) { put_str(md, "\n"); put_str(md, x->doc); }
+                put8(md, 0);
+                put_str(o, "{\"contents\":{\"kind\":\"markdown\",\"value\":"); json_esc(o, md->p); put_str(o, "}}");
+            } else {
+                put_str(o, "{\"uri\":"); json_esc(o, path_uri(x->file)); put_str(o, ",\"range\":{\"start\":{\"line\":"); put_str(o, int_str(x->line)); put_str(o, ",\"character\":"); put_str(o, int_str(x->col));
+                put_str(o, "},\"end\":{\"line\":"); put_str(o, int_str(x->line)); put_str(o, ",\"character\":"); put_str(o, int_str(x->col + slen(x->name))); put_str(o, "}}}");
+            }
+            put8(o, 0);
+            lsp_reply(id, o->p); return;
+        }
+        lsp_reply(id, "null"); return;
+    }
+    if (streq(method, "textDocument/documentSymbol")) {
+        lsp_collect(path, text);
+        put8(o, '[');
+        var first = true;
+        for (d in 0..lsp_ndecl) {
+            let x = &lsp_decls[d];
+            if (!streq(x->file, path)) { continue; }
+            if (!first) { put8(o, ','); } first = false;
+            put_str(o, "{\"name\":"); json_esc(o, x->name); put_str(o, ",\"kind\":"); put_str(o, int_str(lsp_kind_num(x->kind))); put_str(o, ",\"location\":{\"uri\":"); json_esc(o, uri);
+            put_str(o, ",\"range\":{\"start\":{\"line\":"); put_str(o, int_str(x->line)); put_str(o, ",\"character\":0},\"end\":{\"line\":"); put_str(o, int_str(x->line)); put_str(o, ",\"character\":200}}}}");
+        }
+        put8(o, ']'); put8(o, 0);
+        lsp_reply(id, o->p); return;
+    }
+    if (streq(method, "textDocument/formatting")) {
+        let r = fmt_text(text, slen(text));
+        put8(r, 0);
+        put_str(o, "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1000000,\"character\":0}},\"newText\":"); json_esc(o, r->p); put_str(o, "}]"); put8(o, 0);
+        lsp_reply(id, o->p); return;
+    }
+    lsp_reply(id, "null");
+}
+
+fn lsp_cmd(argc: int, argv: **u8) -> int {
+    while (true) {
+        let body = lsp_read_msg();
+        if (body == null) { return lsp_shutdown != 0 ? 0 : 1; }
+        let mp = json_key(body, "method");
+        let method = json_str(mp);
+        if (method == null) { continue; }
+        if (streq(method, "exit")) { return lsp_shutdown != 0 ? 0 : 1; }
+        if (streq(method, "textDocument/didOpen")) {
+            let uri = json_str(json_key(body, "uri"));
+            let text = json_str(json_key(body, "text"));
+            if (uri != null && text != null) { lsp_set(uri, text); lsp_publish(uri); }
+        } else if (streq(method, "textDocument/didChange")) {
+            let uri = json_str(json_key(body, "uri"));
+            let text = json_str(json_key(body, "text"));
+            if (uri != null && text != null) { lsp_set(uri, text); lsp_publish(uri); }
+        } else if (streq(method, "textDocument/didSave")) {
+            let uri = json_str(json_key(body, "uri"));
+            if (uri != null) { lsp_publish(uri); }
+        } else if (streq(method, "textDocument/didClose")) {
+            // keep the text: a closed file that others import is read from disk next time
+        } else { lsp_request(body, method); }
+    }
+    return 0;
+}
+#endif

@@ -100,8 +100,8 @@ fn write_macho(path: *u8, start_off: int, is_dylib: int) {
     let ro_off = align_up(text_off + m_text->len, 16);
     let seg_text_size = align_up(ro_off + m_ro->len, 4096);
     let got_size = 8 * m_nexts;
-    let data_in_seg = align_up(got_size, 16);
-    let bss_in_seg = align_up(data_in_seg + m_data->len, 16);
+    let data_in_seg = align_up(got_size, m_data_al);
+    let bss_in_seg = align_up(data_in_seg + m_data->len, m_bss_al);
     let data_file = align_up(data_in_seg + m_data->len, 4096);
     let data_vm = align_up(bss_in_seg + m_bss, 4096);
     let seg_data_vm = base + seg_text_size;

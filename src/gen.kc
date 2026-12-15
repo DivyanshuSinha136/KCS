@@ -3,6 +3,7 @@
 // One pass per function over the AST: every expression is type-checked while its code is emitted (result in rax).
 // Struct values are never held in registers: they are reached through their address (field access, copies).
 import "obj.kc";
+import "dwarf.kc";
 
 var syms: *Map;                         // functions and globals by name
 var argreg: int[6];
@@ -115,6 +116,7 @@ fn local_add(name: *u8, t: *Type, off: int, decl: *Node) -> *Sym {
     s->kind = S_LOCAL; s->name = name; s->ty = t; s->off = off; s->node = decl;
     loc_syms[loc_n] = s as int;
     loc_n++;
+    if (dbg_on != 0 && decl != null) { dbg_var(name, t, off, decl); }
     return s;
 }
 
@@ -259,9 +261,10 @@ fn gen_addr_d(n: *Node) -> *Type {
     if (n->kind == N_INDEX) {
         var et: *Type;
         let bn = n->a;
+        var bound_len = 0;
         if (is_lvalue_kind(bn)) {
             let bt = gen_addr_d(bn);
-            if (bt->kind == T_ARR) { et = bt->base; }
+            if (bt->kind == T_ARR) { et = bt->base; bound_len = bt->len; }
             else if (bt->kind == T_PTR) { addr_load_ptr(); et = bt->base; }
             else { nerr(n, "cannot index this value"); }
         } else {
@@ -272,12 +275,14 @@ fn gen_addr_d(n: *Node) -> *Type {
         }
         let esz = tsize(et, n);
         if (esz == 0) { nerr(n, "cannot index a void pointer"); }
+        if ((opt_check & 2) != 0 && n->b->kind == N_INT && bound_len > 0 && (n->b->ival < 0 || n->b->ival >= bound_len)) { nerr(n->b, "array index out of bounds (--check)"); }
         if (n->b->kind == N_INT) {
             ad_disp = ad_disp + n->b->ival * esz;
         } else if (ad_base == RBP) {
             let d = ad_disp;
             let it = gen_val(n->b);
             if (!is_intlike(it)) { nerr(n->b, "array index must be an integer"); }
+            check_bounds(n, bound_len);
             scale_rax(esz);
             alu_rr(ALU_ADD, RAX, RBP);
             ad_base = RAX; ad_disp = d;
@@ -286,6 +291,7 @@ fn gen_addr_d(n: *Node) -> *Type {
             push_rax();
             let it = gen_val(n->b);
             if (!is_intlike(it)) { nerr(n->b, "array index must be an integer"); }
+            check_bounds(n, bound_len);
             scale_rax(esz);
             pop_reg(RCX);
             alu_rr(ALU_ADD, RAX, RCX);
@@ -380,6 +386,26 @@ fn float_cmp(op: int, lt: *Type, rt: *Type, n: *Node) -> int {
     return CC_NE;
 }
 
+/// --check: the index in RAX must be below the length of the fixed array (unsigned compare, so negative indexes fail too)
+fn check_bounds(n: *Node, len: int) {
+    if ((opt_check & 2) == 0 || len <= 0) { return; }
+    let l = label_new();
+    alu_ri(ALU_CMP, RAX, len);
+    jcc(CC_B, l);
+    gen_call(mk_call5(n, "__bi_check_fail", mk_int(n, 2), mk_str(n, n->file), mk_int(n, n->line), mk_int(n, len), null));
+    label_bind(l);
+}
+var opt_check: int;                        // --check: 1 trap on signed 64-bit overflow, 2 bounds-check fixed arrays, 4 trap on division by zero
+
+/// after an instruction that sets OF: trap (a call that does not return) when it is set
+fn check_overflow(n: *Node) {
+    if ((opt_check & 1) == 0) { return; }
+    let l = label_new();
+    jcc(CC_O ^ 1, l);
+    gen_call(mk_call5(n, "__bi_check_fail", mk_int(n, 1), mk_str(n, n->file), mk_int(n, n->line), mk_int(n, 0), null));
+    label_bind(l);
+}
+
 fn emit_binop(op: int, lt: *Type, rt: *Type, n: *Node) -> *Type {
     if (lt->kind == T_FLT || rt->kind == T_FLT) { return float_binop(op, lt, rt, n); }
     if (op == '+') {
@@ -411,10 +437,17 @@ fn emit_binop(op: int, lt: *Type, rt: *Type, n: *Node) -> *Type {
     }
     if (!(is_intlike(lt) && is_intlike(rt))) { nerr(n, "invalid operands to a binary operator"); }
     let res = int_result(lt, rt);
-    if (op == '+') { alu_rr(ALU_ADD, RAX, RCX); }
-    else if (op == '-') { alu_rr(ALU_SUB, RAX, RCX); }
-    else if (op == '*') { imul_rr(RAX, RCX); }
+    if (op == '+') { alu_rr(ALU_ADD, RAX, RCX); if (!is_u64(res)) { check_overflow(n); } }
+    else if (op == '-') { alu_rr(ALU_SUB, RAX, RCX); if (!is_u64(res)) { check_overflow(n); } }
+    else if (op == '*') { imul_rr(RAX, RCX); if (!is_u64(res)) { check_overflow(n); } }
     else if (op == '/' || op == '%') {
+        if ((opt_check & 4) != 0) {
+            let lz = label_new();
+            test_rr(RCX, RCX);
+            jcc(CC_E ^ 1, lz);
+            gen_call(mk_call5(n, "__bi_check_fail", mk_int(n, 3), mk_str(n, n->file), mk_int(n, n->line), mk_int(n, 0), null));
+            label_bind(lz);
+        }
         if (is_u64(res)) { alu_rr(ALU_XOR, RDX, RDX); div_r(RCX); } else { cqo(); idiv_r(RCX); }
         if (op == '%') { mov_rr(RAX, RDX); }
     }
@@ -603,6 +636,7 @@ fn try_imm_binop(n: *Node) -> *Type {
     let r = n->b;
     if (r->kind != N_INT || r->ival < -2147483648 || r->ival > 2147483647) { return null; }
     let op = n->op;
+    if (opt_check != 0 && (op == '+' || op == '-' || op == '*' || op == '/' || op == '%')) { return null; }
     let v = r->ival;
     if (!(op == '+' || op == '-' || op == '&' || op == '|' || op == '^' || op == '*' || op == '/' || op == '%' ||
           op == OP_SHL || op == OP_SHR || op == OP_SHRU)) { return null; }
@@ -821,7 +855,7 @@ fn gen_unary(n: *Node) -> *Type {
         return ty_bool;
     }
     if (!is_intlike(t)) { nerr(n, "invalid operand to a unary operator"); }
-    if (op == '-') { neg_r(RAX); }
+    if (op == '-') { neg_r(RAX); check_overflow(n); }
     else if (op == '~') { not_r(RAX); }
     if (is_u64(t)) { return ty_u64; }
     return ty_int;
@@ -944,7 +978,7 @@ fn gen_incdec(n: *Node, unused: int) -> *Type {
     return t;
 }
 // ------------------------------------------------------------------ calls and intrinsics
-var iofs: int[8];
+var iofs: int[20];
 
 var intr_flt: int;                                            // set by the float intrinsics: integer arguments are converted
 fn intr_args(n: *Node, want_min: int, want_max: int) -> int {
@@ -973,6 +1007,189 @@ fn csr_num(a: *Node) -> int {
     return 0;
 }
 
+
+// ------------------------------------------------------------------ inline assembly: asm("nop; hlt");  asm { 0x0F, 0x05 }
+// kcs has no register allocator in the one-pass generator and an asm block may clobber any caller-saved register (rax rcx rdx rsi rdi r8-r11
+// on x86-64, x0-x17 on AArch64, the temporaries on RISC-V); a function that contains asm is never compiled by -O1.
+// The text form is deliberately small: instructions without operands, `int N`, and data directives.  Anything else is spelled as bytes.
+var asm_b: int[8];
+
+fn asm_bytes(a: int, b: int, c: int, d: int, cnt: int) -> int {
+    asm_b[0] = a; asm_b[1] = b; asm_b[2] = c; asm_b[3] = d;
+    return cnt;
+}
+
+/// x86-64 instructions without operands: fills asm_b and returns the byte count, or -1
+fn asm_x64_op(m: *u8) -> int {
+    if (streq(m, "nop")) { return asm_bytes(0x90, 0, 0, 0, 1); }
+    if (streq(m, "cli")) { return asm_bytes(0xFA, 0, 0, 0, 1); }
+    if (streq(m, "sti")) { return asm_bytes(0xFB, 0, 0, 0, 1); }
+    if (streq(m, "hlt")) { return asm_bytes(0xF4, 0, 0, 0, 1); }
+    if (streq(m, "pause")) { return asm_bytes(0xF3, 0x90, 0, 0, 2); }
+    if (streq(m, "int3")) { return asm_bytes(0xCC, 0, 0, 0, 1); }
+    if (streq(m, "ud2")) { return asm_bytes(0x0F, 0x0B, 0, 0, 2); }
+    if (streq(m, "ret")) { return asm_bytes(0xC3, 0, 0, 0, 1); }
+    if (streq(m, "leave")) { return asm_bytes(0xC9, 0, 0, 0, 1); }
+    if (streq(m, "cpuid")) { return asm_bytes(0x0F, 0xA2, 0, 0, 2); }
+    if (streq(m, "rdtsc")) { return asm_bytes(0x0F, 0x31, 0, 0, 2); }
+    if (streq(m, "rdtscp")) { return asm_bytes(0x0F, 0x01, 0xF9, 0, 3); }
+    if (streq(m, "rdmsr")) { return asm_bytes(0x0F, 0x32, 0, 0, 2); }
+    if (streq(m, "wrmsr")) { return asm_bytes(0x0F, 0x30, 0, 0, 2); }
+    if (streq(m, "xgetbv")) { return asm_bytes(0x0F, 0x01, 0xD0, 0, 3); }
+    if (streq(m, "syscall")) { return asm_bytes(0x0F, 0x05, 0, 0, 2); }
+    if (streq(m, "sysret")) { return asm_bytes(0x48, 0x0F, 0x07, 0, 3); }
+    if (streq(m, "sysenter")) { return asm_bytes(0x0F, 0x34, 0, 0, 2); }
+    if (streq(m, "iretq")) { return asm_bytes(0x48, 0xCF, 0, 0, 2); }
+    if (streq(m, "swapgs")) { return asm_bytes(0x0F, 0x01, 0xF8, 0, 3); }
+    if (streq(m, "wbinvd")) { return asm_bytes(0x0F, 0x09, 0, 0, 2); }
+    if (streq(m, "invd")) { return asm_bytes(0x0F, 0x08, 0, 0, 2); }
+    if (streq(m, "lfence")) { return asm_bytes(0x0F, 0xAE, 0xE8, 0, 3); }
+    if (streq(m, "sfence")) { return asm_bytes(0x0F, 0xAE, 0xF8, 0, 3); }
+    if (streq(m, "mfence")) { return asm_bytes(0x0F, 0xAE, 0xF0, 0, 3); }
+    if (streq(m, "clc")) { return asm_bytes(0xF8, 0, 0, 0, 1); }
+    if (streq(m, "stc")) { return asm_bytes(0xF9, 0, 0, 0, 1); }
+    if (streq(m, "cmc")) { return asm_bytes(0xF5, 0, 0, 0, 1); }
+    if (streq(m, "cld")) { return asm_bytes(0xFC, 0, 0, 0, 1); }
+    if (streq(m, "std")) { return asm_bytes(0xFD, 0, 0, 0, 1); }
+    if (streq(m, "pushfq")) { return asm_bytes(0x9C, 0, 0, 0, 1); }
+    if (streq(m, "popfq")) { return asm_bytes(0x9D, 0, 0, 0, 1); }
+    return -1;
+}
+
+/// RISC-V instructions without operands (32-bit words)
+fn asm_rv_op(m: *u8) -> int {
+    if (streq(m, "nop")) { return 0x00000013; }
+    if (streq(m, "ecall")) { return 0x00000073; }
+    if (streq(m, "ebreak")) { return 0x00100073; }
+    if (streq(m, "wfi")) { return 0x10500073; }
+    if (streq(m, "mret")) { return 0x30200073; }
+    if (streq(m, "sret")) { return 0x10200073; }
+    if (streq(m, "fence")) { return 0x0FF0000F; }
+    if (streq(m, "fence.i")) { return 0x0000100F; }
+    if (streq(m, "pause")) { return 0x0100000F; }
+    if (streq(m, "ret")) { return 0x00008067; }
+    return -1;
+}
+
+/// AArch64 instructions without operands (32-bit words)
+fn asm_a64_op(m: *u8) -> int {
+    if (streq(m, "nop")) { return 0xD503201F; }
+    if (streq(m, "yield")) { return 0xD503203F; }
+    if (streq(m, "wfe")) { return 0xD503205F; }
+    if (streq(m, "wfi")) { return 0xD503207F; }
+    if (streq(m, "sev")) { return 0xD503209F; }
+    if (streq(m, "sevl")) { return 0xD50320BF; }
+    if (streq(m, "isb")) { return 0xD5033FDF; }
+    if (streq(m, "dsb")) { return 0xD5033F9F; }
+    if (streq(m, "dmb")) { return 0xD5033FBF; }
+    if (streq(m, "eret")) { return 0xD69F03E0; }
+    if (streq(m, "ret")) { return 0xD65F03C0; }
+    return -1;
+}
+
+/// a number in an asm statement at s[*pos]: decimal, 0x hex, 0b binary, optional minus
+fn asm_num(n: *Node, s: *u8, pos: *int) -> int {
+    var i = *pos;
+    while (s[i] == ' ' || s[i] == '\t') { i++; }
+    var neg = false;
+    if (s[i] == '-') { neg = true; i++; }
+    var v = 0;
+    var any = false;
+    if (s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+        i = i + 2;
+        while (hex_val(s[i] as int) >= 0) { v = v * 16 + hex_val(s[i] as int); i++; any = true; }
+    } else if (s[i] == '0' && (s[i + 1] == 'b' || s[i + 1] == 'B')) {
+        i = i + 2;
+        while (s[i] == '0' || s[i] == '1') { v = v * 2 + (s[i] - '0'); i++; any = true; }
+    } else {
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; any = true; }
+    }
+    if (!any) { nerr(n, "asm: expected a number"); }
+    *pos = i;
+    return neg ? 0 - v : v;
+}
+
+fn asm_emit(n: *Node, v: int, width: int) {
+    for (k in 0..width) { put8(tx, (v >> (8 * k)) & 255); }
+}
+
+/// one statement of asm text: a mnemonic, `int N`, or .byte/.short/.word/.long/.quad/.zero with a comma list
+fn asm_stmt(n: *Node, s: *u8, st: int, en: int) {
+    var i = st;
+    while (i < en && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) { i++; }
+    if (i >= en) { return; }
+    let mb = buf_new();
+    while (i < en && s[i] != ' ' && s[i] != '\t' && s[i] != '\r') { put8(mb, s[i]); i++; }
+    put8(mb, 0);
+    let m = mb->p;
+    // operands: copy the rest so asm_num stops at the statement end
+    let ob = buf_new();
+    for (k in i..en) { put8(ob, s[k]); }
+    put8(ob, 0);
+    let o = ob->p;
+    var pos = 0;
+    var dir_w = 0;
+    if (streq(m, ".byte")) { dir_w = 1; } else if (streq(m, ".short")) { dir_w = 2; } else if (streq(m, ".word") && isa == 0) { dir_w = 2; }
+    else if (streq(m, ".long") || (streq(m, ".word") && isa != 0)) { dir_w = 4; } else if (streq(m, ".quad")) { dir_w = 8; }
+    if (dir_w != 0) {
+        while (true) {
+            asm_emit(n, asm_num(n, o, &pos), dir_w);
+            while (o[pos] == ' ' || o[pos] == '\t') { pos++; }
+            if (o[pos] != ',') { break; }
+            pos++;
+        }
+        if (o[pos] != 0) { nerr(n, "asm: unexpected text after the data directive"); }
+        return;
+    }
+    if (streq(m, ".zero")) { let z = asm_num(n, o, &pos); for (k in 0..z) { put8(tx, 0); } return; }
+    if (isa == 0) {
+        if (streq(m, "int")) {
+            let v = asm_num(n, o, &pos);
+            if (v < 0 || v > 255) { nerr(n, "asm: the interrupt number must be 0..255"); }
+            if (v == 3) { put8(tx, 0xCC); } else { put8(tx, 0xCD); put8(tx, v); }
+            return;
+        }
+        let c = asm_x64_op(m);
+        if (c < 0) { asm_unknown(n, m, "x86-64"); }
+        for (k in 0..c) { put8(tx, asm_b[k]); }
+    } else {
+        let w = isa == ISA_A64 ? asm_a64_op(m) : asm_rv_op(m);
+        if (w < 0) { asm_unknown(n, m, isa == ISA_A64 ? "AArch64" : "RISC-V"); }
+        put32(tx, w & 0xFFFFFFFF);
+    }
+    while (o[pos] == ' ' || o[pos] == '\t' || o[pos] == '\r') { pos++; }
+    if (o[pos] != 0) { nerr(n, "asm: this instruction takes no operands here (write other instructions as bytes: asm { 0x48, 0x89, 0xC8 })"); }
+}
+
+fn asm_unknown(n: *Node, m: *u8, arch: *u8) {
+    let b = buf_new();
+    put_str(b, "asm: unknown "); put_str(b, arch); put_str(b, " instruction '"); put_str(b, m);
+    put_str(b, "' (only instructions without operands, `int N` and .byte/.short/.long/.quad/.zero are built in; spell others as bytes: asm { 0x0F, 0x05 })");
+    put8(b, 0);
+    nerr(n, b->p);
+}
+
+fn gen_asm(n: *Node) -> *Type {
+    var a = n->b;
+    while (a != null) {
+        if (a->kind == N_STR) {
+            let s = a->name;
+            var st = 0;
+            var i = 0;
+            while (true) {
+                if (s[i] == 0 || s[i] == ';' || s[i] == '\n') { asm_stmt(n, s, st, i); if (s[i] == 0) { break; } st = i + 1; }
+                i++;
+            }
+        } else if (a->kind == N_INT) {
+            if (isa == 0) {
+                if (a->ival < 0 || a->ival > 255) { nerr(a, "asm: a byte must be 0..255"); }
+                put8(tx, a->ival);
+            } else { put32(tx, a->ival & 0xFFFFFFFF); }
+        } else { nerr(a, "asm expects constants"); }
+        a = a->next;
+    }
+    return ty_void;
+}
 
 /// intrinsics of the AArch64 targets
 fn gen_intrinsic_a64(n: *Node) -> *Type {
@@ -1117,8 +1334,153 @@ fn gen_intrinsic_rv(n: *Node) -> *Type {
     return res;
 }
 
+
+// ------------------------------------------------------------------ x86-64 hardware control intrinsics (kcs 2.8)
+// CPU identification, model-specific registers, control registers, descriptor tables, caches, string I/O, bit instructions,
+// atomic read-modify-write, and `emit(...)` for raw machine-code bytes.  Privileged ones (rdmsr, wrmsr, read_cr*, write_cr*, lgdt,
+// lidt, ltr, invlpg, wbinvd, ...) only work at ring 0: in a --target=flat kernel, a bootloader, or inside an emulator.
+var X86HW: *u8 = " cpuid rdtscp rdrand rdseed lfence sfence clflush prefetch wbinvd invlpg rdmsr wrmsr read_cr0 read_cr2 read_cr3 read_cr4 read_cr8 write_cr0 write_cr2 write_cr3 write_cr4 write_cr8 lgdt lidt sgdt sidt ltr lldt rdpmc xgetbv read_flags write_flags read_rsp swapgs popcnt bswap ctz clz rotl rotr rep_movsb rep_stosb insb insw insl outsb outsw outsl atomic_or atomic_and atomic_xor monitor mwait emit ";
+
+fn x86hw_is(name: *u8) -> bool {
+    let n = slen(name);
+    var i = 1;
+    let w = X86HW;
+    while (w[i] != 0) {
+        var j = 0;
+        while (j < n && w[i + j] == name[j]) { j++; }
+        if (j == n && w[i + j] == ' ') { return true; }
+        while (w[i] != ' ') { i++; }
+        i++;
+    }
+    return false;
+}
+
+fn x86hw_combine() { shl_i(RDX, 32); alu_rr(ALU_OR, RAX, RDX); }
+
+fn gen_intrinsic_x86hw(n: *Node) -> *Type {
+    let c = n->a;
+    if (isa != 0 || !x86hw_is(c->name)) { return null; }
+    if (win64 != 0 && (is_name(c, "swapgs") || is_name(c, "wbinvd"))) { nerr(n, "this intrinsic needs ring 0; it cannot be used in a Windows program"); }
+    let mark = frame_cur;
+    var res: *Type = ty_int;
+    if (is_name(c, "cpuid")) {                          // cpuid(leaf [, sub [, out: *u32]]) -> eax; out receives eax, ebx, ecx, edx
+        let cnt = intr_args(n, 1, 3);
+        load(RAX, RBP, iofs[0], 8, 0);
+        if (cnt > 1) { load(RCX, RBP, iofs[1], 8, 0); } else { mov_ri(RCX, 0); }
+        if (cnt > 2) { load(RSI, RBP, iofs[2], 8, 0); } else { mov_ri(RSI, 0); }
+        xb(0x53); xb(0x0F); xb(0xA2);                   // push rbx ; cpuid
+        xb(0x48); xb(0x85); xb(0xF6); xb(0x74); xb(0x0B);                   // test rsi, rsi ; jz +11
+        xb(0x89); xb(0x06); xb(0x89); xb(0x5E); xb(0x04); xb(0x89); xb(0x4E); xb(0x08); xb(0x89); xb(0x56); xb(0x0C);   // mov [rsi], eax / ebx / ecx / edx
+        xb(0x5B);                                       // pop rbx
+    } else if (is_name(c, "rdtscp")) {                  // rdtscp([aux: *u32]) -> the time-stamp counter, ordered
+        let cnt = intr_args(n, 0, 1);
+        if (cnt > 0) { load(RSI, RBP, iofs[0], 8, 0); } else { mov_ri(RSI, 0); }
+        xb(0x0F); xb(0x01); xb(0xF9);
+        xb(0x48); xb(0x85); xb(0xF6); xb(0x74); xb(0x02); xb(0x89); xb(0x0E);                                  // aux -> [rsi]
+        x86hw_combine();
+    } else if (is_name(c, "rdrand") || is_name(c, "rdseed")) {      // rdrand(out: *int) -> bool (retried ten times)
+        intr_args(n, 1, 1);
+        load(RSI, RBP, iofs[0], 8, 0);
+        mov_ri(RDX, 10);
+        let last = is_name(c, "rdrand") ? 0xF0 : 0xF8;
+        xb(0x48); xb(0x0F); xb(0xC7); xb(last);         // L: rdrand/rdseed rax
+        xb(0x72); xb(0x08);                             // jc ok
+        xb(0xFF); xb(0xCA); xb(0x75); xb(0xF6);         // dec edx ; jnz L
+        xb(0x31); xb(0xC0); xb(0xEB); xb(0x08);         // xor eax, eax ; jmp end
+        xb(0x48); xb(0x89); xb(0x06);                   // ok: mov [rsi], rax
+        xb(0xB8); xd(1);                                // mov eax, 1
+        res = ty_bool;
+    } else if (is_name(c, "lfence")) { intr_args(n, 0, 0); xb(0x0F); xb(0xAE); xb(0xE8); res = ty_void; }
+    else if (is_name(c, "sfence")) { intr_args(n, 0, 0); xb(0x0F); xb(0xAE); xb(0xF8); res = ty_void; }
+    else if (is_name(c, "wbinvd")) { intr_args(n, 0, 0); xb(0x0F); xb(0x09); res = ty_void; }
+    else if (is_name(c, "swapgs")) { intr_args(n, 0, 0); xb(0x0F); xb(0x01); xb(0xF8); res = ty_void; }
+    else if (is_name(c, "clflush")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0xAE); xb(0x38); res = ty_void; }
+    else if (is_name(c, "prefetch")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x18); xb(0x08); res = ty_void; }
+    else if (is_name(c, "invlpg")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x01); xb(0x38); res = ty_void; }
+    else if (is_name(c, "rdmsr")) { intr_args(n, 1, 1); load(RCX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x32); x86hw_combine(); }
+    else if (is_name(c, "wrmsr")) {
+        intr_args(n, 2, 2); load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0);
+        xb(0x48); xb(0x89); xb(0xC2); xb(0x48); xb(0xC1); xb(0xEA); xb(0x20); xb(0x0F); xb(0x30);         // mov rdx, rax ; shr rdx, 32 ; wrmsr
+        res = ty_void;
+    } else if (is_name(c, "rdpmc")) { intr_args(n, 1, 1); load(RCX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x33); x86hw_combine(); }
+    else if (is_name(c, "xgetbv")) { intr_args(n, 1, 1); load(RCX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x01); xb(0xD0); x86hw_combine(); }
+    else if (starts_with(c->name, "read_cr")) {
+        intr_args(n, 0, 0);
+        if (is_name(c, "read_cr0")) { xb(0x0F); xb(0x20); xb(0xC0); } else if (is_name(c, "read_cr2")) { xb(0x0F); xb(0x20); xb(0xD0); }
+        else if (is_name(c, "read_cr3")) { xb(0x0F); xb(0x20); xb(0xD8); } else if (is_name(c, "read_cr4")) { xb(0x0F); xb(0x20); xb(0xE0); }
+        else { xb(0x44); xb(0x0F); xb(0x20); xb(0xC0); }
+    } else if (starts_with(c->name, "write_cr")) {
+        intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0);
+        if (is_name(c, "write_cr0")) { xb(0x0F); xb(0x22); xb(0xC0); } else if (is_name(c, "write_cr2")) { xb(0x0F); xb(0x22); xb(0xD0); }
+        else if (is_name(c, "write_cr3")) { xb(0x0F); xb(0x22); xb(0xD8); } else if (is_name(c, "write_cr4")) { xb(0x0F); xb(0x22); xb(0xE0); }
+        else { xb(0x44); xb(0x0F); xb(0x22); xb(0xC0); }
+        res = ty_void;
+    } else if (is_name(c, "lgdt") || is_name(c, "lidt") || is_name(c, "sgdt") || is_name(c, "sidt")) {         // lgdt(p): p -> { u16 limit; u64 base } (10 bytes)
+        intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0);
+        xb(0x0F); xb(0x01);
+        if (is_name(c, "lgdt")) { xb(0x10); } else if (is_name(c, "lidt")) { xb(0x18); } else if (is_name(c, "sgdt")) { xb(0x00); } else { xb(0x08); }
+        res = ty_void;
+    } else if (is_name(c, "ltr")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x00); xb(0xD8); res = ty_void; }
+    else if (is_name(c, "lldt")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x0F); xb(0x00); xb(0xD0); res = ty_void; }
+    else if (is_name(c, "read_flags")) { intr_args(n, 0, 0); xb(0x9C); xb(0x58); }                                  // pushfq ; pop rax
+    else if (is_name(c, "write_flags")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x50); xb(0x9D); res = ty_void; }
+    else if (is_name(c, "read_rsp")) { intr_args(n, 0, 0); xb(0x48); xb(0x89); xb(0xE0); }
+    else if (is_name(c, "popcnt")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0xF3); xb(0x48); xb(0x0F); xb(0xB8); xb(0xC0); }
+    else if (is_name(c, "bswap")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); xb(0x48); xb(0x0F); xb(0xC8); }
+    else if (is_name(c, "ctz")) {                       // index of the lowest set bit; 64 for zero
+        intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0);
+        xb(0xB9); xd(64); xb(0x48); xb(0x0F); xb(0xBC); xb(0xC0); xb(0x48); xb(0x0F); xb(0x44); xb(0xC1);
+    } else if (is_name(c, "clz")) {                     // leading zero bits; 64 for zero
+        intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0);
+        xb(0x48); xb(0xC7); xb(0xC1); xd(-1); xb(0x48); xb(0x0F); xb(0xBD); xb(0xC0); xb(0x48); xb(0x0F); xb(0x44); xb(0xC1);
+        xb(0x48); xb(0xF7); xb(0xD8); xb(0x48); xb(0x83); xb(0xC0); xb(0x3F);                                          // neg rax ; add rax, 63
+    } else if (is_name(c, "rotl") || is_name(c, "rotr")) {
+        intr_args(n, 2, 2); load(RAX, RBP, iofs[0], 8, 0); load(RCX, RBP, iofs[1], 8, 0);
+        xb(0x48); xb(0xD3); if (is_name(c, "rotl")) { xb(0xC0); } else { xb(0xC8); }
+    } else if (is_name(c, "rep_movsb")) {               // rep_movsb(dst, src, n): forward copy of n bytes with `rep movsb`
+        intr_args(n, 3, 3); load(RDI, RBP, iofs[0], 8, 0); load(RSI, RBP, iofs[1], 8, 0); load(RCX, RBP, iofs[2], 8, 0);
+        xb(0xFC); xb(0xF3); xb(0xA4); res = ty_void;
+    } else if (is_name(c, "rep_stosb")) {               // rep_stosb(dst, byte, n)
+        intr_args(n, 3, 3); load(RDI, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0); load(RCX, RBP, iofs[2], 8, 0);
+        xb(0xFC); xb(0xF3); xb(0xAA); res = ty_void;
+    } else if (is_name(c, "insb") || is_name(c, "insw") || is_name(c, "insl")) {      // insb(port, buf, count)
+        intr_args(n, 3, 3); load(RDX, RBP, iofs[0], 8, 0); load(RDI, RBP, iofs[1], 8, 0); load(RCX, RBP, iofs[2], 8, 0);
+        xb(0xFC);
+        if (is_name(c, "insb")) { xb(0xF3); xb(0x6C); } else if (is_name(c, "insw")) { xb(0x66); xb(0xF3); xb(0x6D); } else { xb(0xF3); xb(0x6D); }
+        res = ty_void;
+    } else if (is_name(c, "outsb") || is_name(c, "outsw") || is_name(c, "outsl")) {
+        intr_args(n, 3, 3); load(RDX, RBP, iofs[0], 8, 0); load(RSI, RBP, iofs[1], 8, 0); load(RCX, RBP, iofs[2], 8, 0);
+        xb(0xFC);
+        if (is_name(c, "outsb")) { xb(0xF3); xb(0x6E); } else if (is_name(c, "outsw")) { xb(0x66); xb(0xF3); xb(0x6F); } else { xb(0xF3); xb(0x6F); }
+        res = ty_void;
+    } else if (is_name(c, "atomic_or") || is_name(c, "atomic_and") || is_name(c, "atomic_xor")) {    // returns the old value
+        intr_args(n, 2, 2); load(RCX, RBP, iofs[0], 8, 0); load(RSI, RBP, iofs[1], 8, 0);
+        xb(0x48); xb(0x8B); xb(0x01);                   // mov rax, [rcx]
+        xb(0x48); xb(0x89); xb(0xC2);                   // L: mov rdx, rax
+        xb(0x48); if (is_name(c, "atomic_or")) { xb(0x09); } else if (is_name(c, "atomic_and")) { xb(0x21); } else { xb(0x31); } xb(0xF2);
+        xb(0xF0); xb(0x48); xb(0x0F); xb(0xB1); xb(0x11);   // lock cmpxchg [rcx], rdx
+        xb(0x75); xb(0xF3);                             // jne L
+    } else if (is_name(c, "monitor")) { intr_args(n, 1, 1); load(RAX, RBP, iofs[0], 8, 0); mov_ri(RCX, 0); mov_ri(RDX, 0); xb(0x0F); xb(0x01); xb(0xC8); res = ty_void; }
+    else if (is_name(c, "mwait")) { intr_args(n, 0, 0); mov_ri(RAX, 0); mov_ri(RCX, 0); xb(0x0F); xb(0x01); xb(0xC9); res = ty_void; }
+    else if (is_name(c, "emit")) {                      // emit(0x0F, 0x05, ...): raw bytes, all constants
+        var a = n->b;
+        if (a == null) { nerr(n, "emit needs at least one byte"); }
+        while (a != null) {
+            let v = csr_num(a);
+            if (v < 0 || v > 255) { nerr(a, "emit takes byte values (0..255)"); }
+            xb(v);
+            a = a->next;
+        }
+        res = ty_void;
+    } else { return null; }
+    frame_cur = mark;
+    return res;
+}
+
 fn gen_intrinsic(n: *Node) -> *Type {
+    if (is_name(n->a, "__asm")) { return gen_asm(n); }
     if (isa != 0) { let rvr_t = gen_intrinsic_rv(n); if (rvr_t != null) { return rvr_t; } }
+    if (isa == 0) { let hw_t = gen_intrinsic_x86hw(n); if (hw_t != null) { return hw_t; } }
     let c = n->a;
     let mark = frame_cur;
     var res: *Type = ty_int;
@@ -1180,6 +1542,14 @@ fn gen_intrinsic(n: *Node) -> *Type {
         intr_args(n, 3, 3);
         load(RCX, RBP, iofs[0], 8, 0); load(RAX, RBP, iofs[1], 8, 0); load(RDX, RBP, iofs[2], 8, 0);
         xb(0xF0); xb(0x48); xb(0x0F); xb(0xB1); xb(0x11);
+    } else if (is_name(c, "exc_swap")) {
+        // exc_swap(v): installs v as the head of the try-handler chain and returns the old head (the async runtime keeps one chain per task)
+        intr_args(n, 1, 1);
+        load(RCX, RBP, iofs[0], 8, 0);
+        global_addr(exc_cells());
+        load(RDX, RAX, 0, 8, 0);
+        store(RAX, 0, RCX, 8);
+        mov_rr(RAX, RDX);
     } else if (is_name(c, "fnaddr")) {
         if (n->ival != 1 || n->b->kind != N_ID) { nerr(n, "fnaddr takes the name of a function"); }
         let f = map_get(syms, n->b->name) as *Sym;
@@ -1189,24 +1559,30 @@ fn gen_intrinsic(n: *Node) -> *Type {
         if (n_fa >= 16384) { die("too many fnaddr uses"); }
         fa_at[n_fa] = at; fa_sym[n_fa] = f as int; n_fa++;
     } else if (is_name(c, "callp")) {
-        let cnt = intr_args(n, 1, 7);
+        // callp(addr, a1, ... a16): arguments beyond the target ABI's registers are passed on the stack
+        let cnt = intr_args(n, 1, 17);
+        var nstack = cnt - 1 - nregs;
+        if (nstack < 0) { nstack = 0; }
+        let shadow = win64 != 0 ? 32 : 0;
+        var total = 8 * nstack + shadow;
+        if ((depth + nstack) % 2 != 0) { total = total + 8; }
+        if (total != 0) { alu_ri(ALU_SUB, RSP, total); }
+        for (j in 0..nstack) { load(RAX, RBP, iofs[1 + nregs + j], 8, 0); store(RSP, shadow + 8 * j, RAX, 8); }
         for (k in 1..cnt) { if (k - 1 < nregs) { load(argreg[k - 1], RBP, iofs[k], 8, 0); } }
         load(R11, RBP, iofs[0], 8, 0);
-        if (cnt > nregs + 1) { nerr(n, "callp takes at most the register arguments of the target ABI"); }
-        let extra = (depth % 2 != 0 ? 8 : 0) + (win64 != 0 ? 32 : 0);
-        if (extra != 0) { alu_ri(ALU_SUB, RSP, extra); }
         call_r11();
-        if (extra != 0) { alu_ri(ALU_ADD, RSP, extra); }
+        if (total != 0) { alu_ri(ALU_ADD, RSP, total); }
     } else { nerr(c, "undefined function"); }
     frame_cur = mark;
     return res;
 }
 
 fn is_intrinsic(name: *u8) -> bool {
-    return streq(name, "syscall") || streq(name, "inb") || streq(name, "inw") || streq(name, "inl") || streq(name, "outb") ||
+    if (isa == 0 && x86hw_is(name)) { return true; }
+    return streq(name, "__asm") || streq(name, "syscall") || streq(name, "inb") || streq(name, "inw") || streq(name, "inl") || streq(name, "outb") ||
            streq(name, "outw") || streq(name, "outl") || streq(name, "cli") || streq(name, "sti") || streq(name, "hlt") ||
            streq(name, "pause") || streq(name, "int3") || streq(name, "ud2") || streq(name, "mfence") || streq(name, "rdtsc") ||
-           streq(name, "atomic_xchg") || streq(name, "atomic_add") || streq(name, "atomic_cas") || streq(name, "fnaddr") ||
+           streq(name, "atomic_xchg") || streq(name, "atomic_add") || streq(name, "atomic_cas") || streq(name, "fnaddr") || streq(name, "exc_swap") ||
            streq(name, "callp") || streq(name, "fsqrt") || streq(name, "fabs") ||
            (isa != 0 && (streq(name, "wfi") || streq(name, "nop") || streq(name, "ecall") || streq(name, "ebreak") || streq(name, "fence") ||
                          streq(name, "fence_i") || streq(name, "icache_sync") || streq(name, "sysreg_read") || streq(name, "sysreg_write") || streq(name, "isb") || streq(name, "wfe") || streq(name, "csr_read") || streq(name, "csr_write") || streq(name, "csr_set") ||
@@ -1373,6 +1749,7 @@ fn place_type(a: *Node) -> *Type {
         let g = map_get(syms, a->name) as *Sym;
         if (g != null && g->kind == S_GLOBAL) { return g->ty; }
     } else if (a->kind == N_FIELD) {
+        if (a->op == 0 && a->a->kind == N_ID && local_find(a->a->name) == null && map_get(syms, a->a->name) == null && const_find(qualified(a->a->name, a->name)) != null) { return ty_int; }      // enum member / namespaced constant
         var bt = place_type(a->a);
         if (bt->kind == T_PTR) { bt = bt->base; }
         if (bt->kind == T_STRUCT) {
@@ -1625,6 +2002,33 @@ fn gen_magic(n: *Node) -> *Type {
 
 fn gen_map_find(name: *u8) -> *u8 { return map_get(gen_map, name); }
 
+/// dyn Shape(&value): dyn_make_Shape(value as *u8, Type__Shape__vtable())
+fn gen_dyn(n: *Node) -> *Type {
+    let iface = n->a->name + 6;
+    let arg = n->b;
+    if (arg == null || arg->next != null) { nerr(n, "dyn Interface(&value) takes one argument"); }
+    let at = expr_type(arg);
+    if (at->kind != T_PTR || at->base->kind != T_STRUCT) { nerr(n, name_msg("dyn ", iface, "(..) needs a pointer to a struct: dyn Interface(&value)")); }
+    let sname = at->base->sd->name;
+    let vtname = intern(cat3(sname, "__", cat2(iface, "__vtable")));
+    if (map_get(syms, vtname) == null) { nerr(n, name_msg("the type ", sname, cat3(" does not implement the interface ", iface, " (write: impl Interface for Type { .. })"))); }
+    let cast = node_at(N_CAST, n);
+    cast->a = arg;
+    cast->ty = ptr_to(ty_u8);
+    let vt = node_at(N_CALL, n);
+    let vid = node_at(N_ID, n);
+    vid->name = vtname;
+    vt->a = vid;
+    vt->ival = 0;
+    cast->next = vt;
+    let mk = node_at(N_ID, n);
+    mk->name = intern(cat2("dyn_make_", iface));
+    n->a = mk;
+    n->b = cast;
+    n->ival = 2;
+    return gen_call(n);
+}
+
 fn gen_call(n: *Node) -> *Type {
     let c = n->a;
     if (c->kind == N_FIELD || c->kind == N_ID || c->kind == N_INDEX || c->kind == N_CALL || c->kind == N_UNARY) {
@@ -1648,6 +2052,7 @@ fn gen_call(n: *Node) -> *Type {
     }
     if (c->kind == N_FIELD) { return gen_method_call(n); }
     if (c->kind != N_ID) { nerr(n, "this expression cannot be called"); }
+    if (starts_with(c->name, "__dyn_") && map_get(syms, c->name) == null) { return gen_dyn(n); }
     var f = map_get(syms, c->name) as *Sym;
     if (f == null && local_find(c->name) == null && is_intrinsic(c->name)) { return gen_intrinsic(n); }
     if (f == null && local_find(c->name) == null && is_magic(c->name) && gen_map_find(c->name) == null) { return gen_magic(n); }
@@ -1722,6 +2127,15 @@ fn generic_instance(n: *Node) -> *Sym {
     let mangled = intern(mb->p);
     let have = map_get(syms, mangled) as *Sym;
     if (have != null) { return have; }
+    for (i in 0..gf->nt) {                                   // type parameter constraints: fn f<T: Shape>
+        if (gf->cons[i] != 0) {
+            let bt = binds[i] as *Type;
+            let want = gf->cons[i] as *u8;
+            if (bt->kind != T_STRUCT || map_get(syms, intern(cat3(bt->sd->name, "__", cat2(want, "__vtable")))) == null) {
+                nerr(n, name_msg("the type ", type_str(bt), cat3(" does not implement the interface ", want, cat3(" (required by ", gf->name, ")"))));
+            }
+        }
+    }
     let node = instantiate_generic(gf, binds, mangled);
     return register_fn(node);
 }
@@ -1897,11 +2311,11 @@ fn gen_call_sym(n: *Node, f: *Sym) -> *Type {
             let at = call_rel();
             ext_register(f);
             add_reloc(SEC_TEXT, at, REL_EXT_CALL, 0, 0, f, -4);
-        } else if (out_kind == OUT_SO || out_kind == OUT_PEEXE || out_kind == OUT_PEDLL || out_kind == OUT_MACHO || out_kind == OUT_DYLIB) {
+        } else if (out_kind == OUT_SO || (out_kind == OUT_EXE && isa == 0) || out_kind == OUT_PEEXE || out_kind == OUT_PEDLL || out_kind == OUT_MACHO || out_kind == OUT_DYLIB) {
             let at = call_mem_rip();
             ext_register(f);
             add_reloc(SEC_TEXT, at, REL_EXT_GOT, 0, 0, f, -4);
-        } else { nerr(n, "imports (extern fn) need an object, shared-library or Windows output"); }
+        } else { nerr(n, "imports (extern fn) need an x86-64 Linux, Windows or macOS program, an object or a shared library"); }
     } else if (f->sec == 77) {
         load(R11, RBP, f->off, 8, 0);
         call_r11();
@@ -2040,9 +2454,11 @@ fn gen_block(b: *Node) {
     let mark_loc = loc_n;
     let mark_frame = frame_cur;
     let mark_def = ndef;
+    let dbg_prev = dbg_block_enter();
     var s = b->a;
     while (s != null) { gen_stmt(s); s = s->next; }
     if (ndef > mark_def) { run_defers(mark_def); ndef = mark_def; }
+    dbg_block_exit(dbg_prev);
     check_unused(mark_loc);
     loc_n = mark_loc;
     frame_cur = mark_frame;
@@ -2326,6 +2742,7 @@ fn gen_forin_coll(n: *Node) {
 fn gen_stmt(n: *Node) {
     let k = n->kind;
     if (k == N_BLOCK) { gen_block(n); return; }
+    if (dbg_on != 0) { dbg_line(n); }
     if (k == N_EXPR) {
         let e = n->a;
         if (e->kind == N_INCDEC) { gen_incdec(e, 1); return; }
@@ -2506,11 +2923,222 @@ fn gen_stmt(n: *Node) {
         ndef++;
         return;
     }
-    nerr(n, "unsupported statement");
+    { let kb = buf_new(); put_str(kb, "unsupported statement (node kind "); put_int_dec(kb, k); put_str(kb, ")"); put8(kb, 0); nerr(n, kb->p); }
 }
 
 /// match (x) { 1 => a, 2 | 3 => { ... }, _ => b }  as a statement (want = 0) or an expression (want = 1)
+/// enum members (by value) that a match over an enum does not mention; "" when it does not match on one enum
+fn match_enum_missing(n: *Node) -> *u8 {
+    var ename: *u8 = null;
+    var seen: int[512];
+    var ns = 0;
+    var arm = n->b;
+    while (arm != null) {
+        if (arm->a == null || arm->c != null) { if (arm->a == null) { return null; } arm = arm->next; continue; }      // `_`
+        var pt = arm->a;
+        while (pt != null) {
+            if (pt->kind == N_ID && const_find(pt->name) == null) { return null; }               // a binding catches everything
+            if (pt->kind == N_PAT && pt->op == PAT_WILD) { return null; }
+            if (pt->kind != N_FIELD || pt->a->kind != N_ID) { return null; }
+            if (ename == null) { ename = pt->a->name; } else if (!streq(ename, pt->a->name)) { return null; }
+            if (ns < 512) { seen[ns] = const_expr(pt, "a match pattern must be a constant"); ns++; }
+            pt = pt->next;
+        }
+        arm = arm->next;
+    }
+    if (ename == null) { return null; }
+    var miss: *u8 = "";
+    var any = false;
+    for (i in 0..en_n) {
+        if (!streq(en_enum[i] as *u8, ename)) { continue; }
+        var found = false;
+        for (k in 0..ns) { if (seen[k] == en_val[i]) { found = true; } }
+        if (!found) { miss = cat3(miss, any ? ", " : "", cat3(ename, ".", en_mem[i] as *u8)); any = true; }
+    }
+    return miss;
+}
+
+fn match_exhaustive_check(n: *Node, want: int) {
+    let miss = match_enum_missing(n);
+    if (miss == null || miss[0] == 0) { return; }
+    let msg = cat3("this match does not cover ", miss, "; add the missing arms or a `_` arm");
+    if (want != 0) { nerr(n, msg); }
+    warn_at(n->file, n->line, n->col, msg, "-Wmatch");
+}
+
+var pat_src_type: *Type;
+fn pat_irrefutable(p: *Node) -> bool {
+    if (p == null) { return true; }
+    if (p->kind == N_PAT) { return p->op == PAT_WILD; }
+    return p->kind == N_ID && const_find(p->name) == null;
+}
+fn pat_field(t: *Type, name: *u8, at: *Node) -> *Field {
+    if (t->kind != T_STRUCT || t->sd == null) { nerr(at, "this pattern needs a struct value"); }
+    var f = t->sd->fields;
+    while (f != null) { if (streq(f->name, name)) { return f; } f = f->next; }
+    nerr(at, name_msg("the struct has no field '", name, "'"));
+    return null;
+}
+
+/// tests the value at [rbp + disp] (type t) against pattern p: falls through on a match, jumps to lfail otherwise; bind != 0 lets it declare variables
+fn gen_pat(p: *Node, disp: int, t: *Type, lfail: int, bind: int) {
+    if (p->kind == N_PAT) {
+        if (p->op == PAT_WILD) { return; }
+        if (p->op == PAT_RANGE) {
+            if (!is_intlike(t)) { nerr(p, "a range pattern needs an integer or character"); }
+            let uns = is_u64(t);
+            if (p->a != null) {
+                let v = const_expr(p->a, "a range bound must be a constant");
+                load(RAX, RBP, disp, t->size, t->sgn);
+                alu_ri_big(ALU_CMP, RAX, v);
+                jcc(uns ? CC_B : CC_L, lfail);
+            }
+            if (p->b != null) {
+                let v = const_expr(p->b, "a range bound must be a constant");
+                load(RAX, RBP, disp, t->size, t->sgn);
+                alu_ri_big(ALU_CMP, RAX, v);
+                if (p->ival != 0) { jcc(uns ? CC_A : CC_G, lfail); } else { jcc(uns ? CC_AE : CC_GE, lfail); }
+            }
+            return;
+        }
+        if (p->op == PAT_CTOR && p->flag == 0) {                                  // Ok(p) / Err(p) on a Result
+            let okf = pat_field(t, intern("ok"), p);
+            let vf = pat_field(t, intern("value"), p);
+            let ef = pat_field(t, intern("error"), p);
+            let isok = streq(p->name, "Ok");
+            load(RAX, RBP, disp + okf->off, 1, 0);
+            alu_ri(ALU_CMP, RAX, 0);
+            jcc(isok ? CC_E : CC_NE, lfail);
+            let f = isok ? vf : ef;
+            gen_pat(p->c, disp + f->off, f->ty, lfail, bind);
+            return;
+        }
+        if (p->op == PAT_CTOR) {                                                  // Name { field: pattern, ... }
+            if (t->kind != T_STRUCT || t->sd == null || !streq(t->sd->name, p->name)) { nerr(p, name_msg("this value is not a ", p->name, "")); }
+            var f = p->c;
+            while (f != null) {
+                let fd = pat_field(t, f->name, f);
+                gen_pat(f->a, disp + fd->off, fd->ty, lfail, bind);
+                f = f->next;
+            }
+            return;
+        }
+        nerr(p, "unsupported pattern");
+    }
+    if (p->kind == N_ID && const_find(p->name) == null) {                         // a name: binds the value
+        if (bind == 0) { nerr(p, "a pattern with `|` alternatives cannot bind variables"); }
+        if (t->kind == T_STRUCT) {
+            lea(RAX, RBP, disp);
+            let so = alloc_slot(t->size, t->align);
+            copy_struct_rax_to_slot(t, so);
+            local_add(p->name, t, so, p);
+        } else {
+            if (t->kind == T_FLT) { nerr(p, "a floating-point value cannot be matched"); }
+            load(RAX, RBP, disp, t->size, t->sgn);
+            let off = alloc_slot(t->size, t->align);
+            store(RBP, off, RAX, st_size(t));
+            local_add(p->name, t, off, p);
+        }
+        return;
+    }
+    if (!is_intlike(t) && t->kind != T_PTR) { nerr(p, "this pattern cannot be compared with the matched value"); }
+    let v = const_expr(p, "a match pattern must be a constant");
+    load(RAX, RBP, disp, t->size, t->sgn);
+    alu_ri_big(ALU_CMP, RAX, v);
+    jcc(CC_NE, lfail);
+}
+
+/// match with ranges, guards, bindings and destructuring: the arms are tried in order
+fn gen_match_pat(n: *Node, want: int) -> *Type {
+    let mark_frame = frame_cur;
+    var t = gen_expr(n->a);
+    var base = 0;
+    if (t->kind == T_STRUCT) {
+        base = alloc_slot(t->size, t->align);
+        copy_struct_rax_to_slot(t, base);
+    } else {
+        if (!(is_intlike(t) || t->kind == T_PTR)) { nerr(n->a, "match needs an integer, character, enum, pointer or struct"); }
+        base = alloc_slot(8, 8);
+        store(RBP, base, RAX, 8);
+    }
+    let lend = label_new();
+    var rt: *Type = ty_void;
+    var catch_all = false;
+    var ok_all = false;
+    var err_all = false;
+    var arm = n->b;
+    while (arm != null) {
+        let mark_loc = loc_n;
+        let mark_f = frame_cur;
+        let lnext = label_new();
+        var na = 0;
+        var pt = arm->a;
+        while (pt != null) { na++; pt = pt->next; }
+        if (arm->a == null) { if (arm->c == null) { catch_all = true; } }
+        else if (na == 1) {
+            gen_pat(arm->a, base, t, lnext, 1);
+            if (arm->c == null) {
+                if (pat_irrefutable(arm->a)) { catch_all = true; }
+                else if (arm->a->kind == N_PAT && arm->a->op == PAT_CTOR && arm->a->flag != 0) {
+                    var all = true; var f = arm->a->c;
+                    while (f != null) { if (!pat_irrefutable(f->a)) { all = false; } f = f->next; }
+                    if (all) { catch_all = true; }
+                }
+                else if (arm->a->kind == N_PAT && arm->a->op == PAT_CTOR && arm->a->flag == 0 && pat_irrefutable(arm->a->c)) {
+                    if (streq(arm->a->name, "Ok")) { ok_all = true; } else { err_all = true; }
+                }
+            }
+        } else {
+            let lbody = label_new();
+            pt = arm->a;
+            while (pt->next != null) {
+                let lf = label_new();
+                gen_pat(pt, base, t, lf, 0);
+                jmp(lbody);
+                label_bind(lf);
+                pt = pt->next;
+            }
+            gen_pat(pt, base, t, lnext, 0);
+            label_bind(lbody);
+        }
+        if (arm->c != null) { gen_jump_false(arm->c, lnext); }
+        if (arm->flag == 1) {
+            if (want != 0) { nerr(arm, "a block arm cannot produce a value; use an expression"); }
+            gen_block(arm->b);
+        } else if (want != 0) {
+            let at = gen_val(arm->b);
+            if (rt->kind == T_VOID) { rt = at; }
+        } else {
+            gen_expr(arm->b);
+        }
+        jmp(lend);
+        label_bind(lnext);
+        loc_n = mark_loc;
+        frame_cur = mark_f;
+        arm = arm->next;
+    }
+    if (!catch_all) {
+        if (t->kind == T_STRUCT && t->sd != null && pat_field_exists(t, "ok") && pat_field_exists(t, "value") && pat_field_exists(t, "error")) {
+            if (!(ok_all && err_all)) {
+                nerr(n, cat3("this match on a Result does not cover ", ok_all ? "Err(..)" : (err_all ? "Ok(..)" : "Ok(..) and Err(..)"), "; add the arms or a `_` arm"));
+            }
+        } else if (t->kind == T_STRUCT) { nerr(n, "a match on a struct needs an arm that always matches (`_`, a name, or a pattern whose fields are all names)"); }
+        if (want != 0) { nerr(n, "a match used as a value needs a `_` arm (or a name that matches everything)"); }
+        match_exhaustive_check(n, 0);
+    }
+    label_bind(lend);
+    frame_cur = mark_frame;
+    return rt;
+}
+fn pat_field_exists(t: *Type, name: *u8) -> bool {
+    var f = t->sd->fields;
+    while (f != null) { if (streq(f->name, name)) { return true; } f = f->next; }
+    return false;
+}
+
 fn gen_match(n: *Node, want: int) -> *Type {
+    if (n->flag != 0) { return gen_match_pat(n, want); }
+    if (want == 0) { match_exhaustive_check(n, 0); }
     let mark_frame = frame_cur;
     let t = gen_val(n->a);
     if (!is_intlike(t)) { nerr(n->a, "match needs an integer, character or enum"); }
@@ -2540,8 +3168,12 @@ fn gen_match(n: *Node, want: int) -> *Type {
     }
     if (deflab >= 0) { jmp(deflab); }
     else {
-        if (want != 0) { nerr(n, "a match used as a value needs a `_` arm"); }
-        jmp(lend);
+        if (want != 0) {
+            let miss = match_enum_missing(n);
+            if (miss == null) { nerr(n, "a match used as a value needs a `_` arm"); }
+            if (miss[0] != 0) { nerr(n, cat3("this match does not cover ", miss, "; add the missing arms or a `_` arm")); }
+            jmp(labels[na - 1]);                                   // every enum member is covered: the last arm takes what no test caught
+        } else { jmp(lend); }
     }
     var rt: *Type = ty_void;
     arm = n->b;
@@ -2697,6 +3329,31 @@ fn gen_switch(n: *Node) {
 }
 
 // ------------------------------------------------------------------ functions and globals
+// ------------------------------------------------------------------ x86-64 interrupt handlers (kcs 2.8)
+// A function named isr_* is an interrupt handler: every general-purpose register is saved, the handler gets a pointer to the CPU's
+// interrupt frame (rip, cs, rflags, rsp, ss) in its first parameter, and it returns with iretq.  isr_err_* is for exceptions that push
+// an error code (#DF #TS #NP #SS #GP #PF #AC): the code arrives as the second parameter and is removed before iretq.
+// SSE state is not saved: do not use floating point in a handler.
+fn x86_isr_enter(err: bool) {
+    push_r(RAX); push_r(RCX); push_r(RDX); push_r(RBX); push_r(RSI); push_r(RDI);
+    push_r(R8); push_r(R9); push_r(R10); push_r(R11); push_r(R12); push_r(R13); push_r(R14); push_r(R15);
+    xb(0xFC);                                               // cld
+    if (err) {
+        push_r(RAX);                                        // keeps the stack 16-byte aligned like a normal call
+        xb(0x48); xb(0x8D); xb(0xBC); xb(0x24); xd(128);    // lea rdi, [rsp + 128]   -> the frame
+        xb(0x48); xb(0x8B); xb(0xB4); xb(0x24); xd(120);    // mov rsi, [rsp + 120]   -> the error code
+    } else {
+        xb(0x48); xb(0x8D); xb(0xBC); xb(0x24); xd(112);    // lea rdi, [rsp + 112]
+    }
+}
+fn x86_isr_leave(err: bool) {
+    if (err) { xb(0x48); xb(0x83); xb(0xC4); xb(0x08); }    // add rsp, 8 (the alignment slot)
+    pop_r(R15); pop_r(R14); pop_r(R13); pop_r(R12); pop_r(R11); pop_r(R10); pop_r(R9); pop_r(R8);
+    pop_r(RDI); pop_r(RSI); pop_r(RBX); pop_r(RDX); pop_r(RCX); pop_r(RAX);
+    if (err) { xb(0x48); xb(0x83); xb(0xC4); xb(0x08); }    // add rsp, 8 (the error code)
+    xb(0x48); xb(0xCF);                                     // iretq
+}
+
 fn gen_function_stock(f: *Node) {
     let s = f->sym;
     if (isa == 0) { while (tx->len % 16 != 0) { xb(0xCC); } }
@@ -2704,11 +3361,15 @@ fn gen_function_stock(f: *Node) {
     s->defined = 1;
     cur_fn = f;
     cur_ret = f->ty;
+    if (dbg_on != 0) { dbg_begin_fn(s); }
     frame_cur = 0; frame_max = 0; depth = 0; loc_n = 0; loop_n = 0; ndef = 0; ntry = 0; n_lbl = 0; pending_label = null;
     ret_label = label_new();
     var patch_at = 0;
     let isr = isa != 0 && (starts_with(f->name, "isr_") || streq(f->name, "trap_handler"));
     if (isr) { np_isr_save(); }
+    let isr86 = isa == 0 && win64 == 0 && starts_with(f->name, "isr_");
+    let isr86e = isr86 && starts_with(f->name, "isr_err_");
+    if (isr86) { x86_isr_enter(isr86e); }
     if (isa != 0) {
         patch_at = np_prologue();
     } else {
@@ -2801,9 +3462,10 @@ fn gen_function_stock(f: *Node) {
     }
     if (win64 != 0) { load(RSI, RBP, -16, 8, 0); load(RDI, RBP, -8, 8, 0); }
     leave_();
-    if (isr) { np_isr_restore(); } else { ret_(); }
+    if (isr) { np_isr_restore(); } else if (isr86) { x86_isr_leave(isr86e); } else { ret_(); }
     patch_frame(patch_at, align_up(frame_max, 16));
     labels_resolve();
+    if (dbg_on != 0) { dbg_end_fn(); }
 }
 
 fn write_scalar(buf: *Buf, off: int, size: int, v: int) {
@@ -2908,10 +3570,12 @@ fn register_pass(weak: int) {
             let sz = tsize(t, n);
             let s = alloc(sizeof(Sym)) as *Sym;
             s->kind = S_GLOBAL; s->name = n->name; s->ty = t; s->is_static = n->flag;
-            if (n->a == null) { s->sec = SEC_BSS; s->off = bss_alloc(sz, t->align); }
+            var galign = t->align;
+            if (n->al > galign) { galign = n->al; }                  // @align(N)
+            if (n->a == null) { s->sec = SEC_BSS; s->off = bss_alloc(sz, galign); }
             else {
                 s->sec = SEC_DATA;
-                s->off = data_alloc(sz, t->align);
+                s->off = data_alloc(sz, galign);
                 map_put(syms, n->name, s as *u8);
                 init_data(t, s->off, n->a);
             }
@@ -2936,6 +3600,7 @@ var gc_names: *Buf;
 
 /// is this function generated while the reachable closure is built?  (main, whatever was used by generated code, and everything when not pruning)
 fn gc_live(n: *Node) -> bool {
+    if (n->keep != 0) { return true; }                                           // @used
     if (n->weak != 0) { return n->sym != null && n->sym->used != 0; }          // a built-in or an instance: only when used (as always)
     if (gc_funcs == 0) { return true; }
     if (n->sym == null || streq(n->name, "main")) { return true; }
@@ -3019,7 +3684,7 @@ fn emit_start() -> int {
     let c = call_rel();
     call_at[n_calls] = c; call_sym[n_calls] = m as int; n_calls++;
     xb(0x89); xb(0xC7);                                           // mov edi, eax
-    xb(0xB8); xd(out_kind == OUT_MACHO ? 0x2000001 : 60);         // mov eax, exit
+    xb(0xB8); xd(out_kind == OUT_MACHO ? 0x2000001 : 231);         // mov eax, exit
     xb(0x0F); xb(0x05);                                           // syscall
     xb(0x0F); xb(0x0B);                                           // ud2
     return at0;

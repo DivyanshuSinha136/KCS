@@ -379,3 +379,98 @@ fn paths_cmd() -> int {
     put_out("\nKCS_HOME moves the package store; KCS_LIB sets the standard library directory.\n");
     return 0;
 }
+
+// ------------------------------------------------------------------ semver ranges (dependency requirements)
+// "1.2.3" (exact), "^1.2.3", "~1.2", ">=1.2, <2", "1.x", "1.2.*", "*".  A pre-release ("1.3.0-beta") only matches when the requirement names one.
+
+/// splits "1.2.3-beta+x" into out[0..3] (a missing part counts 0) and returns how many numeric parts were given; out[3] = 1 for a pre-release
+fn semver_parts(s: *u8, out: *int) -> int {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    var i = 0;
+    var n = 0;
+    while (n < 3 && is_digit_c(s[i])) {
+        var x = 0;
+        while (is_digit_c(s[i])) { x = x * 10 + (s[i] - '0'); i++; }
+        out[n] = x; n++;
+        if (s[i] == '.' && is_digit_c(s[i + 1])) { i++; } else { break; }
+    }
+    if (s[i] == '-') { out[3] = 1; }
+    return n;
+}
+
+fn semver_cmp3(a: *int, b: *int) -> int {
+    for (k in 0..3) { if (a[k] != b[k]) { return a[k] < b[k] ? -1 : 1; } }
+    return 0;
+}
+
+/// does one comparator ("^1.2", "~1", ">=1.0.0", "1.x", "1.2.3") accept version v?
+fn semver_one(v: *u8, c: *u8) -> bool {
+    if (c[0] == 0 || streq(c, "*") || streq(c, "latest")) { return true; }
+    var vp: int[4];
+    semver_parts(v, &vp[0]);
+    var op = 0;                                    // 1 ^, 2 ~, 3 >=, 4 >, 5 <=, 6 <, 7 =
+    var i = 0;
+    if (c[0] == '^') { op = 1; i = 1; }
+    else if (c[0] == '~') { op = 2; i = 1; }
+    else if (c[0] == '>' && c[1] == '=') { op = 3; i = 2; }
+    else if (c[0] == '>') { op = 4; i = 1; }
+    else if (c[0] == '<' && c[1] == '=') { op = 5; i = 2; }
+    else if (c[0] == '<') { op = 6; i = 1; }
+    else if (c[0] == '=') { op = 7; i = 1; }
+    while (c[i] == ' ') { i++; }
+    let r = c + i;
+    var rp: int[4];
+    let np = semver_parts(r, &rp[0]);
+    var wild = false;                              // "1.x", "1.2.*"
+    for (k in 0..slen(r)) { if (r[k] == 'x' || r[k] == 'X' || r[k] == '*') { wild = true; } }
+    if (vp[3] != 0 && rp[3] == 0) { return false; }                // a pre-release only satisfies a requirement that names one
+    if (op == 0 && !wild) { return streq(v, r) || (np == 3 && ver_cmp(v, r) == 0); }          // exact
+    if (op == 0 || op == 7) {                                       // wildcard: the given leading parts must match
+        for (k in 0..np) { if (vp[k] != rp[k]) { return false; } }
+        return true;
+    }
+    if (op == 3) { return semver_cmp3(&vp[0], &rp[0]) >= 0; }
+    if (op == 4) { return semver_cmp3(&vp[0], &rp[0]) > 0; }
+    if (op == 5) { return semver_cmp3(&vp[0], &rp[0]) <= 0; }
+    if (op == 6) { return semver_cmp3(&vp[0], &rp[0]) < 0; }
+    // ^ and ~: from the requirement up to (not including) the next "breaking" version
+    if (semver_cmp3(&vp[0], &rp[0]) < 0) { return false; }
+    var hi: int[4];
+    hi[0] = rp[0]; hi[1] = rp[1]; hi[2] = rp[2]; hi[3] = 0;
+    if (op == 2) {
+        if (np <= 1) { hi[0]++; hi[1] = 0; hi[2] = 0; } else { hi[1]++; hi[2] = 0; }
+    } else if (rp[0] > 0 || np <= 1) { hi[0]++; hi[1] = 0; hi[2] = 0; }
+    else if (rp[1] > 0 || np <= 2) { hi[1]++; hi[2] = 0; }
+    else { hi[2]++; }
+    return semver_cmp3(&vp[0], &hi[0]) < 0;
+}
+
+/// a requirement: comparators separated by ',' (all must accept the version)
+fn semver_match(v: *u8, req: *u8) -> bool {
+    var a = 0;
+    var i = 0;
+    while (true) {
+        if (req[i] == ',' || req[i] == 0) {
+            var s = a;
+            var e = i;
+            while (s < e && req[s] == ' ') { s++; }
+            while (e > s && req[e - 1] == ' ') { e--; }
+            if (!semver_one(v, sub_str(req, s, e))) { return false; }
+            if (req[i] == 0) { break; }
+            a = i + 1;
+        }
+        i++;
+    }
+    return true;
+}
+
+/// is the requirement a range (anything but an exact version)?
+fn semver_is_range(req: *u8) -> bool {
+    var i = 0;
+    while (req[i] != 0) {
+        let c = req[i];
+        if (c == '^' || c == '~' || c == '>' || c == '<' || c == '=' || c == ',' || c == '*' || c == 'x' || c == 'X' || c == ' ') { return true; }
+        i++;
+    }
+    return false;
+}

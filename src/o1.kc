@@ -56,6 +56,7 @@ fn o1_function(f: *Node) -> bool {
     o1_reset_state();
     var ok = false;
     try {
+        if (f->vol != 0) { o1_bail("volatile access or inline asm"); }
         var pp = f->a;
         while (pp != null) { if (pp->flag == 2) { o1_bail("...rest parameter"); } pp = pp->next; }
         o1_has_try = 0;
@@ -79,11 +80,13 @@ fn o1_function(f: *Node) -> bool {
 }
 
 fn gen_function(f: *Node) {
-    if (opt_o1 == 0 || opt_on == 0 || isa != 0) { gen_function_stock(f); return; }
+    if (opt_o1 == 0 || opt_on == 0 || isa != 0 || starts_with(f->name, "isr_")) { gen_function_stock(f); return; }
     // 1. the stock generator type-checks the function and reports its warnings; its code is discarded
     let sv_len = tx->len; let sv_fix = n_fixups; let sv_lab = n_labels; let sv_bind = last_bind;
     let sv_rel = m_relocs->len; let sv_calls = n_calls; let sv_fa = n_fa;
+    dbg_save();
     gen_function_stock(f);
+    dbg_restore();
     tx->len = sv_len; n_fixups = sv_fix; n_labels = sv_lab; last_bind = sv_bind;
     m_relocs->len = sv_rel; n_calls = sv_calls; n_fa = sv_fa;
     // 2. regenerate through the IR; keep the stock code when the function is outside the -O1 subset
@@ -94,6 +97,7 @@ fn gen_function(f: *Node) {
     if (try_it && o1_function(f)) { o1_done++; return; }
     tx->len = sv_len; n_fixups = sv_fix; n_labels = sv_lab; last_bind = sv_bind;
     m_relocs->len = sv_rel; n_calls = sv_calls; n_fa = sv_fa;
+    dbg_restore();
     let sv_nowarn = diag_nowarn;
     diag_nowarn = 1;
     gen_function_stock(f);

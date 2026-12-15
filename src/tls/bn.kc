@@ -50,12 +50,12 @@ static fn bn_bits(a: *int, n: int) -> int {
 }
 
 static fn mont_new(mbytes: *u8, len: int) -> *Mont {
-    let c = talloc(sizeof(Mont)) as *Mont;
+    let c = kzalloc(sizeof(Mont)) as *Mont;
     var first = 0;
     while (first < len && mbytes[first] == 0) { first++; }
     let n = (len - first + 3) / 4;
     c->n = n;
-    c->m = talloc(n * 8 * 3 + 8) as *int;
+    c->m = kzalloc(n * 8 * 3 + 8) as *int;
     c->rr = c->m + n; c->one = c->m + 2 * n;
     bn_from_bytes(c->m, n, mbytes + first, len - first);
     // n0 = -m^-1 mod 2^32 (Newton iteration; m must be odd)

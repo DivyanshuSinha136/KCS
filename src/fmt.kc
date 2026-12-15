@@ -1,0 +1,203 @@
+// fmt.kc -- `kcs fmt` (formatter) and `kcs lint` (style checks).  Both work on the text, so they also run on files that do not compile yet.
+//
+//   kcs fmt [files or dirs]        rewrite the files in place          --check   change nothing, list the files that would change (exit 1)
+//                                  --stdout   print the result instead of writing
+//   kcs lint [files or dirs]       style findings (L001..L007), exit 1 when there are any;  --max-line=N (default 120)
+//
+// The formatter changes only whitespace outside strings and comments: 4-space indentation from the nesting of { } ( ) [ ],
+// continuation lines one level deeper, no trailing whitespace, no tabs in indentation, at most one blank line in a row,
+// one newline at the end.  Block comments, raw text and preprocessor lines keep their content.  Running it twice changes nothing.
+// Author: Divyanshu Sinha (MIT License)
+
+/// the nesting change of one line, ignoring strings, character literals and comments; in_block carries /* */ across lines
+/// out[0] = net change, out[1] = number of leading closers (for dedenting the line itself), out[2] = 1 when the line ends inside an open paren/bracket
+fn fmt_scan(s: *u8, n: int, in_block: *int, out: *int) {
+    var i = 0;
+    var net = 0;
+    var lead = 0;
+    var seen = false;                         // a non-closer token has been seen
+    var paren = 0;
+    out[0] = 0; out[1] = 0; out[2] = 0;
+    while (i < n) {
+        let c = s[i];
+        if (in_block[0] != 0) {
+            if (c == '*' && i + 1 < n && s[i + 1] == '/') { in_block[0] = 0; i += 2; } else { i++; }
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') { break; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') { in_block[0] = 1; i += 2; seen = true; continue; }
+        if (c == '"') {
+            seen = true; i++;
+            while (i < n && s[i] != '"') { if (s[i] == '\\') { i++; } i++; }
+            i++; continue;
+        }
+        if (c == '\'') {
+            seen = true; i++;
+            while (i < n && s[i] != '\'') { if (s[i] == '\\') { i++; } i++; }
+            i++; continue;
+        }
+        if (c == '{' || c == '(' || c == '[') { net++; seen = true; if (c != '{') { paren++; } }
+        else if (c == '}' || c == ')' || c == ']') {
+            net--;
+            if (!seen) { lead++; }
+            if (c != '}') { paren--; }
+        }
+        else if (c != ' ' && c != '\t') { seen = true; }
+        i++;
+    }
+    out[0] = net; out[1] = lead; out[2] = paren > 0 ? 1 : 0;
+}
+
+fn fmt_text(src: *u8, len: int) -> *Buf {
+    let o = buf_new();
+    var depth = 0;
+    var in_block = 0;
+    var blank = 0;
+    var cont = 0;                              // inside an open ( or [ from an earlier line: continuation lines get one extra level
+    var started = false;
+    var i = 0;
+    var sc: int[3];
+    while (i <= len) {
+        var j = i;
+        while (j < len && src[j] != '\n') { j++; }
+        var a = i;
+        var e = j;
+        if (e > a && src[e - 1] == '\r') { e--; }
+        while (e > a && (src[e - 1] == ' ' || src[e - 1] == '\t')) { e--; }
+        let was_block = in_block != 0;
+        while (a < e && (src[a] == ' ' || src[a] == '\t')) { a++; }
+        if (i == len && j == len) { break; }                       // the empty tail after the final newline
+        if (a >= e) {                                              // blank line
+            if (!was_block) { blank++; if (blank == 1 && started) { put8(o, '\n'); } }
+            else { put8(o, '\n'); }
+            i = j + 1; continue;
+        }
+        blank = 0;
+        started = true;
+        if (was_block) {                                           // inside /* */: keep the line as it is (minus trailing blanks)
+            var raw = i; while (raw < e && false) { raw++; }
+            put_bytes(o, src + i, e - i); put8(o, '\n');
+            fmt_scan(src + a, e - a, &in_block, &sc[0]);
+            depth += sc[0];
+            i = j + 1; continue;
+        }
+        fmt_scan(src + a, e - a, &in_block, &sc[0]);
+        var lvl = depth - sc[1];
+        if (lvl < 0) { lvl = 0; }
+        if (src[a] == '#') { lvl = 0; }                            // preprocessor lines start at the margin
+        for (k in 0..lvl * 4) { put8(o, ' '); }
+        put_bytes(o, src + a, e - a);
+        put8(o, '\n');
+        depth += sc[0];
+        if (depth < 0) { depth = 0; }
+        if (sc[2] != 0) { cont = 1; } else { cont = 0; }
+        i = j + 1;
+    }
+    while (o->len > 0 && o->p[o->len - 1] == '\n' && o->len > 1 && o->p[o->len - 2] == '\n') { o->len--; }
+    return o;
+}
+
+var fmt_check: int;
+var fmt_stdout: int;
+var fmt_changed: int;
+var fmt_maxline: int = 120;
+var lint_count: int;
+
+fn fmt_file(path: *u8) {
+    let f = read_file(path);
+    if (f == null) { put_err(cat3("kcs: warning: cannot read ", path, "\n")); return; }
+    let o = fmt_text(f->p, f->len);
+    let same = o->len == f->len && mem_eq(o->p, f->p, f->len);
+    if (fmt_stdout != 0) { sys_write(1, o->p, o->len); return; }
+    if (same) { return; }
+    fmt_changed++;
+    if (fmt_check != 0) { put_out(cat3(path, "\n", "")); return; }
+    if (!write_file(path, o, 420)) { put_err(cat3("kcs: error: cannot write ", path, "\n")); }
+}
+
+fn lint_report(path: *u8, line: int, code: *u8, msg: *u8) {
+    put_out(cat3(path, cat2(":", int_str(line)), cat4(": ", code, " ", cat2(msg, "\n"))));
+    lint_count++;
+}
+
+fn lint_snake(s: *u8) -> bool {
+    var i = 0;
+    while (s[i] != 0) { if (s[i] >= 'A' && s[i] <= 'Z') { return false; } i++; }
+    return true;
+}
+
+fn lint_file(path: *u8) {
+    let f = read_file(path);
+    if (f == null) { return; }
+    let src = f->p;
+    var i = 0;
+    var ln = 1;
+    var in_block = 0;
+    var sc: int[3];
+    while (i < f->len) {
+        var j = i;
+        while (j < f->len && src[j] != '\n') { j++; }
+        var e = j;
+        if (e > i && src[e - 1] == '\r') { e--; }
+        let line = sub_str(src, i, e);
+        let n = e - i;
+        if (n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t')) { lint_report(path, ln, "L001", "trailing whitespace"); }
+        var k = 0;
+        while (k < n && (line[k] == ' ' || line[k] == '\t')) { if (line[k] == '\t') { lint_report(path, ln, "L002", "tab in indentation (use 4 spaces; kcs fmt fixes it)"); break; } k++; }
+        var width = 0;
+        for (q in 0..n) { if ((line[q] & 0xC0) != 0x80) { width++; } }          // columns, not bytes
+        if (width > fmt_maxline) { lint_report(path, ln, "L003", cat2("line is ", cat2(int_str(width), cat2(" columns long (limit ", cat2(int_str(fmt_maxline), ")"))))); }
+        if (in_block == 0) {
+            if (str_contains(line, "== true") || str_contains(line, "== false") || str_contains(line, "!= true") || str_contains(line, "!= false")) {
+                lint_report(path, ln, "L004", "comparison with true/false: use the condition itself (or !condition)");
+            }
+            let todo = str_find(line, "TODO");
+            if (todo >= 0 && str_contains(line, "//") && line[todo + 4] != '(' && line[todo + 4] != '#') { lint_report(path, ln, "L005", "TODO without an owner: write TODO(name) or TODO(#issue)"); }
+            // function names are snake_case, types are CamelCase
+            var a = 0;
+            while (a < n && line[a] == ' ') { a++; }
+            let d = line + a;
+            if (starts_with(d, "fn ") || starts_with(d, "async fn ")) {
+                let nm = doc_name(starts_with(d, "fn ") ? d : d + 6, "fn");
+                if (!lint_snake(nm) && nm[0] != 0) { lint_report(path, ln, "L006", cat3("function '", nm, "' is not snake_case")); }
+            }
+            if (starts_with(d, "struct ") || starts_with(d, "enum ") || starts_with(d, "interface ")) {
+                let kw = starts_with(d, "struct ") ? "struct" : (starts_with(d, "enum ") ? "enum" : "interface");
+                let nm = doc_name(d, kw);
+                if (nm[0] >= 'a' && nm[0] <= 'z' && !streq(nm, "dyn")) { lint_report(path, ln, "L007", cat3("type '", nm, "' should start with a capital letter")); }
+            }
+        }
+        fmt_scan(line, n, &in_block, &sc[0]);
+        ln++;
+        i = j + 1;
+    }
+}
+
+fn fmt_lint_cmd(argc: int, argv: **u8, lint: bool) -> int {
+    var n_given = 0;
+    var i = 2;
+    doc_nfiles = 0;
+    while (i < argc) {
+        let a = argv[i];
+        if (streq(a, "--check")) { fmt_check = 1; }
+        else if (streq(a, "--stdout")) { fmt_stdout = 1; }
+        else if (starts_with(a, "--max-line=")) { fmt_maxline = atoi_(a + 11); }
+        else if (a[0] == '-') { return usage_error(cat3("unknown option '", a, "'"), lint ? "usage: kcs lint [files or directories] [--max-line=N]" : "usage: kcs fmt [files or directories] [--check] [--stdout]"); }
+        else { doc_collect(a, 0); n_given++; }
+        i++;
+    }
+    if (n_given == 0) { if (is_dir("src")) { doc_collect("src", 0); } else { doc_collect(".", 0); } }
+    if (doc_nfiles == 0) { put_err("kcs: error: no .kc files found\n"); return 1; }
+    for (k in 0..doc_nfiles) {
+        if (lint) { lint_file(doc_files[k] as *u8); } else { fmt_file(doc_files[k] as *u8); }
+    }
+    if (lint) {
+        if (lint_count > 0) { put_err(cat3("kcs: ", int_str(lint_count), lint_count == 1 ? " lint finding\n" : " lint findings\n")); return 1; }
+        put_err(cat3("kcs: ", int_str(doc_nfiles), " files, no findings\n"));
+        return 0;
+    }
+    if (fmt_stdout != 0) { return 0; }
+    if (fmt_check != 0) { if (fmt_changed > 0) { put_err(cat3("kcs: ", int_str(fmt_changed), " files need formatting (run kcs fmt)\n")); return 1; } put_err("kcs: all files are formatted\n"); return 0; }
+    put_err(cat3("kcs: formatted ", int_str(fmt_changed), cat3(" of ", int_str(doc_nfiles), " files\n")));
+    return 0;
+}

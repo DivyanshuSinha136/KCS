@@ -260,7 +260,7 @@ static fn x509_parse(c: *X509, der: *u8, len: int) -> int {
 }
 
 static fn x509_new(der: *u8, len: int) -> *X509 {          // copies der, returns null on parse error
-    let c = talloc(sizeof(X509)) as *X509;
+    let c = kzalloc(sizeof(X509)) as *X509;
     let copy = kalloc(len);
     kmemcpy(copy, der, len);
     if (x509_parse(c, copy, len) != X_OK) { kfree(copy as int); kfree(c as int); return null; }
@@ -326,10 +326,65 @@ static fn parse_ipv4(s: *u8, n: int, out: *u8) -> int {
     return 1;
 }
 
+
+// IPv6 literal (RFC 4291 text forms: "::" compression, optional trailing dotted IPv4, optional [brackets]; no zone ids)
+static fn khexv(c: int) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+static fn parse_ipv6(s0: *u8, n0: int, out: *u8) -> int {
+    var s = s0; var n = n0;
+    if (n >= 2 && s[0] == '[' && s[n - 1] == ']') { s = s0 + 1; n = n0 - 2; }
+    if (n < 2 || n > 45) { return 0; }
+    var w: int[8]; var nw = 0;             // groups before "::"
+    var w2: int[8]; var nw2 = 0;           // groups after "::"
+    var gap = 0; var i = 0; var tail = 0;
+    if (s[0] == ':') { if (s[1] != ':') { return 0; } gap = 1; i = 2; }
+    while (i < n) {
+        // dotted IPv4 tail occupies the last two groups
+        var j = i; var dots = 0; var allv4 = 1;
+        while (j < n && s[j] != ':') { if (s[j] == '.') { dots++; } else if (s[j] < '0' || s[j] > '9') { allv4 = 0; } j++; }
+        if (dots > 0) {
+            var ip: u8[4];
+            if (allv4 == 0 || j != n || parse_ipv4(s + i, j - i, &ip[0]) == 0) { return 0; }
+            let a = (ip[0] << 8) | ip[1]; let b = (ip[2] << 8) | ip[3];
+            if (gap == 0) { if (nw > 6) { return 0; } w[nw] = a; w[nw + 1] = b; nw += 2; }
+            else { if (nw2 > 6) { return 0; } w2[nw2] = a; w2[nw2 + 1] = b; nw2 += 2; }
+            tail = 1; i = n; break;
+        }
+        var v = 0; var d = 0;
+        while (i < n && s[i] != ':') {
+            let h = khexv(s[i]);
+            if (h < 0 || d >= 4) { return 0; }
+            v = v * 16 + h; d++; i++;
+        }
+        if (d == 0) { return 0; }
+        if (gap == 0) { if (nw >= 8) { return 0; } w[nw] = v; nw++; } else { if (nw2 >= 8) { return 0; } w2[nw2] = v; nw2++; }
+        if (i < n) {                                   // at ':'
+            if (i + 1 < n && s[i + 1] == ':') {
+                if (gap != 0) { return 0; }
+                gap = 1; i += 2;
+                if (i == n) { break; }
+            } else { i++; if (i == n) { return 0; } }
+        }
+    }
+    let total = nw + nw2;
+    if (gap == 0 && total != 8) { return 0; }
+    if (gap != 0 && total > 7) { return 0; }
+    var all: int[8];
+    for (k in 0..nw) { all[k] = w[k]; }
+    for (k in 0..nw2) { all[8 - nw2 + k] = w2[k]; }
+    for (k in 0..8) { out[2 * k] = all[k] >> 8; out[2 * k + 1] = all[k] & 255; }
+    return 1;
+}
+
 static fn x509_match_host(c: *X509, host: *u8, hn: int) -> int {
     if (c->san == null) { return 0; }                       // no SAN: no CN fallback (RFC 6125 / modern practice)
-    var ip: u8[4];
+    var ip: u8[4]; var ip6: u8[16];
     let isip = parse_ipv4(host, hn, &ip[0]);
+    let isip6 = isip == 0 ? parse_ipv6(host, hn, &ip6[0]) : 0;
     var h: int[3];
     if (der_at(c->san, 0, c->san_len, &h[0]) == 0 || h[0] != 0x30) { return 0; }
     var pos = h[1]; let end = h[2];
@@ -337,8 +392,9 @@ static fn x509_match_host(c: *X509, host: *u8, hn: int) -> int {
     while (pos < end) {
         if (der_at(c->san, pos, end, &g[0]) == 0) { return 0; }
         let n = g[2] - g[1];
-        if (isip == 0 && g[0] == 0x82) { if (dns_match(c->san + g[1], n, host, hn) != 0) { return 1; } }
+        if (isip == 0 && isip6 == 0 && g[0] == 0x82) { if (dns_match(c->san + g[1], n, host, hn) != 0) { return 1; } }
         if (isip != 0 && g[0] == 0x87 && n == 4) { if (oid_eq(c->san + g[1], 4, &ip[0], 4) != 0) { return 1; } }
+        if (isip6 != 0 && g[0] == 0x87 && n == 16) { if (oid_eq(c->san + g[1], 16, &ip6[0], 16) != 0) { return 1; } }
         pos = g[2];
     }
     return 0;

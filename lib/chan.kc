@@ -1,0 +1,16 @@
+// chan.kc -- Chan<T>, a typed channel between tasks; loaded by kcs by itself (with the async runtime) when a program mentions `Chan<`.
+// The queue itself is async_chan_* in async.kc.
+/// a typed channel: Chan<int>.new(8); ch.send(v) suspends while it is full, ch.recv(&x) while it is empty; false once it is closed
+struct Chan<T> { raw: *u8 }
+impl Chan<T> {
+    fn new(cap: int) -> Chan<T> { return Chan<T> { raw: async_chan_new(cap, sizeof(T)) as *u8 }; }
+    fn send(self, v: T) -> bool { var t = v; return async_chan_send(self->raw as *AsyncChan, &t as *u8) != 0; }
+    fn recv(self, out: *T) -> bool { return async_chan_recv(self->raw as *AsyncChan, out as *u8) != 0; }
+    fn recv_or(self, d: T) -> T { var t = d; async_chan_recv(self->raw as *AsyncChan, &t as *u8); return t; }
+    fn try_send(self, v: T) -> int { var t = v; return async_chan_try_send(self->raw as *AsyncChan, &t as *u8); }
+    fn try_recv(self, out: *T) -> int { return async_chan_try_recv(self->raw as *AsyncChan, out as *u8); }
+    fn close(self) { async_chan_close(self->raw as *AsyncChan); }
+    fn len(self) -> int { return (self->raw as *AsyncChan)->len; }
+    fn is_closed(self) -> bool { return (self->raw as *AsyncChan)->closed != 0; }
+}
+

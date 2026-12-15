@@ -105,13 +105,175 @@ fn kw_init() {
 fn lex_err(msg: *u8) { die_at(tk_file, tk_line, tk_pos - tk_lstart + 1, msg); }
 
 fn is_digit(c: int) -> bool { return c >= '0' && c <= '9'; }
-fn is_alpha(c: int) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+/// identifier characters: ASCII letters, '_', and every byte of a UTF-8 sequence (the sequence itself is checked by check_ident)
+fn is_alpha(c: int) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128; }
 fn is_alnum(c: int) -> bool { return is_alpha(c) || is_digit(c); }
 fn hex_val(c: int) -> int {
     if (c >= '0' && c <= '9') { return c - '0'; }
     if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
     if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
     return -1;
+}
+
+// ------------------------------------------------------------------ Unicode: UTF-8 identifiers, \u{..} escapes, UTF-16 source files
+/// Decodes the UTF-8 sequence at s[0..]: the code point, with its length in *len; -1 when it is malformed
+/// (a bad lead or continuation byte, an overlong form, a surrogate, or a value above U+10FFFF).
+fn utf8_decode(s: *u8, len: *int) -> int {
+    let c = s[0] as int;
+    if (c < 0x80) { *len = 1; return c; }
+    var n = 0;
+    var cp = 0;
+    if (c >= 0xC2 && c <= 0xDF) { n = 2; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { n = 3; cp = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { n = 4; cp = c & 0x07; }
+    else { *len = 1; return -1; }
+    for (i in 1..n) {
+        let d = s[i] as int;
+        if ((d & 0xC0) != 0x80) { *len = i; return -1; }
+        cp = (cp << 6) | (d & 0x3F);
+    }
+    *len = n;
+    if (n == 3 && cp < 0x800) { return -1; }
+    if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) { return -1; }
+    if (cp >= 0xD800 && cp <= 0xDFFF) { return -1; }
+    return cp;
+}
+
+fn put_utf8(b: *Buf, cp: int) {
+    if (cp < 0x80) { put8(b, cp); }
+    else if (cp < 0x800) { put8(b, 0xC0 | (cp >> 6)); put8(b, 0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { put8(b, 0xE0 | (cp >> 12)); put8(b, 0x80 | ((cp >> 6) & 0x3F)); put8(b, 0x80 | (cp & 0x3F)); }
+    else { put8(b, 0xF0 | (cp >> 18)); put8(b, 0x80 | ((cp >> 12) & 0x3F)); put8(b, 0x80 | ((cp >> 6) & 0x3F)); put8(b, 0x80 | (cp & 0x3F)); }
+}
+
+/// May this code point be part of an identifier?  A practical subset of Unicode UAX #31: letters and ideographs of every script,
+/// combining marks and non-ASCII digits (not first).  Punctuation, spaces, symbols, arrows, math, emoji, private use, the byte order
+/// mark and the bidirectional controls (U+202A..202E, U+2066..2069: "Trojan Source") are rejected.
+fn ident_cp_ok(cp: int, first: bool) -> bool {
+    if (cp < 0xA0) { return false; }
+    if (cp < 0x100) { return cp == 0xAA || cp == 0xB5 || cp == 0xBA || (cp >= 0xC0 && cp != 0xD7 && cp != 0xF7); }
+    if (cp >= 0x0300 && cp <= 0x036F) { return !first; }                         // combining marks
+    if (cp >= 0x0660 && cp <= 0x0669) { return !first; }
+    if (cp >= 0x06F0 && cp <= 0x06F9) { return !first; }
+    if (cp >= 0x0966 && cp <= 0x096F) { return !first; }
+    if (cp >= 0x2000 && cp <= 0x2BFF) { return false; }                          // punctuation, symbols, arrows, math, box drawing, dingbats
+    if (cp >= 0x3000 && cp <= 0x3004) { return false; }
+    if (cp >= 0x3008 && cp <= 0x3020) { return false; }
+    if (cp == 0x3030) { return false; }
+    if (cp >= 0xE000 && cp <= 0xF8FF) { return false; }                          // private use
+    if (cp >= 0xFE00 && cp <= 0xFE6F) { return false; }                          // variation selectors, vertical and small forms
+    if (cp == 0xFEFF) { return false; }
+    if (cp >= 0xFF10 && cp <= 0xFF19) { return !first; }
+    if (cp >= 0xFF01 && cp <= 0xFF0F) { return false; }
+    if (cp >= 0xFF1A && cp <= 0xFF20) { return false; }
+    if (cp >= 0xFF3B && cp <= 0xFF40 && cp != 0xFF3F) { return false; }
+    if (cp >= 0xFF5B && cp <= 0xFF65) { return false; }
+    if (cp >= 0xFFF0) { return false; }                                          // specials, and U+10000+ planes below
+    return true;
+}
+fn ident_cp_ok_astral(cp: int) -> bool {
+    if (cp >= 0x1F000 && cp <= 0x1FFFF) { return false; }                        // emoji, pictographs
+    if (cp >= 0xE0000) { return false; }                                         // tags, private use planes
+    return true;
+}
+
+/// the identifier s[st..en] was just scanned: every non-ASCII sequence in it must be well-formed UTF-8 and allowed in a name
+fn check_ident(s: *u8, st: int, en: int) {
+    let resume = tk_pos;
+    var i = st;
+    while (i < en) {
+        let c = s[i] as int;
+        if (c < 128) { i++; continue; }
+        var n = 0;
+        let cp = utf8_decode(s + i, &n);
+        tk_pos = i;                                                              // the error points at the offending character
+        if (cp < 0) { lex_err("invalid UTF-8 in an identifier (the source file must be UTF-8 or UTF-16 with a byte order mark)"); }
+        let ok = cp >= 0x10000 ? ident_cp_ok_astral(cp) : ident_cp_ok(cp, i == st);
+        if (!ok) {
+            let b = buf_new();
+            put_str(b, "the character U+");
+            var started = false;
+            var sh = 20;
+            while (sh >= 0) {
+                let h = (cp >> sh) & 15;
+                if (h != 0 || started || sh <= 12) { put8(b, h < 10 ? '0' + h : 'A' + h - 10); started = true; }
+                sh = sh - 4;
+            }
+            put_str(b, i == st && cp >= 0x300 && cp <= 0x36F ? " cannot start an identifier" : " cannot appear in an identifier");
+            put8(b, 0);
+            lex_err(b->p);
+        }
+        i = i + n;
+    }
+    tk_pos = resume;
+}
+
+/// \u{1F600} after the backslash (tk_pos on the 'u'): the code point
+fn lex_unicode_escape() -> int {
+    tk_pos++;
+    if (tk_src[tk_pos] != '{') { lex_err("\\u needs braces: \\u{1F600}"); }
+    tk_pos++;
+    var cp = 0;
+    var digits = 0;
+    while (tk_src[tk_pos] != '}') {
+        let h = hex_val(tk_src[tk_pos] as int);
+        if (h < 0 || digits >= 6) { lex_err("bad \\u{...} escape (1 to 6 hex digits)"); }
+        cp = cp * 16 + h;
+        digits++;
+        tk_pos++;
+    }
+    tk_pos++;
+    if (digits == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { lex_err("\\u{...} is not a Unicode scalar value"); }
+    return cp;
+}
+
+/// one escape inside a string: a byte for the usual ones, the UTF-8 encoding for \u{..}
+fn put_escape(b: *Buf) {
+    if (tk_src[tk_pos] == 'u') { put_utf8(b, lex_unicode_escape()); return; }
+    put8(b, lex_escape());
+}
+
+fn rd16(p: *u8, be: bool) -> int { return be ? ((p[0] as int) << 8) | (p[1] as int) : (p[0] as int) | ((p[1] as int) << 8); }
+
+/// a source file as UTF-8: a UTF-8 byte order mark is dropped, UTF-16 (LE or BE, recognised by its byte order mark) is converted
+fn decode_source(path: *u8, raw: *Buf) -> *Buf {
+    let p = raw->p;
+    let n = raw->len;
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
+        let b = buf_new();
+        for (i in 3..n) { put8(b, p[i]); }
+        put8(b, 0);
+        return b;
+    }
+    if (n >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == 0xFE && p[1] == 0xFF))) {
+        let be = p[0] == 0xFE;
+        let b = buf_new();
+        var i = 2;
+        while (i + 1 < n) {
+            var u = rd16(p + i, be);
+            i = i + 2;
+            if (u >= 0xD800 && u <= 0xDBFF) {
+                if (i + 1 >= n) { die_at(path, 1, 1, "UTF-16 file ends in the middle of a surrogate pair"); }
+                let lo = rd16(p + i, be);
+                if (lo < 0xDC00 || lo > 0xDFFF) { die_at(path, 1, 1, "UTF-16 file has an unpaired surrogate"); }
+                i = i + 2;
+                u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+            } else if (u >= 0xDC00 && u <= 0xDFFF) { die_at(path, 1, 1, "UTF-16 file has an unpaired surrogate"); }
+            if (u == 0) { die_at(path, 1, 1, "UTF-16 file contains a NUL character"); }
+            put_utf8(b, u);
+        }
+        if (i < n) { die_at(path, 1, 1, "UTF-16 file has an odd number of bytes"); }
+        put8(b, 0);
+        return b;
+    }
+    return raw;
+}
+
+/// read a source file (UTF-8, UTF-8 with BOM, or UTF-16 with BOM) as UTF-8 text
+fn read_source(path: *u8) -> *Buf {
+    let raw = read_file(path);
+    if (raw == null) { return null; }
+    return decode_source(path, raw);
 }
 
 /// One escape sequence after a backslash; tk_pos is on the character after the backslash.
@@ -549,7 +711,7 @@ fn lex_fstring(list: *Buf, start: int) {
         let d = tk_src[tk_pos] as int;
         if (d == 0 || d == '\n') { lex_err("unterminated string literal"); }
         if (d == '"') { tk_pos++; break; }
-        if (d == '\\') { tk_pos++; put8(lit, lex_escape()); continue; }
+        if (d == '\\') { tk_pos++; put_escape(lit); continue; }
         if (d == '{' && tk_src[tk_pos + 1] == '{') { put8(lit, '{'); tk_pos = tk_pos + 2; continue; }
         if (d == '}' && tk_src[tk_pos + 1] == '}') { put8(lit, '}'); tk_pos = tk_pos + 2; continue; }
         if (d == '}') { lex_err("a single '}' in an f-string; write '}}' for a literal brace"); }
@@ -637,6 +799,7 @@ fn lex_run(list: *Buf) {
         let start = tk_pos;
         if (is_alpha(c)) {
             while (is_alnum(tk_src[tk_pos] as int)) { tk_pos++; }
+            check_ident(tk_src, start, tk_pos);
             if ((tk_src[tk_pos] == '"') && (tk_pos - start == 1) && c == 'f') { lex_fstring(list, start); continue; }
             let t = tok_new(list, TK_ID, start);
             t->s = intern_n(tk_src + start, tk_pos - start);
@@ -715,7 +878,7 @@ fn lex_run(list: *Buf) {
                 let d = tk_src[tk_pos] as int;
                 if (d == 0 || d == '\n') { lex_err("unterminated string literal"); }
                 tk_pos++;
-                if (d == '\\') { put8(sb, lex_escape()); } else { put8(sb, d); }
+                if (d == '\\') { put_escape(sb); } else { put8(sb, d); }
             }
             tk_pos++;
             let t = tok_new(list, TK_STR, start);
@@ -727,8 +890,15 @@ fn lex_run(list: *Buf) {
         if (c == '\'') {
             tk_pos++;
             var v = tk_src[tk_pos] as int;
-            tk_pos++;
-            if (v == '\\') { v = lex_escape(); }
+            if (v >= 0x80) {                                    // 'é' '日' '😀': the code point of one UTF-8 sequence
+                var ulen = 0;
+                v = utf8_decode(tk_src + tk_pos, &ulen);
+                if (v < 0) { lex_err("invalid UTF-8 in a character literal"); }
+                tk_pos = tk_pos + ulen;
+            } else {
+                tk_pos++;
+                if (v == '\\') { if (tk_src[tk_pos] == 'u') { v = lex_unicode_escape(); } else { v = lex_escape(); } }
+            }
             if (tk_src[tk_pos] != '\'') { lex_err("unterminated character literal"); }
             tk_pos++;
             let t = tok_new(list, TK_INT, start);

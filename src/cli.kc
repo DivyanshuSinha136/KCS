@@ -925,7 +925,7 @@ fn cfg_load_names() {
 }
 
 // ------------------------------------------------------------------ commands and help
-var cmd_names: *u8 = "build run check test watch init new clean install uninstall use list paths hash get fetch add remove update vendor verify tree patch publish search yank doctor targets explain help completions version";
+var cmd_names: *u8 = "build run check test watch init new clean install uninstall use list paths hash get fetch add remove update vendor verify tree patch publish search yank doc fmt lint lsp doctor cpu targets explain help completions version";
 
 fn is_command(a: *u8) -> bool {
     let k = cmd_names;
@@ -974,8 +974,11 @@ fn help_overview() {
     put_out("  install [dir|repo@ver|name]   Install a package (a directory with a kcs.toml, a git repository or a registry package) so that `import` finds it everywhere\n");
     put_out("  uninstall name[@version] | use name@version | list | paths     manage the installed packages (kcs help packages)\n");
     put_out("  add <repo@ver|name> | remove <name> | update [name] | fetch | vendor | verify | tree | patch     the dependencies of a project (kcs help dependencies)\n");
+    put_out("  lsp                  language server for editors (stdio): diagnostics, completion, go to definition, hover, outline, formatting\n");
+    put_out("  fmt | lint           format the code (--check, --stdout) / style findings (--max-line=N)\n");
+    put_out("  doc                  write an API reference (Markdown or --html) from the /// comments in front of declarations\n");
     put_out("  publish | search | yank | hash | get     share packages through git tags and a registry; get downloads a URL (built-in HTTPS)\n");
-    put_out("  doctor       Check the installation, the terminal, the CPU and the tools around kcs\n");
+    put_out("  doctor       Check the installation, the terminal, the CPU and the tools around kcs\n  cpu          What this CPU reports through CPUID (features, AVX2 support for -mavx2)\n");
     put_out("  targets      List the targets kcs can generate code for\n");
     put_out("  explain      Explain an error code:  kcs explain KC0201      (no code: list them all)\n");
     put_out("  completions  Print a shell completion script:  kcs completions bash|zsh|fish\n");
@@ -1132,6 +1135,43 @@ fn targets_cmd() -> int {
 // ------------------------------------------------------------------ doctor
 fn doc_line(tag: *u8, text: *u8) {
     put_out("  ["); put_out(tag); put_out("] "); put_out(text); put_out("\n");
+}
+
+/// kcs cpu: what the processor running kcs reports through CPUID (which -m flags and intrinsics are safe here)
+var cpu_r: u32[4];
+fn cpu_flag(name: *u8, leaf: int, reg: int, bit: int) {
+    cpuid(leaf & 0xFFFFFFFF, 0, &cpu_r[0]);
+    if (((cpu_r[reg] >> bit) & 1) != 0) { put_out(name); put_out(" "); }
+}
+fn cpu_cmd() -> int {
+    var v: u8[16];
+    let maxleaf = cpuid(0, 0, &cpu_r[0]);
+    for (i in 0..4) { v[i] = (cpu_r[1] >> (8 * i)) as u8; v[4 + i] = (cpu_r[3] >> (8 * i)) as u8; v[8 + i] = (cpu_r[2] >> (8 * i)) as u8; }
+    v[12] = 0;
+    put_out("kcs cpu\n\n  vendor      "); put_out(&v[0]); put_out("\n");
+    var brand: u8[52];
+    brand[0] = 0;
+    if (cpuid(0x80000000, 0, &cpu_r[0]) >= 0x80000004) {
+        for (l in 0..3) { cpuid(0x80000002 + l, 0, &cpu_r[0]); for (r in 0..4) { for (b in 0..4) { brand[l * 16 + r * 4 + b] = (cpu_r[r] >> (8 * b)) as u8; } } }
+        brand[48] = 0;
+        put_out("  brand       "); put_out(&brand[0]); put_out("\n");
+    }
+    let eax = cpuid(1, 0, &cpu_r[0]);
+    var family = (eax >> 8) & 15; var model = (eax >> 4) & 15;
+    if (family == 15) { family = family + ((eax >> 20) & 255); }
+    if (family == 6 || family >= 15) { model = model | (((eax >> 16) & 15) << 4); }
+    put_out("  family      "); put_out_int(family); put_out("   model "); put_out_int(model); put_out("   stepping "); put_out_int(eax & 15); put_out("\n");
+    put_out("  features    ");
+    cpu_flag("sse2", 1, 3, 26); cpu_flag("sse4.2", 1, 2, 20); cpu_flag("popcnt", 1, 2, 23); cpu_flag("aes", 1, 2, 25); cpu_flag("avx", 1, 2, 28);
+    cpu_flag("fma", 1, 2, 12); cpu_flag("rdrand", 1, 2, 30);
+    if (maxleaf >= 7) { cpu_flag("avx2", 7, 1, 5); cpu_flag("rdseed", 7, 1, 18); cpu_flag("bmi2", 7, 1, 8); }
+    put_out("\n");
+    put_out("\n  -O1 -mavx2 / -march=native: ");
+    var has = false;
+    if (maxleaf >= 7) { cpuid(7, 0, &cpu_r[0]); has = ((cpu_r[1] >> 5) & 1) != 0; }
+    if (has) { put_out("this CPU can run them\n"); } else { put_out("this CPU has no AVX2: do not use -mavx2\n"); }
+    put_out("  CPUID leaves up to "); put_out_int(maxleaf); put_out("\n");
+    return 0;
 }
 
 fn doctor_cmd() -> int {
@@ -1809,6 +1849,7 @@ fn cli_dispatch(argc: int, argv: **u8) -> int {
             if (streq(a, "explain")) { return explain_cmd(argc > 2 ? argv[2] : null); }
             if (streq(a, "targets")) { return targets_cmd(); }
             if (streq(a, "doctor")) { return doctor_cmd(); }
+            if (streq(a, "cpu")) { return cpu_cmd(); }
             if (streq(a, "init")) { return init_cmd(argc, argv); }
             if (streq(a, "new")) { return new_cmd(argc, argv); }
             if (streq(a, "clean")) { return clean_cmd(); }
@@ -1830,6 +1871,10 @@ fn cli_dispatch(argc: int, argv: **u8) -> int {
             if (streq(a, "publish")) { return publish_cmd(argc, argv); }
             if (streq(a, "search")) { return search_cmd(argc, argv); }
             if (streq(a, "yank")) { return yank_cmd(argc, argv); }
+            if (streq(a, "doc")) { return doc_cmd(argc, argv); }
+            if (streq(a, "lsp")) { return lsp_cmd(argc, argv); }
+            if (streq(a, "fmt")) { return fmt_lint_cmd(argc, argv, false); }
+            if (streq(a, "lint")) { return fmt_lint_cmd(argc, argv, true); }
             if (streq(a, "completions")) { return completions_cmd(argc > 2 ? argv[2] : null); }
             if (streq(a, "test")) { cli_cmd = CMD_TEST; return cmd_test(argc, argv); }
             if (streq(a, "watch")) { return cmd_watch(argc, argv); }

@@ -94,7 +94,7 @@ fn write_pe(path: *u8, start_off: int, is_dll: int, subsystem: int) {
     base_text = image_base + text_rva;
     base_ro = image_base + rd_rva;
     base_data = image_base + data_rva;
-    base_bss = base_data + align_up(m_data->len, 16);
+    base_bss = base_data + align_up(m_data->len, m_bss_al);
     if (is_dll != 0 && nexp > 0) {
         for (a in 0..nexp) {                                  // names must be sorted for the loader's binary search
             for (b in a + 1..nexp) {
@@ -163,7 +163,7 @@ fn write_pe(path: *u8, start_off: int, is_dll: int, subsystem: int) {
         if (cnt % 2 != 0) { put16(relocs_pages, 0); cnt++; }
         patch32(relocs_pages, start + 4, 8 + 2 * cnt);
     }
-    let data_vsize = align_up(m_data->len, 16) + m_bss;
+    let data_vsize = align_up(m_data->len, m_bss_al) + m_bss;
     let reloc_rva = rva_align(data_rva + (data_vsize < 1 ? 1 : data_vsize));
     let has_reloc = relocs_pages->len > 0;
     let nsec = has_reloc ? 4 : 3;

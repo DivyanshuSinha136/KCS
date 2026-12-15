@@ -1,0 +1,431 @@
+// x86.kc -- hardware control for x86-64 kernels, bootloaders and tools (kcs 2.8).   Author: Divyanshu Sinha (MIT License)
+//   kcs kernel.kc --target=flat -I lib        then   import "x86.kc";            (`import "x86.kc" as x86;` keeps the names apart)
+// Everything is pure KingCobra on top of the intrinsics (inb/outb, cpuid, rdmsr, wrmsr, read_cr*, lgdt, lidt, ...).  The code that
+// touches real devices (PIC, PIT, PCI, CMOS, UART, VGA, APIC) follows the documented register interfaces and was tested only against
+// the models in tests/hw_emu.py, not on physical hardware.  Most of it needs ring 0.
+
+// ------------------------------------------------------------------ constants
+const CR0_PE = 1;  const CR0_MP = 2;  const CR0_EM = 4;  const CR0_TS = 8;  const CR0_WP = 0x10000;  const CR0_PG = 0x80000000;
+const CR4_PSE = 0x10;  const CR4_PAE = 0x20;  const CR4_PGE = 0x80;  const CR4_OSFXSR = 0x200;  const CR4_OSXMMEXCPT = 0x400;  const CR4_OSXSAVE = 0x40000;
+const MSR_EFER = 0xC0000080;  const MSR_STAR = 0xC0000081;  const MSR_LSTAR = 0xC0000082;  const MSR_SFMASK = 0xC0000084;
+const MSR_FS_BASE = 0xC0000100;  const MSR_GS_BASE = 0xC0000101;  const MSR_KERNEL_GS_BASE = 0xC0000102;
+const MSR_APIC_BASE = 0x1B;  const MSR_TSC = 0x10;  const MSR_PAT = 0x277;  const MSR_MISC_ENABLE = 0x1A0;  const MSR_PLATFORM_INFO = 0xCE;
+const MSR_MTRR_CAP = 0xFE;  const MSR_MTRR_DEF_TYPE = 0x2FF;  const MSR_THERM_STATUS = 0x19C;  const MSR_TEMP_TARGET = 0x1A2;
+const EFER_SCE = 1;  const EFER_LME = 0x100;  const EFER_LMA = 0x400;  const EFER_NXE = 0x800;
+const FLAG_CF = 1;  const FLAG_ZF = 0x40;  const FLAG_TF = 0x100;  const FLAG_IF = 0x200;  const FLAG_DF = 0x400;
+const PTE_P = 1;  const PTE_W = 2;  const PTE_U = 4;  const PTE_PWT = 8;  const PTE_PCD = 0x10;  const PTE_A = 0x20;  const PTE_D = 0x40;  const PTE_PS = 0x80;  const PTE_G = 0x100;
+const PTE_NX = 0x8000000000000000;
+
+// ------------------------------------------------------------------ cpu identification (cpuid)
+var x86_r: u32[4];
+
+/// the 12-character vendor string ("GenuineIntel", "AuthenticAMD", ...) into out (13 bytes)
+fn cpu_vendor(out: *u8) {
+    cpuid(0, 0, &x86_r[0]);
+    for (i in 0..4) { out[i] = (x86_r[1] >> (8 * i)) as u8; out[4 + i] = (x86_r[3] >> (8 * i)) as u8; out[8 + i] = (x86_r[2] >> (8 * i)) as u8; }
+    out[12] = 0;
+}
+/// the processor brand string into out (49 bytes); empty when the CPU has none
+fn cpu_brand(out: *u8) {
+    cpuid(0x80000000, 0, &x86_r[0]);
+    if ((x86_r[0] as int) < 0x80000004) { out[0] = 0; return; }
+    for (leaf in 0..3) {
+        cpuid(0x80000002 + leaf, 0, &x86_r[0]);
+        for (r in 0..4) { for (b in 0..4) { out[leaf * 16 + r * 4 + b] = (x86_r[r] >> (8 * b)) as u8; } }
+    }
+    out[48] = 0;
+}
+/// family (bits 8..15), model (16..23) and stepping (0..7), with the extended fields folded in: family<<16 | model<<8 | stepping
+fn cpu_signature() -> int {
+    let eax = cpuid(1, 0, &x86_r[0]);
+    var family = (eax >> 8) & 15;
+    var model = (eax >> 4) & 15;
+    if (family == 15) { family = family + ((eax >> 20) & 255); }
+    if (family == 6 || family >= 15) { model = model | (((eax >> 16) & 15) << 4); }
+    return (family << 16) | (model << 8) | (eax & 15);
+}
+/// the initial APIC id of the running core
+fn cpu_apic_id() -> int { cpuid(1, 0, &x86_r[0]); return (x86_r[1] >> 24) as int; }
+
+// feature numbers for cpu_has(): leaf in bits 8.., register (0 eax, 1 ebx, 2 ecx, 3 edx) in bits 6..7, bit number in bits 0..5
+fn feat(leaf: int, reg: int, bit: int) -> int { return (leaf << 8) | (reg << 6) | bit; }
+const CPU_SSE2 = (0x1 << 8) | (3 << 6) | 26;   // leaf 1 edx 26
+const CPU_SSE42 = (0x1 << 8) | (2 << 6) | 20;   // leaf 1 ecx 20
+const CPU_POPCNT = (0x1 << 8) | (2 << 6) | 23;   // leaf 1 ecx 23
+const CPU_AES = (0x1 << 8) | (2 << 6) | 25;   // leaf 1 ecx 25
+const CPU_XSAVE = (0x1 << 8) | (2 << 6) | 26;   // leaf 1 ecx 26
+const CPU_AVX = (0x1 << 8) | (2 << 6) | 28;   // leaf 1 ecx 28
+const CPU_RDRAND = (0x1 << 8) | (2 << 6) | 30;   // leaf 1 ecx 30
+const CPU_HYPERVISOR = (0x1 << 8) | (2 << 6) | 31;   // leaf 1 ecx 31
+const CPU_APIC = (0x1 << 8) | (3 << 6) | 9;   // leaf 1 edx 9
+const CPU_TSC = (0x1 << 8) | (3 << 6) | 4;   // leaf 1 edx 4
+const CPU_MSR = (0x1 << 8) | (3 << 6) | 5;   // leaf 1 edx 5
+const CPU_FMA = (0x1 << 8) | (2 << 6) | 12;   // leaf 1 ecx 12
+const CPU_AVX2 = (0x7 << 8) | (1 << 6) | 5;   // leaf 7 ebx 5
+const CPU_RDSEED = (0x7 << 8) | (1 << 6) | 18;   // leaf 7 ebx 18
+const CPU_NX = (0x80000001 << 8) | (3 << 6) | 20;   // leaf 0x80000001 edx 20
+const CPU_LONGMODE = (0x80000001 << 8) | (3 << 6) | 29;   // leaf 0x80000001 edx 29
+const CPU_INVARIANT_TSC = (0x80000007 << 8) | (3 << 6) | 8;   // leaf 0x80000007 edx 8
+
+fn cpu_has(f: int) -> bool {
+    let leaf = f >> 8;
+    let reg = (f >> 6) & 3;
+    let bit = f & 63;
+    if (leaf < 0x80000000) { if ((cpuid(0, 0, &x86_r[0]) as int) < leaf) { return false; } }
+    else { if ((cpuid(0x80000000, 0, &x86_r[0]) as int) < leaf) { return false; } }
+    cpuid(leaf, 0, &x86_r[0]);
+    return ((x86_r[reg] >> bit) & 1) != 0;
+}
+
+/// the TSC frequency in Hz from leaf 0x15 (nominal crystal), 0 when the CPU does not tell
+fn cpu_tsc_hz_from_cpuid() -> int {
+    if ((cpuid(0, 0, &x86_r[0]) as int) < 0x15) { return 0; }
+    cpuid(0x15, 0, &x86_r[0]);
+    let den = x86_r[0] as int; let num = x86_r[1] as int; let crystal = x86_r[2] as int;
+    if (den == 0 || num == 0 || crystal == 0) { return 0; }
+    return crystal * num / den;
+}
+
+// ------------------------------------------------------------------ descriptor tables
+// A GDT is an array of 8-byte entries held in an int[N]; the 64-bit TSS descriptor takes two.
+fn gdt_entry(base: int, limit: int, access: int, flags: int) -> int {
+    return (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | ((access & 255) << 40) | (((limit >> 16) & 15) << 48) | ((flags & 15) << 52) | (((base >> 24) & 255) << 56);
+}
+fn gdt_set(gdt: *int, index: int, base: int, limit: int, access: int, flags: int) { gdt[index] = gdt_entry(base, limit, access, flags); }
+/// the usual flat 64-bit layout: 0 null, 1 kernel code (0x08), 2 kernel data (0x10), 3 user data (0x1B), 4 user code (0x23)
+fn gdt_flat64(gdt: *int) {
+    gdt[0] = 0;
+    gdt_set(gdt, 1, 0, 0xFFFFF, 0x9A, 0xA);
+    gdt_set(gdt, 2, 0, 0xFFFFF, 0x92, 0xC);
+    gdt_set(gdt, 3, 0, 0xFFFFF, 0xF2, 0xC);
+    gdt_set(gdt, 4, 0, 0xFFFFF, 0xFA, 0xA);
+}
+/// a 64-bit available-TSS descriptor at entries index and index+1
+fn gdt_set_tss(gdt: *int, index: int, base: int, limit: int) {
+    gdt[index] = gdt_entry(base, limit, 0x89, 0);
+    gdt[index + 1] = (base >> 32) & 0xFFFFFFFF;
+}
+var gdtr_buf: u8[10];
+fn gdt_load(gdt: *int, entries: int) {
+    *(&gdtr_buf[0] as *u16) = (entries * 8 - 1) as u16;
+    *((&gdtr_buf[2]) as *int) = gdt as int;
+    lgdt(&gdtr_buf[0]);
+}
+/// reload CS (far return) and the data segment registers after lgdt: cs = 0x08, data = 0x10.  Needs the ring-0 flat layout.
+fn gdt_reload_segments() {
+    // push 0x10 ; lea rax,[rip+next] ; push rax ; ... is done with a retfq: [rip+L] and cs on the stack
+    emit(0x6A, 0x08);                         // push 8
+    emit(0x48, 0x8D, 0x05, 0x03, 0x00, 0x00, 0x00);   // lea rax, [rip + 3]
+    emit(0x50);                               // push rax
+    emit(0x48, 0xCB);                         // retfq   -> continues at the next instruction with cs = 8
+    emit(0xB8, 0x10, 0x00, 0x00, 0x00);       // mov eax, 0x10
+    emit(0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0, 0x8E, 0xE0, 0x8E, 0xE8);   // mov ds, es, ss, fs, gs
+}
+struct Tss64 { reserved0: u32, rsp0: u64, rsp1: u64, rsp2: u64, reserved1: u64, ist1: u64, ist2: u64, ist3: u64, ist4: u64, ist5: u64, ist6: u64, ist7: u64, reserved2: u64, reserved3: u16, iopb: u16 }
+
+// An IDT is a u8[256 * 16].  handler = fnaddr(isr_x).
+const GATE_INT = 0x8E;     // present, ring 0, interrupt gate (IF cleared on entry)
+const GATE_TRAP = 0x8F;    // present, ring 0, trap gate
+const GATE_USER = 0xEE;    // interrupt gate callable with `int n` from ring 3
+fn idt_set_gate(idt: *u8, vec: int, handler: int, selector: int, ist: int, attr: int) {
+    let p = idt + vec * 16;
+    *(p as *u16) = (handler & 0xFFFF) as u16;
+    *((p + 2) as *u16) = selector as u16;
+    p[4] = ist as u8; p[5] = attr as u8;
+    *((p + 6) as *u16) = ((handler >> 16) & 0xFFFF) as u16;
+    *((p + 8) as *u32) = (handler >> 32) as u32;
+    *((p + 12) as *u32) = 0;
+}
+fn idt_set(idt: *u8, vec: int, handler: int) { idt_set_gate(idt, vec, handler, 0x08, 0, GATE_INT); }
+var idtr_buf: u8[10];
+fn idt_load(idt: *u8) {
+    *(&idtr_buf[0] as *u16) = 4095;
+    *((&idtr_buf[2]) as *int) = idt as int;
+    lidt(&idtr_buf[0]);
+}
+
+// ------------------------------------------------------------------ the legacy 8259 interrupt controller pair
+const PIC1 = 0x20; const PIC2 = 0xA0;
+fn io_wait() { outb(0x80, 0); }
+/// remap IRQ 0-7 to vectors offset1.. and IRQ 8-15 to offset2.. (the BIOS default collides with CPU exceptions); masks are kept
+fn pic_remap(offset1: int, offset2: int) {
+    let m1 = inb(PIC1 + 1); let m2 = inb(PIC2 + 1);
+    outb(PIC1, 0x11); io_wait(); outb(PIC2, 0x11); io_wait();
+    outb(PIC1 + 1, offset1); io_wait(); outb(PIC2 + 1, offset2); io_wait();
+    outb(PIC1 + 1, 4); io_wait(); outb(PIC2 + 1, 2); io_wait();
+    outb(PIC1 + 1, 1); io_wait(); outb(PIC2 + 1, 1); io_wait();
+    outb(PIC1 + 1, m1); outb(PIC2 + 1, m2);
+}
+fn pic_mask_all() { outb(PIC1 + 1, 0xFF); outb(PIC2 + 1, 0xFF); }
+fn pic_unmask(irq: int) {
+    if (irq < 8) { outb(PIC1 + 1, inb(PIC1 + 1) & ~(1 << irq)); }
+    else { outb(PIC2 + 1, inb(PIC2 + 1) & ~(1 << (irq - 8))); outb(PIC1 + 1, inb(PIC1 + 1) & ~4); }
+}
+fn pic_mask(irq: int) {
+    if (irq < 8) { outb(PIC1 + 1, inb(PIC1 + 1) | (1 << irq)); } else { outb(PIC2 + 1, inb(PIC2 + 1) | (1 << (irq - 8))); }
+}
+fn pic_eoi(irq: int) { if (irq >= 8) { outb(PIC2, 0x20); } outb(PIC1, 0x20); }
+
+// ------------------------------------------------------------------ the 8254 timer (PIT)
+const PIT_HZ = 1193182;
+/// channel 0 as a rate generator: IRQ 0 at about hz Hz (18..1193182)
+fn pit_set_frequency(hz: int) {
+    var div = PIT_HZ / hz;
+    if (div < 1) { div = 1; }
+    if (div > 65535) { div = 65535; }
+    outb(0x43, 0x34); outb(0x40, div & 255); outb(0x40, (div >> 8) & 255);
+}
+/// busy-wait with channel 2 (gate through port 0x61): about ms milliseconds (up to 50)
+fn pit_wait_ms(ms: int) {
+    let count = PIT_HZ * ms / 1000;
+    outb(0x61, (inb(0x61) & 0xFC) | 1);
+    outb(0x43, 0xB0); outb(0x42, count & 255); outb(0x42, (count >> 8) & 255);
+    outb(0x61, inb(0x61) & 0xFE); outb(0x61, inb(0x61) | 1);
+    while ((inb(0x61) & 0x20) == 0) { pause(); }
+}
+var tsc_hz: int;
+/// measure the time-stamp counter against the PIT (20 ms); sets and returns tsc_hz.  Prefers CPUID leaf 0x15 when the CPU reports it.
+fn tsc_calibrate() -> int {
+    let c = cpu_tsc_hz_from_cpuid();
+    if (c != 0) { tsc_hz = c; return c; }
+    let t0 = rdtsc();
+    pit_wait_ms(20);
+    let t1 = rdtsc();
+    tsc_hz = (t1 - t0) * 50;
+    return tsc_hz;
+}
+fn delay_us(us: int) { let end = rdtsc() + tsc_hz / 1000000 * us; while (rdtsc() < end) { pause(); } }
+fn delay_ms(ms: int) { delay_us(ms * 1000); }
+
+// ------------------------------------------------------------------ serial port (16550), COM1 = 0x3F8
+const COM1 = 0x3F8; const COM2 = 0x2F8; const COM3 = 0x3E8; const COM4 = 0x2E8;
+/// 8 data bits, no parity, 1 stop bit, FIFOs on; baud up to 115200.  Returns false when no UART answers (loopback self-test).
+fn com_init(port: int, baud: int) -> bool {
+    let div = 115200 / baud;
+    outb(port + 1, 0); outb(port + 3, 0x80); outb(port, div & 255); outb(port + 1, (div >> 8) & 255);
+    outb(port + 3, 3); outb(port + 2, 0xC7); outb(port + 4, 0x0B);
+    outb(port + 4, 0x1E); outb(port, 0xAE);
+    if (inb(port) != 0xAE) { return false; }
+    outb(port + 4, 0x0F);
+    return true;
+}
+fn com_putc(port: int, c: int) { while ((inb(port + 5) & 0x20) == 0) { pause(); } outb(port, c); }
+fn com_ready(port: int) -> bool { return (inb(port + 5) & 1) != 0; }
+fn com_getc(port: int) -> int { while ((inb(port + 5) & 1) == 0) { pause(); } return inb(port); }
+fn com_puts(port: int, s: *u8) { var i = 0; while (s[i] != 0) { if (s[i] == '\n') { com_putc(port, '\r'); } com_putc(port, s[i]); i++; } }
+
+// ------------------------------------------------------------------ VGA text mode (80x25 at 0xB8000)
+var vga_x: int; var vga_y: int; var vga_attr: int = 0x07;
+fn vga_cursor(x: int, y: int) {
+    let pos = y * 80 + x;
+    outb(0x3D4, 0x0F); outb(0x3D5, pos & 255); outb(0x3D4, 0x0E); outb(0x3D5, (pos >> 8) & 255);
+    vga_x = x; vga_y = y;
+}
+fn vga_clear() {
+    let v = 0xB8000 as *u16;
+    for (i in 0..2000) { v[i] = ((vga_attr << 8) | ' ') as u16; }
+    vga_cursor(0, 0);
+}
+fn vga_scroll() {
+    let v = 0xB8000 as *u16;
+    for (i in 0..1920) { v[i] = v[i + 80]; }
+    for (i in 1920..2000) { v[i] = ((vga_attr << 8) | ' ') as u16; }
+}
+fn vga_putc(c: int) {
+    let v = 0xB8000 as *u16;
+    if (c == '\n') { vga_x = 0; vga_y++; }
+    else if (c == '\r') { vga_x = 0; }
+    else if (c == '\t') { vga_x = (vga_x + 8) & ~7; }
+    else if (c == 8) { if (vga_x > 0) { vga_x--; v[vga_y * 80 + vga_x] = ((vga_attr << 8) | ' ') as u16; } }
+    else { v[vga_y * 80 + vga_x] = ((vga_attr << 8) | (c & 255)) as u16; vga_x++; }
+    if (vga_x >= 80) { vga_x = 0; vga_y++; }
+    if (vga_y >= 25) { vga_scroll(); vga_y = 24; }
+    vga_cursor(vga_x, vga_y);
+}
+fn vga_puts(s: *u8) { var i = 0; while (s[i] != 0) { vga_putc(s[i]); i++; } }
+
+// ------------------------------------------------------------------ PCI configuration space (mechanism 1)
+fn pci_addr(bus: int, dev: int, fn_: int, off: int) -> int { return 0x80000000 | (bus << 16) | (dev << 11) | (fn_ << 8) | (off & 0xFC); }
+fn pci_read32(bus: int, dev: int, fn_: int, off: int) -> int { outl(0xCF8, pci_addr(bus, dev, fn_, off)); return inl(0xCFC) & 0xFFFFFFFF; }
+fn pci_read16(bus: int, dev: int, fn_: int, off: int) -> int { return (pci_read32(bus, dev, fn_, off) >> ((off & 2) * 8)) & 0xFFFF; }
+fn pci_read8(bus: int, dev: int, fn_: int, off: int) -> int { return (pci_read32(bus, dev, fn_, off) >> ((off & 3) * 8)) & 0xFF; }
+fn pci_write32(bus: int, dev: int, fn_: int, off: int, v: int) { outl(0xCF8, pci_addr(bus, dev, fn_, off)); outl(0xCFC, v); }
+fn pci_write16(bus: int, dev: int, fn_: int, off: int, v: int) {
+    let sh = (off & 2) * 8;
+    let old = pci_read32(bus, dev, fn_, off);
+    pci_write32(bus, dev, fn_, off, (old & ~(0xFFFF << sh)) | ((v & 0xFFFF) << sh));
+}
+struct PciDev { bus: int, dev: int, fn_: int, vendor: int, device: int, class: int, subclass: int, prog_if: int, header: int }
+/// scan buses 0..255 (functions with a vendor id other than 0xFFFF) into out; returns how many were found (at most max)
+fn pci_scan(out: *PciDev, max: int) -> int {
+    var n = 0;
+    for (bus in 0..256) {
+        for (dev in 0..32) {
+            if (pci_read16(bus, dev, 0, 0) == 0xFFFF) { continue; }
+            let multi = (pci_read8(bus, dev, 0, 0x0E) & 0x80) != 0;
+            let nfn = multi ? 8 : 1;
+            for (f in 0..nfn) {
+                let vid = pci_read16(bus, dev, f, 0);
+                if (vid == 0xFFFF) { continue; }
+                if (n < max) {
+                    let d = &out[n];
+                    d->bus = bus; d->dev = dev; d->fn_ = f; d->vendor = vid; d->device = pci_read16(bus, dev, f, 2);
+                    let cc = pci_read32(bus, dev, f, 8);
+                    d->class = (cc >> 24) & 255; d->subclass = (cc >> 16) & 255; d->prog_if = (cc >> 8) & 255;
+                    d->header = pci_read8(bus, dev, f, 0x0E) & 0x7F;
+                }
+                n++;
+            }
+        }
+    }
+    return n;
+}
+/// the base address and size of BAR number i (0..5) of a type-0 function: base in bits, size in the second result `pci_bar_size`
+var pci_bar_size: int;
+fn pci_bar(bus: int, dev: int, f: int, i: int) -> int {
+    let off = 0x10 + i * 4;
+    let orig = pci_read32(bus, dev, f, off);
+    pci_write32(bus, dev, f, off, 0xFFFFFFFF);
+    let probe = pci_read32(bus, dev, f, off);
+    pci_write32(bus, dev, f, off, orig);
+    var mask = 0xFFFFFFF0;
+    if ((orig & 1) != 0) { mask = 0xFFFFFFFC; }
+    let sz = (~(probe & mask) + 1) & 0xFFFFFFFF;
+    pci_bar_size = (probe == 0 || probe == 0xFFFFFFFF) ? 0 : sz;
+    if ((orig & 1) != 0) { return orig & 0xFFFFFFFC; }
+    var base = orig & 0xFFFFFFF0;
+    if (((orig >> 1) & 3) == 2) { base = base | (pci_read32(bus, dev, f, off + 4) << 32); }
+    return base;
+}
+/// enable I/O space, memory space and bus mastering (DMA) of a function
+fn pci_enable(bus: int, dev: int, f: int) { pci_write16(bus, dev, f, 4, pci_read16(bus, dev, f, 4) | 7); }
+
+// ------------------------------------------------------------------ CMOS real-time clock
+fn cmos_read(reg: int) -> int { outb(0x70, reg); return inb(0x71); }
+fn bcd(v: int) -> int { return (v & 15) + (v >> 4) * 10; }
+struct RtcTime { year: int, month: int, day: int, hour: int, minute: int, second: int }
+/// read the clock consistently (two equal reads, update-in-progress waited out); handles BCD / binary and 12 / 24 hour modes
+fn rtc_read(t: *RtcTime) {
+    var s0 = 0; var m0 = 0; var h0 = 0; var d0 = 0; var mo0 = 0; var y0 = 0;
+    var again = 1;
+    while (again != 0) {
+        while ((cmos_read(0x0A) & 0x80) != 0) { pause(); }
+        s0 = cmos_read(0); m0 = cmos_read(2); h0 = cmos_read(4); d0 = cmos_read(7); mo0 = cmos_read(8); y0 = cmos_read(9);
+        while ((cmos_read(0x0A) & 0x80) != 0) { pause(); }
+        if (s0 == cmos_read(0) && m0 == cmos_read(2) && h0 == cmos_read(4) && d0 == cmos_read(7) && mo0 == cmos_read(8) && y0 == cmos_read(9)) { again = 0; }
+    }
+    let b = cmos_read(0x0B);
+    var pm = h0 & 0x80;
+    h0 = h0 & 0x7F;
+    if ((b & 4) == 0) { s0 = bcd(s0); m0 = bcd(m0); h0 = bcd(h0); d0 = bcd(d0); mo0 = bcd(mo0); y0 = bcd(y0); }
+    if ((b & 2) == 0) { if (pm != 0) { h0 = (h0 + 12) % 24; } else if (h0 == 12) { h0 = 0; } }
+    t->year = 2000 + y0; t->month = mo0; t->day = d0; t->hour = h0; t->minute = m0; t->second = s0;
+}
+
+// ------------------------------------------------------------------ PS/2 controller, reset and power
+fn ps2_wait_write() { while ((inb(0x64) & 2) != 0) { pause(); } }
+fn ps2_wait_read() { while ((inb(0x64) & 1) == 0) { pause(); } }
+fn ps2_read_scancode() -> int { ps2_wait_read(); return inb(0x60); }
+/// pulse the CPU reset line through the keyboard controller; falls back to a triple fault
+fn reboot() {
+    ps2_wait_write(); outb(0x64, 0xFE);
+    var z: u8[10];
+    for (i in 0..10) { z[i] = 0; }
+    lidt(&z[0]);
+    int3();
+}
+/// power off on QEMU, Bochs and VirtualBox (ACPI PM1a ports); on real hardware read the FADT instead
+fn poweroff_emulator() { outw(0x604, 0x2000); outw(0xB004, 0x2000); outw(0x4004, 0x3400); }
+
+// ------------------------------------------------------------------ MSRs, local APIC, I/O APIC
+fn msr_set_bits(msr: int, bits: int) { wrmsr(msr, rdmsr(msr) | bits); }
+fn msr_clear_bits(msr: int, bits: int) { wrmsr(msr, rdmsr(msr) & ~bits); }
+var apic_base: int = 0xFEE00000;
+/// enable the local APIC (MSR + spurious vector register); returns its MMIO base.  Needs identity mapping of that address.
+fn apic_enable(spurious_vector: int) -> int {
+    let m = rdmsr(MSR_APIC_BASE);
+    wrmsr(MSR_APIC_BASE, m | 0x800);
+    apic_base = m & 0xFFFFF000;
+    apic_write(0xF0, 0x100 | spurious_vector);
+    return apic_base;
+}
+fn apic_read(reg: int) -> int { return *((apic_base + reg) as *u32); }
+fn apic_write(reg: int, v: int) { *((apic_base + reg) as *u32) = v as u32; }
+fn apic_id() -> int { return apic_read(0x20) >> 24; }
+fn apic_eoi() { apic_write(0xB0, 0); }
+/// periodic local-APIC timer: vector, divide (0..7, 3 = /16), initial count
+fn apic_timer_periodic(vector: int, divide_code: int, count: int) {
+    apic_write(0x3E0, divide_code); apic_write(0x320, vector | 0x20000); apic_write(0x380, count);
+}
+fn apic_send_ipi(dest_apic_id: int, icr_low: int) { apic_write(0x310, dest_apic_id << 24); apic_write(0x300, icr_low); }
+var ioapic_base: int = 0xFEC00000;
+fn ioapic_read(reg: int) -> int { *(ioapic_base as *u32) = reg as u32; return *((ioapic_base + 0x10) as *u32); }
+fn ioapic_write(reg: int, v: int) { *(ioapic_base as *u32) = reg as u32; *((ioapic_base + 0x10) as *u32) = v as u32; }
+/// route an interrupt line to a vector on one core (fixed delivery, edge, active high, unmasked)
+fn ioapic_route(irq: int, vector: int, dest_apic_id: int) { ioapic_write(0x10 + irq * 2 + 1, dest_apic_id << 24); ioapic_write(0x10 + irq * 2, vector); }
+
+// ------------------------------------------------------------------ paging (4-level, 2 MiB pages)
+/// identity-map the first `bytes` of memory (a multiple of 2 MiB, at most 1 GiB) with 2 MiB pages.  `mem` is 3 * 4096 bytes, 4096-aligned.
+/// Returns the value for CR3.
+fn paging_identity_2m(mem: *u8, bytes: int) -> int {
+    let pml4 = mem as *int; let pdpt = (mem + 4096) as *int; let pd = (mem + 8192) as *int;
+    for (i in 0..512) { pml4[i] = 0; pdpt[i] = 0; pd[i] = 0; }
+    pml4[0] = ((pdpt as int) | PTE_P | PTE_W);
+    pdpt[0] = ((pd as int) | PTE_P | PTE_W);
+    let n = bytes / 2097152;
+    for (i in 0..n) { pd[i] = (i * 2097152) | PTE_P | PTE_W | PTE_PS; }
+    return mem as int;
+}
+/// a bump allocator of zeroed 4 KiB table pages
+struct PagePool { next: int, end: int }
+fn pool_page(p: *PagePool) -> int {
+    if (p->next + 4096 > p->end) { return 0; }
+    let a = p->next; p->next = a + 4096;
+    let q = a as *int;
+    for (i in 0..512) { q[i] = 0; }
+    return a;
+}
+/// map one 4 KiB page virt -> phys with flags (PTE_W | PTE_U | PTE_NX ...), creating tables from the pool; false when the pool is empty or
+/// the address lies inside a 2 MiB / 1 GiB page
+fn page_map(pml4: int, pool: *PagePool, virt: int, phys: int, flags: int) -> bool {
+    var table = pml4;
+    var level = 3;
+    while (level > 0) {
+        let idx = (virt >> (12 + 9 * level)) & 511;
+        let e = (table as *int) + idx;
+        if ((*e & PTE_P) == 0) {
+            let pg = pool_page(pool);
+            if (pg == 0) { return false; }
+            *e = pg | PTE_P | PTE_W | (flags & PTE_U);
+        } else if ((*e & PTE_PS) != 0) { return false; }
+        else if ((flags & PTE_U) != 0) { *e = *e | PTE_U; }
+        table = *e & 0x000FFFFFFFFFF000;
+        level--;
+    }
+    ((table as *int))[(virt >> 12) & 511] = (phys & 0x000FFFFFFFFFF000) | flags | PTE_P;
+    invlpg(virt);
+    return true;
+}
+/// the physical address behind virt, or -1 (walks the tables in CR3; handles 4 KiB, 2 MiB and 1 GiB pages)
+fn page_translate(pml4: int, virt: int) -> int {
+    var table = pml4;
+    var level = 3;
+    while (level >= 0) {
+        let e = ((table as *int))[(virt >> (12 + 9 * level)) & 511];
+        if ((e & PTE_P) == 0) { return -1; }
+        if (level == 0) { return (e & 0x000FFFFFFFFFF000) | (virt & 4095); }
+        if ((e & PTE_PS) != 0 && level <= 2) {
+            let mask = (1 << (12 + 9 * level)) - 1;
+            return (e & 0x000FFFFFFFFFF000 & ~mask) | (virt & mask);
+        }
+        table = e & 0x000FFFFFFFFFF000;
+        level--;
+    }
+    return -1;
+}
+fn paging_enable(cr3: int) { write_cr3(cr3); }
+/// turn on SSE (needed once before any floating point in a kernel), no exceptions on x87 / SSE use
+fn fpu_sse_enable() {
+    write_cr0((read_cr0() & ~CR0_EM & ~CR0_TS) | CR0_MP);
+    write_cr4(read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT);
+}

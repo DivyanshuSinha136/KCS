@@ -34,6 +34,8 @@ var m_text: *Buf;
 var m_ro: *Buf;
 var m_data: *Buf;
 var m_bss: int;
+var m_data_al: int = 16;                 // the largest alignment asked for by a global in .data / .bss (@align): section starts honour it
+var m_bss_al: int = 16;
 var m_relocs: *Buf;
 var m_syms_head: *Sym;
 var m_syms_tail: *Sym;
@@ -46,7 +48,7 @@ fn module_init(kind: int) {
     m_text = buf_new();
     m_ro = buf_new();
     m_data = buf_new();
-    m_bss = 0;
+    m_bss = 0; m_data_al = 16; m_bss_al = 16;
     m_relocs = buf_new();
     strmap = map_new(65536);
     tx = m_text;
@@ -94,6 +96,7 @@ fn bss_alloc(size: int, align: int) -> int {
     var a = align;
     if (a < 1) { a = 1; }
     if (size >= 16 && a < 16) { a = 16; }
+    if (a > m_bss_al) { m_bss_al = a; }
     m_bss = align_up(m_bss, a);
     let off = m_bss;
     var sz = size;
@@ -106,6 +109,7 @@ fn data_alloc(size: int, align: int) -> int {
     var a = align;
     if (a < 1) { a = 1; }
     if (size >= 16 && a < 16) { a = 16; }
+    if (a > m_data_al) { m_data_al = a; }
     pad_to(m_data, a);
     let off = m_data->len;
     put_zero(m_data, size < 1 ? 1 : size);
