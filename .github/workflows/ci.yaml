@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         env:
           # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
           GIT_DEFAULT_HASH: sha256
@@ -69,7 +69,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         env:
           # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
           GIT_DEFAULT_HASH: sha256
@@ -105,7 +105,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         env:
           # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
           GIT_DEFAULT_HASH: sha256
