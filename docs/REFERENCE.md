@@ -3,6 +3,8 @@
 
 # KCC — the self-hosted KingCobra compiler (`bin/kcs`)
 
+> **This reference describes kcs 2.6 and is kept for its detail. Current version: 2.10.2.** What was added since has its own pages: [async, networking, TLS](../ASYNC.md) · [match, `const fn`](../PATTERNS.md) · [`-g`, `--check`, `fmt`, `lint`, `lsp`, `doc`](../TOOLS.md) · [x86-64 hardware control](../HARDWARE.md) · [KTLS](../KTLS.md) · [Result and `?`](../ERROR.md#result) · [interfaces](../STRUCT.md#interfaces) · [newer grammar](../GRAMMAR.md) · [CLI](../CLI.md). New commands: `kcs cpu`, `kcs fmt`, `kcs lint`, `kcs lsp`, `kcs doc`; new options: `--check` family, DWARF `-g`, `KCS_CA_FILE`. The `~190 checks` and `96 checks` counts below are historical; the suite now has about 350.
+
 `kcs` is a **freestanding** KingCobra compiler **written in KingCobra** that **compiles itself**. It makes no use of libc,
 a C compiler, an assembler, a linker or the `kingcobra` interpreter: it talks to Linux through raw system calls
 (`syscall` intrinsic), encodes x86-64 itself and writes every output format itself. (`kcc/src` is the full-language
