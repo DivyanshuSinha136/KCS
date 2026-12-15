@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats.svg" alt="29 k lines of KingCobra · 0.14 s self-compile · 940 KB compiler · 9 targets · 4 KB hello world" width="900">
+  <img src="docs/assets/stats.svg" alt="37 k lines of KingCobra · 0.2 s self-compile · 1.4 MB compiler · 9 targets · 4 KB hello world" width="900">
 </p>
 
 <p align="center">
@@ -22,6 +22,13 @@
   <a href="PACKAGE-PUBLISH.md">Publishing</a> ·
   <a href="CLI.md">CLI</a> ·
   <a href="ERROR.md">Errors</a> ·
+  <a href="ARRAY.md">Arrays</a> ·
+  <a href="STRING.md">Strings</a> ·
+  <a href="ASYNC.md">Async</a> ·
+  <a href="PATTERNS.md">Patterns</a> ·
+  <a href="TOOLS.md">Tools</a> ·
+  <a href="HARDWARE.md">Hardware</a> ·
+  <a href="KTLS.md">TLS</a> ·
   <a href="#targets">Targets</a> ·
   <a href="#the--o1-optimizer">Optimizer</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -37,7 +44,7 @@
 
 It is also **freestanding**. KCS does not use libc, a C compiler, an assembler, a linker, or any interpreter. It talks to the kernel through raw
 system calls, encodes the machine instructions itself (x86-64, AArch64, RISC-V) and writes every output format itself (ELF, PE, Mach-O, flat
-binaries, Intel HEX). The whole toolchain is a single static executable of **939,552 bytes**.
+binaries, Intel HEX). The whole toolchain — compiler, package manager, TLS 1.3 stack, async runtime and language server — is a single static executable of **1,460,576 bytes** (it was 939,552 bytes at 2.6).
 
 ```console
 $ bin/kcs examples/hello_linux.kc -o hello && ./hello
@@ -59,7 +66,23 @@ $ ls -l hello
 
 <p align="center"><img src="docs/assets/terminal.svg" alt="Animated terminal: kcs new, kcs build --release, run, and a did-you-mean diagnostic" width="900"></p>
 
-<p align="center"><sub>Real output from <code>kcs 2.6.0</code>.</sub></p>
+<p align="center"><sub>Real output from <code>kcs 2.10.2</code>.</sub></p>
+
+## What is new since 2.6
+
+Everything from 2.7 to **2.10.2** is documented in the pages linked below. The code samples of the new pages are compiled and run by `examples/tutorial/check.sh`.
+
+| Area | What you get | Read |
+|---|---|---|
+| **Imports** | `import "f.kc" as ns;` rewritten (methods, static calls, generics through the alias), selective `import { a, B as C } from "f.kc";` | [GRAMMAR.md](GRAMMAR.md), [LANGUAGE.md](LANGUAGE.md) |
+| **Async and networking** | `async fn`, `await`, `spawn`, `join`, `select`, `timeout`, `listen`/`accept`/`connect`/`send`/`recv`; stackful tasks on one event loop; Linux, Windows, macOS; **real DNS**; **TLS client** via `connect tls`; per-task `try`/`catch` | [ASYNC.md](ASYNC.md) |
+| **Concurrency toolkit** | `Chan<T>`, `Mutex`, `WaitGroup`, `Ticker`, UDP and IPv6, a worker-thread pool, async file I/O | [ASYNC.md](ASYNC.md) |
+| **Errors** | `Result<T, E>` with `Ok`/`Err` and the `?` operator; checked arithmetic (`checked_add`, `wrapping_add`); `--check` builds that trap on overflow, bounds and division by zero (exit 101) | [ERROR.md](ERROR.md), [TOOLS.md](TOOLS.md) |
+| **Types** | interfaces and `dyn`, `impl Iface for Type`, generic bounds; `@align`, `@packed`, `@used`; UTF-8 and UTF-16 source, identifiers in any script | [STRUCT.md](STRUCT.md), [GRAMMAR.md](GRAMMAR.md) |
+| **Patterns and compile time** | `match` with ranges, guards, bindings, `Ok`/`Err` and struct patterns and **exhaustiveness checks**; `const fn`; `static_assert`; `container_of` | [PATTERNS.md](PATTERNS.md) |
+| **Systems and hardware** | `volatile`, `asm`, `loop`; **x86-64 hardware control** (CPUID, MSRs, control registers, GDT/IDT, `isr_*` interrupt handlers, `rep movs`, atomics), `lib/x86.kc`, `lib/hw.kc` (sysfs, I2C, SPI, GPIO, serial, `/dev/mem` on Linux), `kcs cpu` | [HARDWARE.md](HARDWARE.md), [RISCV.md](RISCV.md) |
+| **Tools** | **DWARF 4** (`-g`) for gdb, `kcs fmt`, `kcs lint`, **`kcs lsp`** language server, `kcs doc`; semver ranges (`^1.2`, `~1.4`) with a pinned lock file | [TOOLS.md](TOOLS.md), [kcs.toml.md](kcs.toml.md), [CLI.md](CLI.md) |
+| **TLS** | **KTLS 2.0.0**: TLS 1.3 with the post-quantum hybrid `X25519MLKEM768`, P-256/P-384, ChaCha20-Poly1305 and AES-GCM, Ed25519/ECDSA/RSA certificates, server mode, tickets, mutual TLS | [KTLS.md](KTLS.md) |
 
 ## Quick start
 
@@ -68,7 +91,7 @@ $ ls -l hello
 ```sh
 bin/kcs prog.kc -o prog          # static executable, no libc
 sh bootstrap.sh                  # rebuild KCS with itself and check the fixed point
-sh tests/run.sh                  # regression suite (~260 checks)
+sh tests/run.sh                  # regression suite (~350 checks)
 sudo make install                # kcs, man page, shell completions, standard library
 ```
 
@@ -110,7 +133,9 @@ kcs install | uninstall | use | list | paths      package store (~/.kcs/packages
 kcs add | remove | update | fetch | vendor | verify | tree | patch     dependencies of a project (git, registry, path)
 kcs publish | search | yank     registry (index files + git tags; SHA-256 of every package is enforced)
 kcs get <url> [-o file]         built-in HTTPS client (HTTP/1.1 over TLS 1.3, redirects, chunked bodies)
-kcs doctor | targets | explain KC0201 | completions bash|zsh|fish | help [topic] | version
+kcs doctor | cpu | targets | explain KC0201 | completions bash|zsh|fish | help [topic] | version
+kcs fmt | lint | doc | lsp      format / style findings / API reference from /// comments / language server (stdio)
+kcs --check prog.kc             run-time traps for overflow, bounds and division by zero (exit 101)
 ```
 
 `kcs.lock` pins every git/registry dependency by commit **and** by a SHA-256 of its files, so a moved tag or a tampered copy is refused.
@@ -244,13 +269,13 @@ sum of squares: 385
 | **Built-ins** | `print`/`printf` (C-exact float formatting), `alloc`/`free` with leak and double-free detection, `qsort`, string and math functions — only what a program calls is emitted ([full list](FUNCTION.md)) |
 
 **New to KingCobra?** Start with the illustrated, runnable **[language tutorial → LANGUAGE.md](LANGUAGE.md)** (fourteen chapters, every program verified).
-The grammar, with railroad diagrams and a guide to writing libraries and packages, is in **[GRAMMAR.md](GRAMMAR.md)**. Every key of the project file, with dependencies, `kcs.lock` and publishing, is in **[kcs.toml.md](kcs.toml.md)**. Writing for RISC-V — bare metal, your own kernel and Linux programs — is in **[RISCV.md](RISCV.md)**. How pointers are defined, work and are cast is in **[POINTER.md](POINTER.md)**. Structures — fields, copies, methods, layout, packed structs and unions — are in **[STRUCT.md](STRUCT.md)**. Publishing your own packages — layout, versions, tags, registries, yanking and CI — is in **[PACKAGE-PUBLISH.md](PACKAGE-PUBLISH.md)**. Every `kcs` command, option, target, error code and environment variable is in **[CLI.md](CLI.md)**. Every error — what it means, why it happens and how to fix it — is in **[ERROR.md](ERROR.md)**. Every built-in function, with examples, is in **[FUNCTION.md](FUNCTION.md)**. The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
+The grammar, with railroad diagrams and a guide to writing libraries and packages, is in **[GRAMMAR.md](GRAMMAR.md)**. Every key of the project file, with dependencies, `kcs.lock` and publishing, is in **[kcs.toml.md](kcs.toml.md)**. Writing for RISC-V — bare metal, your own kernel and Linux programs — is in **[RISCV.md](RISCV.md)**. How pointers are defined, work and are cast is in **[POINTER.md](POINTER.md)**. Structures — fields, copies, methods, layout, packed structs and unions — are in **[STRUCT.md](STRUCT.md)**. Publishing your own packages — layout, versions, tags, registries, yanking and CI — is in **[PACKAGE-PUBLISH.md](PACKAGE-PUBLISH.md)**. Every `kcs` command, option, target, error code and environment variable is in **[CLI.md](CLI.md)**. Every error — what it means, why it happens and how to fix it — is in **[ERROR.md](ERROR.md)**. Arrays — declaring, indexing, grids, slices, memory layout and the traps — are in **[ARRAY.md](ARRAY.md)**. Strings — literals, f-strings, comparing, UTF-8, ownership and the missing helpers — are in **[STRING.md](STRING.md)**. Every built-in function, with examples, is in **[FUNCTION.md](FUNCTION.md)**. The complete reference is **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
 ## Targets
 
 <p align="center"><img src="docs/assets/targets.svg" alt="Nine KCS targets: linux, windows, macos, flat, riscv32, riscv64, riscv64-elf, aarch64, aarch64-elf" width="900"></p>
 
-The same hello-world compiled for each hosted target (sizes as written by `kcs 2.6.0`):
+The same hello-world compiled for each hosted target (sizes as written by `kcs 2.10.2`):
 
 | `--target=` | output | size |
 |---|---|---:|
@@ -348,6 +373,8 @@ an SSE2/AVX2 loop vectorizer with a runtime alias check; a tensor pass that unro
 
 Six small kernels, each written in KingCobra, Rust, LuaJIT, Node.js, Lua 5.4 and Python, all pinned to one CPU. Every number is **nanoseconds per unit of work**, and the
 work counts are exact: 126 M calls in `fib(38)`, 60 M sieve elements, 81 M multiply-adds, 428 M Collatz steps, 40 M `sqrt` iterations and 225 M insertion-sort shifts.
+> **Not re-measured for 2.10.2.** These numbers were measured with kcs 2.6.0 on the author's hardware. The optimizer was not changed on purpose since, but I did not re-run the benchmarks, so treat them as 2.6.0 figures.
+
 Compiled languages report the best of 7 runs, the JITs the best of 3, Lua 5.4 the best of 2 and Python a single run.
 
 <p align="center"><img src="docs/assets/bench.svg" alt="Log-scale bar charts of nanoseconds per unit of work for six kernels across KCS -O1, KCS default, Rust, LuaJIT, Node.js, Lua 5.4 and Python" width="900"></p>
@@ -508,7 +535,6 @@ Per-program numbers are in [`bench/data/`](bench/data/).
 
 | | |
 |---|---|
-| **Hardware** | Linux cloud VM: Intel Xeon @ 2.3 GHz, Ubuntu 24.04, gcc 13.3, kcs 2.5.0. The `-mavx2 -mfma` column needs AVX2 and FMA3, so it comes from this VM only. Also run on an Acer TravelMate P243-M (Intel Ivy Bridge-generation, 2.4 GHz, 4 GB, Windows 10 Pro). |
 | **Pinning** | One pinned CPU. Best of 7 for compiled languages, 3 for JITs, 2 for Lua 5.4, 1 for Python |
 | **Work units** | Exact counts, so ns per unit is comparable across kernels and languages |
 | **Raw data** | [`bench/data/`](bench/data/): `languages.csv` (the table above), `benchmark_ns.csv` (a wider run that adds C, C++, Go and Nim), `compile_size_detail.csv` and `compile_size_summary.csv` |
@@ -528,12 +554,14 @@ python3 docs/assets/generate.py             # redraws bench.svg and compile.svg 
 ## Status and honest limitations
 
 * **Tested on real systems:** Linux x86-64 and Windows x86-64. On Linux that includes the self-hosting fixed point and the regression suite (`sh tests/run.sh`; `xxd` is needed for one check and `pip install unicorn lief` enables the emulator-based ones).
-* **KTLS works against the real internet:** installing a package over HTTPS with the built-in client succeeds, e.g. `kcs install https://github.com/DivyanshuSinha136/TarboCharger@1.0.0`
-  (the TarboCharger 1.0.0 KingCobra package), so the TLS 1.3 handshake, certificate-chain checks and download all work end to end.
+* **KTLS:** with the 1.x library, installing a package over HTTPS with the built-in client succeeded against the real internet, e.g. `kcs install https://github.com/DivyanshuSinha136/TarboCharger@1.0.0`. Since 2.10.2 the compiler embeds **KTLS 2.0.0**; its own KingCobra test (143 checks: every key-exchange group and key type, resumption, exporter) passes under both code generators, but the 2.0.0 library has **not** been re-run against a public server by the person who wrote this update. Re-run the install command above on your machine to confirm.
 * **Verified in emulators only:** macOS Mach-O (CPU emulator; dynamic executables and dylibs are validated structurally, never loaded by `dyld`, no code signature),
   flat x86-64 images (`unicorn`), RISC-V and AArch64 (`tests/rv/rvemu.py`). **Try the AArch64 back end on real hardware or QEMU before you rely on it.**
+* **Async and networking:** `async` and `connect tls` are for x86-64 executables (Linux, Windows, macOS); there is no async on RISC-V or AArch64 and no Windows IOCP. UDP, IPv6 sockets, the worker-thread pool and async file I/O are Linux and macOS only, and the IPv6 sockets were compiled but never run (the test machine's kernel had no IPv6). `kcs lsp` is Linux and macOS only. macOS has no monotonic clock reachable through raw system calls, so timers use a wall clock that is clamped never to run backwards.
+* **Run-time checks:** `--check` works on the x86-64 targets only.
+* **Compile time:** `const fn` evaluates integers only; the macro system is still the textual preprocessor.
 * **Optimizer:** `-O1` is x86-64 only; RISC-V and AArch64 use the one-pass generator. `-O2`/`-O3`/`-Os` are aliases for the stock generator.
-* **Not provided:** `-S` (assembly output), linking of `.o`/`.a` inputs, DWARF line information, 128-bit integers and `long double`, ARM Cortex-M (Thumb-2), AVR and Xtensa targets, proxies and IPv6 in the built-in HTTPS client.
+* **Not provided:** `-S` (assembly output), linking of `.o`/`.a` inputs, DWARF for non-x86 and for PE/Mach-O output (DWARF exists for static x86-64 Linux executables), 128-bit integers and `long double`, ARM Cortex-M (Thumb-2), AVR and Xtensa targets, proxies and IPv6 in the built-in HTTPS client.
 * **Language subset:** `kcs` compiles the native core of KingCobra; the interpreter-hosted compiler still has the `std.*` modules, dynamic arrays and maps, and closures that share variables by reference.
 
 ## Repository layout
@@ -541,9 +569,9 @@ python3 docs/assets/generate.py             # redraws bench.svg and compile.svg 
 ```text
 bin/kcs  bin/kcs.exe        seed compiler for Linux x86-64 / Windows (built by this very source)
 src/                        the compiler: lexer, parser, checker, -O1, encoders, container writers, CLI, packages, TLS
-lib/                        MCU helper libraries: rv, mcu, hal, i2c, spi, uart, can, usb
+lib/                        async, chan, result (embedded in the compiler) · MCU libraries: rv, mcu, hal, i2c, spi, uart, can, usb · x86 (kernel helpers) and hw (Linux hardware access)
 examples/                   hello_linux · hello_win · blink_rv32 · tutorial/ (the 15 programs of LANGUAGE.md + check.sh)
-tests/                      test programs, golden outputs and emulators; run.sh drives ~260 checks, tests/rv/ holds the RISC-V/AArch64 emulator
+tests/                      test programs, golden outputs and emulators; run.sh drives ~350 checks, tests/rv/ holds the RISC-V/AArch64 emulator
 bench/                      benchmarks: data/ (CSVs behind the charts) · kc/ c/ asm/ run.py (five-kernel KCS vs GCC vs asm harness)
 contrib/                    stage0 seed rebuild, shell completions, generators
 LANGUAGE.md                 illustrated language tutorial
@@ -556,6 +584,13 @@ STRUCT.md                   structures: fields, copies, methods, layout, unions
 PACKAGE-PUBLISH.md          publishing packages: tags, registries, yank, CI
 CLI.md                      the kcs command line: commands, options, targets, error codes
 ERROR.md                    every error explained: cause, fix, silent traps, runtime failures
+ARRAY.md                    arrays: declare, index, grids, slices, heap, memory, traps
+STRING.md                   strings: literals, f-strings, compare, UTF-8, ownership, toolkit
+ASYNC.md                    tasks, await, select, TCP/UDP, DNS, TLS, channels, mutexes, worker pool, async files
+PATTERNS.md                 match patterns, exhaustiveness, const fn, static_assert, the preprocessor
+TOOLS.md                    -g (DWARF), --check, kcs fmt / lint / lsp / doc, semver
+HARDWARE.md                 x86-64 hardware control, interrupt handlers, lib/x86.kc, lib/hw.kc, kcs cpu
+KTLS.md                     the TLS 1.3 library: connect tls, calling it from KingCobra and from C
 action.yml                  composite GitHub Action: installs kcs, verifies the bootstrap
 .github/workflows/          ci.yml and release.yml
 docs/                       REFERENCE.md (full reference) and assets/ (the SVGs in the README and tutorial, and their generators)

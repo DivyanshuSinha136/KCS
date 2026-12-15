@@ -12,7 +12,7 @@ will feel at home within a page; if this is your first language, the diagrams ar
 
 > **Every program in this tutorial is a real file** in [`examples/tutorial/`](examples/tutorial/), and every output block was produced by running it.
 > `sh examples/tutorial/check.sh` recompiles all of them and compares the output, so nothing here can quietly go stale.
-> Every fact in the diagrams (sizes, offsets, operator order, the VM trace) was measured against `kcs 2.6.0`.
+> Every fact in the diagrams (sizes, offsets, operator order, the VM trace) was measured against `kcs 2.6.0`; chapter 15 and every program were re-run with 2.10.2.
 
 **What you need:** the `kcs` binary (`bin/kcs` in this repository; see the [README](README.md#quick-start)) on Linux x86-64. Chapter 12 uses Linux system calls;
 everything else also works for the other [targets](README.md#targets). To run any example:
@@ -794,6 +794,257 @@ The program is an `int` array; `pc` is an index into it; the stack lives in the 
 
 <p align="center"><img src="docs/assets/divider.svg" alt="" width="900"></p>
 
+## 15 · Newer features (kcs 2.8 – 2.10)
+
+Five short programs cover what was added after the first fourteen chapters. Each is a tutorial program that `check.sh` compiles and runs, and each is explained on its own page.
+
+### Results and `?` — [ERROR.md](ERROR.md#result)
+
+<!-- sync: examples/tutorial/15_results.kc -->
+```rust
+// Result<T, E>, the ? operator, and checked arithmetic
+fn parse_digit(c: int) -> Result<int, int> {
+    if (c < '0' || c > '9') { return Err(c); }          // the bad character is the error
+    return Ok(c - '0');
+}
+
+fn two_digits(a: int, b: int) -> Result<int, int> {
+    let x = parse_digit(a)?;                            // on Err: return it from two_digits at once
+    let y = parse_digit(b)?;
+    return Ok(x * 10 + y);
+}
+
+fn main() -> int {
+    var good = two_digits('4', '2');
+    println("ok?", good.is_ok(), "value", good.unwrap());
+
+    var bad = two_digits('4', 'x');
+    println("err?", bad.is_err(), "error", bad.error, "fallback", bad.unwrap_or(-1));
+
+    var sum = 0;
+    let max = 9223372036854775807;
+    println("1 + 2 fits:", checked_add(1, 2, &sum), sum);
+    println("max + 1 fits:", checked_add(max, 1, &sum));
+    println("wrapping max + 1 =", wrapping_add(max, 1));
+    return 0;
+}
+```
+
+### Patterns and `const fn` — [PATTERNS.md](PATTERNS.md)
+
+<!-- sync: examples/tutorial/16_patterns.kc -->
+```rust
+// match patterns, exhaustiveness, const fn and static_assert
+enum Color { Red, Green, Blue }
+struct Pt { x: int, y: int }
+
+const fn square(x: int) -> int { return x * x; }
+const fn fact(n: int) -> int { if (n <= 1) { return 1; } return n * fact(n - 1); }
+const SIDE = square(4);                  // computed while compiling
+const F10 = fact(10);
+var cells: int[SIDE];                    // an array of 16 elements
+static_assert(F10 == 3628800, "fact");
+
+fn grade(n: int) -> int {
+    return match (n) {
+        ..0 => -1,                       // below zero
+        0 => 0,
+        1..=9 => 1,                      // 1 through 9
+        10..100 => 2,                    // 10 through 99
+        100 | 200 => 3,                  // alternatives
+        k if k % 2 == 0 => 4,            // binding + guard
+        _ => 5,
+    };
+}
+
+fn where_is(p: Pt) -> int {
+    return match (p) {
+        Pt { x: 0, y: 0 } => 1,
+        Pt { x: 0, y } => 10 + y,        // binds y
+        Pt { x, y } if x == y => 30,
+        _ => 99,
+    };
+}
+
+fn warm(c: Color) -> int {
+    return match (c) {                   // every member is named: no default arm needed
+        Color.Red => 1,
+        Color.Green | Color.Blue => 0,
+    };
+}
+
+fn describe(r: Result<int, int>) -> int {
+    match (r) {
+        Ok(v) if v > 10 => { return 100 + v; }
+        Ok(v) => { return v; }
+        Err(e) => { return -e; }
+    }
+    return 0;
+}
+
+fn half(x: int) -> Result<int, int> {
+    if (x % 2 != 0) { return Err(x); }
+    return Ok(x / 2);
+}
+
+fn main() -> int {
+    println("grades:", grade(-5), grade(0), grade(7), grade(50), grade(200), grade(300), grade(301));
+    println("points:", where_is(Pt { x: 0, y: 0 }), where_is(Pt { x: 0, y: 5 }), where_is(Pt { x: 3, y: 3 }), where_is(Pt { x: 1, y: 2 }));
+    println("colors:", warm(Color.Red), warm(Color.Blue));
+    println("results:", describe(half(40)), describe(half(8)), describe(half(7)));
+    cells[SIDE - 1] = F10 % 1000;
+    println("const fn:", SIDE, F10, len(cells), cells[15]);
+    return 0;
+}
+```
+
+### Tasks, channels and locks — [ASYNC.md](ASYNC.md)
+
+<!-- sync: examples/tutorial/17_async.kc -->
+```rust
+// tasks, await, select with timeout, try/catch inside a task, channels, a mutex and a wait group
+var shared: int;
+
+async fn slow(ms: int, v: int) -> int { await sleep ms * 1ms; return v; }
+
+async fn guarded(id: int) -> int {
+    try {
+        await sleep 5ms;                             // await inside try: the handler chain is per task
+        if (id == 1) { throw 11; }
+        return 0;
+    } catch (e) {
+        await yield;
+        return e + id;
+    }
+}
+
+async fn producer(ch: *Chan<int>, n: int) {
+    for (i in 0..n) { ch->send(i * 10); }
+    ch->close();
+}
+
+async fn consumer(ch: *Chan<int>) -> int {
+    var sum = 0;
+    var v = 0;
+    while (ch->recv(&v)) { sum += v; }               // false once closed and drained
+    return sum;
+}
+
+async fn bump(m: *Mutex, wg: *WaitGroup, n: int) {
+    for (i in 0..n) {
+        m->lock();
+        let old = shared;
+        await yield;                                 // another task runs while the lock is held
+        shared = old + 1;
+        m->unlock();
+    }
+    wg->done();
+}
+
+async fn main() -> int {
+    let late = await slow(80, 1) timeout 5ms else -1;       // the task keeps running, we stop waiting
+    let ok = await slow(1, 2) timeout 2s else -1;
+    println("timeout:", late, "in time:", ok);
+
+    let x = slow(60, 100);
+    let y = slow(5, 200);
+    var winner = 0;
+    select {
+        case x { winner = await x; }
+        case y { winner = await y; }
+        timeout 5s { winner = -1; }
+    }
+    println("select winner:", winner);
+
+    let a = guarded(1);
+    let b = guarded(2);
+    println("try in tasks:", await a, await b);
+
+    var ch = Chan<int>.new(2);
+    producer(&ch, 20);
+    let c = consumer(&ch);
+    println("channel sum:", await c);
+
+    var m = Mutex.new();
+    var wg = WaitGroup.new();
+    wg.add(3);
+    for (i in 0..3) { bump(&m, &wg, 40); }
+    wg.wait();
+    println("mutex counter:", shared);
+    return 0;
+}
+```
+
+### Interfaces — [STRUCT.md](STRUCT.md#interfaces)
+
+<!-- sync: examples/tutorial/18_interfaces.kc -->
+```rust
+// interfaces, dyn dispatch and generic bounds
+interface Shape {
+    fn area(self) -> int;
+    fn grow(self, by: int);
+}
+struct Square { side: int }
+struct Rect { w: int, h: int }
+
+impl Shape for Square {
+    fn area(self) -> int { return self->side * self->side; }
+    fn grow(self, by: int) { self->side += by; }
+}
+impl Shape for Rect {
+    fn area(self) -> int { return self->w * self->h; }
+    fn grow(self, by: int) { self->w += by; self->h += by; }
+}
+
+fn total(s: dyn Shape) -> int { return s.area(); }                 // dynamic dispatch: data pointer + method table
+fn doubled<T: Shape>(x: *T) -> int { return x->area() * 2; }      // static dispatch: one copy per type
+
+fn main() -> int {
+    var sq = Square { side: 3 };
+    var re = Rect { w: 2, h: 5 };
+    let shapes: dyn Shape[2] = [dyn Shape(&sq), &re as dyn Shape];
+    var sum = 0;
+    for (i in 0..2) {
+        println("before:", total(shapes[i]));
+        shapes[i].grow(1);
+        sum += total(shapes[i]);
+    }
+    println("after growing:", sum, "doubled square:", doubled(&sq));
+    return 0;
+}
+```
+
+### Hardware intrinsics — [HARDWARE.md](HARDWARE.md)
+
+<!-- sync: examples/tutorial/19_hardware.kc -->
+```rust
+// x86-64 hardware intrinsics that run in user mode (privileged ones such as lgdt or wrmsr need ring 0)
+fn main() -> int {
+    var regs: u32[4];
+    let top = cpuid(0, 0, &regs[0]);                  // highest basic leaf; eax, ebx, ecx, edx go to regs
+    println("cpuid works:", top > 0, "vendor id is 12 bytes:", regs[1] != 0);
+
+    let t1 = rdtsc();
+    let t2 = rdtsc();
+    println("time stamp counter advances:", t2 >= t1);
+
+    println("popcnt(0xF0F0):", popcnt(0xF0F0), " ctz(8):", ctz(8), " clz(1):", clz(1), " ctz(0):", ctz(0));
+    println("rotl:", rotl(1, 63) < 0, " bswap(0x0102):", bswap(0x0102) >> 48);
+
+    var a: u8[16];
+    var b: u8[16];
+    for (i in 0..16) { a[i] = i * 3; }
+    rep_movsb(&b[0], &a[0], 16);
+    rep_stosb(&a[0], 7, 8);
+    println("rep movsb copy:", b[5], " rep stosb fill:", a[0], a[7], a[8]);
+
+    var n = 5;
+    let old = atomic_or(&n, 8);
+    println("atomic_or old/new:", old, n);
+    return 0;
+}
+```
+
 ## Pitfalls for people coming from other languages
 
 Each row below is something that was verified against the compiler while writing this tutorial.
@@ -846,7 +1097,8 @@ and `-fdiagnostics-format=json` for editor integration.
 * **Make it fast.** Build with `-O1` (or `kcs build --release`) and put hot loops in their own functions: [benchmarks and the optimizer](README.md#the--o1-optimizer).
 * **Build a project.** `kcs new`, `kcs.toml`, dependencies, `kcs test`, `kcs watch run`: [README → Quick start](README.md#quick-start).
 * **Target a chip.** `--target=riscv32`, `aarch64-elf`, `flat`: [targets](README.md#targets) and the microcontroller libraries in `lib/` (GPIO, I²C, SPI, UART, CAN, USB).
+* **Go concurrent.** Tasks, `await`, `select`, TCP/UDP, TLS: [ASYNC.md](ASYNC.md). Tools (`-g`, `--check`, `fmt`, `lint`, `lsp`, `doc`): [TOOLS.md](TOOLS.md). Hardware: [HARDWARE.md](HARDWARE.md). TLS library: [KTLS.md](KTLS.md).
 * **Look things up.** The complete language, built-in, CLI and target reference is [docs/REFERENCE.md](docs/REFERENCE.md).
-* **Read a real compiler.** `src/` is about 28,000 lines of KingCobra — the lexer (`lex.kc`) and parser (`parse.kc`) are good first reads, and you now know every feature they use.
+* **Read a real compiler.** `src/` (with `src/tls/`) is about 33,000 lines of KingCobra — the lexer (`lex.kc`) and parser (`parse.kc`) are good first reads, and you now know every feature they use.
 
-<p align="center"><sub>All 15 programs in this tutorial: <code>sh examples/tutorial/check.sh</code></sub></p>
+<p align="center"><sub>All 20 programs in this tutorial: <code>sh examples/tutorial/check.sh</code></sub></p>

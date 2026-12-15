@@ -34,7 +34,7 @@ Every problem you can hit falls into one of five kinds. This guide covers all of
 | **Warnings** | `warning: unused variable 'u' [-Wunused-variable]` | [Warnings](#warnings) |
 | **Run-time failures** | `Segmentation fault`, `assertion failed`, exit 139 | [Runtime](#runtime) |
 
-Every example below was compiled with `kcs` 2.6.0 on Linux and the message is copied from the real output. Two codes, `KC0801` and `KC9901`, cannot be triggered on purpose; they are described from the compiler's own explanation.
+Every example below was compiled with `kcs` 2.6.0 on Linux (the error-code list was re-checked against `kcs explain` in 2.10.2 and is unchanged; the Result and `--check` section was run with 2.10.2) and the message is copied from the real output. Two codes, `KC0801` and `KC9901`, cannot be triggered on purpose; they are described from the compiler's own explanation.
 
 ---
 
@@ -668,6 +668,58 @@ w.kc:2:24: warning: unused variable 'u' [-Wunused-variable]
 
 ---
 
+## <a id="result"></a>Result, `?` and checked arithmetic (kcs 2.10)
+
+Not every failure is a crash. A function that can fail returns `Result<T, E>`: `Ok(value)` or `Err(error)`. The `?` operator unwraps an `Ok` or returns the `Err` from the current function at once. Ordinary arithmetic wraps around; when overflow must be noticed use `checked_add`, `checked_sub`, `checked_mul` (they return `false` on overflow) or the explicit `wrapping_*` versions.
+
+
+<!-- sync: examples/tutorial/15_results.kc -->
+```rust
+// Result<T, E>, the ? operator, and checked arithmetic
+fn parse_digit(c: int) -> Result<int, int> {
+    if (c < '0' || c > '9') { return Err(c); }          // the bad character is the error
+    return Ok(c - '0');
+}
+
+fn two_digits(a: int, b: int) -> Result<int, int> {
+    let x = parse_digit(a)?;                            // on Err: return it from two_digits at once
+    let y = parse_digit(b)?;
+    return Ok(x * 10 + y);
+}
+
+fn main() -> int {
+    var good = two_digits('4', '2');
+    println("ok?", good.is_ok(), "value", good.unwrap());
+
+    var bad = two_digits('4', 'x');
+    println("err?", bad.is_err(), "error", bad.error, "fallback", bad.unwrap_or(-1));
+
+    var sum = 0;
+    let max = 9223372036854775807;
+    println("1 + 2 fits:", checked_add(1, 2, &sum), sum);
+    println("max + 1 fits:", checked_add(max, 1, &sum));
+    println("wrapping max + 1 =", wrapping_add(max, 1));
+    return 0;
+}
+```
+
+| Method | Meaning |
+|---|---|
+| `r.is_ok()` · `r.is_err()` | which case |
+| `r.unwrap()` | the value, or stops with an assertion failure if it is an `Err` |
+| `r.expect("msg")` | like `unwrap` with your message |
+| `r.unwrap_or(d)` | the value, or `d` for an `Err` |
+| `r.value` · `r.error` | the fields |
+| `match (r) { Ok(v) => .., Err(e) => .. }` | both cases, checked for completeness ([PATTERNS.md](PATTERNS.md#exhaustive)) |
+
+`?` works only in a function that itself returns a `Result` with the same error type.
+
+**`--check` builds** turn the *bugs* into traps instead: `kcs --check` (or `--check-overflow`, `--check-bounds`, `--check-div`) prints `file:line: integer overflow` / `array index out of bounds (length N)` / `division by zero` and exits with status **101**; x86-64 targets only. Details: [TOOLS.md](TOOLS.md#check-checked-arithmetic).
+
+**Errors inside tasks.** `try`/`catch` is per task, so a task can `await` inside `try` and a `throw` reaches the `catch` of the task that threw ([ASYNC.md](ASYNC.md#select)).
+
+---
+
 ## <a id="runtime"></a>Run-time failures
 
 <p align="center"><img src="docs/assets/error/runtime.svg" alt="Runtime exit statuses" width="900"></p>
@@ -787,9 +839,9 @@ Floating point exception   (exit status 136 = 128 + SIGFPE 8)
 | `no such file` / `cannot read file` | wrong path or missing package | check `kcs paths` |
 | `a global initializer must be a constant` (`KC0901`) | a call in a global | assign in `main` |
 | exit 139 | null / bad pointer, bad index, endless recursion | `-g` + `gdb` |
-| exit 136 | divide by zero | check the divisor |
+| exit 136 | divide by zero | check the divisor (or build with `--check`: exit 101 and a message) |
 | exit 65 | failed `assert` | read the message |
 | a function "returns garbage" | no `return` on some path | return on every path |
 | a string comparison is always false | `==` compares addresses | `strcmp` |
 
-See also: **[CLI.md](CLI.md)** · **[GRAMMAR.md](GRAMMAR.md)** · **[POINTER.md](POINTER.md)** · **[STRUCT.md](STRUCT.md)** · **[FUNCTION.md](FUNCTION.md)** · **[kcs.toml.md](kcs.toml.md)**
+See also: **[TOOLS.md](TOOLS.md)** · **[PATTERNS.md](PATTERNS.md)** · **[CLI.md](CLI.md)** · **[GRAMMAR.md](GRAMMAR.md)** · **[POINTER.md](POINTER.md)** · **[STRUCT.md](STRUCT.md)** · **[FUNCTION.md](FUNCTION.md)** · **[kcs.toml.md](kcs.toml.md)**

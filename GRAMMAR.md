@@ -13,13 +13,15 @@
   <a href="#statements">Statements</a> ·
   <a href="#expressions">Expressions</a> ·
   <a href="#preprocessor">Preprocessor</a> ·
+  <a href="PATTERNS.md">Patterns</a> ·
+  <a href="ASYNC.md">Async</a> ·
   <a href="#packages">Packages</a> ·
   <a href="#full-grammar">Full grammar</a>
 </p>
 
 <p align="center"><img src="docs/assets/divider.svg" alt="" width="900"></p>
 
-This page describes **what a KingCobra source file may contain**, exactly as the compiler (`src/lex.kc` and `src/parse.kc`, `kcs` 2.6.0) accepts it. It is written for two readers:
+This page describes **what a KingCobra source file may contain**, exactly as the compiler (`src/lex.kc` and `src/parse.kc`, `kcs` 2.6.0) accepts it; the section "Newer syntax" covers 2.8 – 2.10.2. It is written for two readers:
 people who want to **learn to read and write KingCobra**, and people who want to write **libraries and packages** that others can import.
 Every code block with a console output was compiled and run with `kcs`; the diagrams are drawn from the same rules the parser follows.
 
@@ -326,6 +328,43 @@ primary ::= integer | float | string | fstring | 'true' | 'false' | 'null' | nam
 ```
 
 `M_PI` and `M_E` are floating-point literals recognised by the parser, so they need no runtime. Arrays need a declared type (`var a: int[3] = [1, 2, 3];`); a bare `let a = [1, 2, 3];` is not enough.
+
+### Newer syntax (kcs 2.8 – 2.10.2)
+
+The rules above describe 2.6. These forms were added since; the complete current grammar of every rule is written out in the compiler's own `docs/GRAMMAR.md`. Programs for each form are in [LANGUAGE.md](LANGUAGE.md), [PATTERNS.md](PATTERNS.md) and [ASYNC.md](ASYNC.md).
+
+```ebnf
+import      ::= 'import' string [ 'as' name ] ';'
+              | 'import' '{' import-name { ',' import-name } '}' 'from' string ';'
+import-name ::= name [ 'as' name ]                       /* naming something the file does not declare is an error */
+
+function    ::= { 'async' } [ 'static' | 'extern' ] 'fn' name [ '<' type-params '>' ] '(' [ params ] ')' [ '->' type ] ( block | ';' )
+const-fn    ::= 'const' 'fn' name '(' [ params ] ')' [ '->' type ] block          /* also runs at compile time */
+type-param  ::= name [ ':' name ]                                                  /* T: Interface */
+attribute   ::= '@align' '(' const-expr ')' | '@packed' | '@used' | '@inline' | '@noinline' | '@cold' | '@hot'
+interface   ::= 'interface' name '{' { 'fn' name '(' [ 'self' [ ',' params ] ] ')' [ '->' type ] ';' } '}'
+impl-for    ::= 'impl' name 'for' name '{' { function } '}'
+type        ::= ... | 'dyn' name | 'Result' '<' type ',' type '>' | 'Chan' '<' type '>'
+static-assert ::= 'static_assert' '(' const-expr [ ',' string ] ')' ';'
+
+match       ::= 'match' '(' expression ')' '{' arm { ',' arm } [ ',' ] '}'
+arm         ::= pattern [ 'if' expression ] '=>' ( expression | block )
+pattern     ::= '_' | constant | range | pattern '|' pattern | name
+              | 'Ok' '(' pattern ')' | 'Err' '(' pattern ')' | name '{' field-pattern { ',' field-pattern } '}'
+range       ::= [ constant ] ( '..' | '..=' ) [ constant ]
+
+try-expr    ::= expression '?'                                   /* in a function returning Result */
+async-stmt  ::= 'join' expression { ',' expression } ';' | 'spawn' call ';' | 'close' expression ';'
+              | 'select' '{' { 'case' expression block } [ 'timeout' duration block ] '}'
+await       ::= 'await' ( expression | call )
+              | 'await' expression 'timeout' duration [ 'else' expression ]
+              | 'await' ( 'sleep' duration | 'yield' | 'accept' expression )
+              | 'await' 'connect' [ 'tls' ] expression ',' expression
+              | 'await' ( 'recv' expression ',' expression ',' expression | 'send' expression ',' ( expression ',' expression | string ) )
+listen      ::= 'listen' expression
+```
+
+Identifiers may be written in UTF-8 (Greek, Cyrillic, CJK, accented Latin and so on); keywords stay ASCII. `async`, `await`, `spawn`, `join`, `select`, `timeout`, `listen`, `accept`, `connect`, `send`, `recv`, `close`, `sleep` and `yield` are **contextual**: they keep their ordinary meaning as names. The x86-64 intrinsics ([HARDWARE.md](HARDWARE.md)) and `checked_*` / `wrapping_*` ([ERROR.md](ERROR.md#result)) are built-in functions, not syntax.
 
 ### Checked examples
 

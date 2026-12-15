@@ -440,6 +440,7 @@ qemu-system-riscv64 -M virt -bios none -nographic -smp 1 -device loader,file=hel
 | No inline assembly; the only privileged instructions are the intrinsics above. No `sret`, and `ecall` takes no arguments. | Machine mode only: use `-bios none`. A supervisor-mode payload under OpenSBI (SBI calls need `a7`/`a0` set before `ecall`) cannot be written with the current intrinsics. |
 | The boot code does not park other harts and does not set up `mstatus` beyond what the intrinsics do. | One hart (`-smp 1`), or your own boot ROM. |
 | `isr_*` / `trap_handler` return with `mret`. | Machine-mode handlers only. |
+| `--check` (checked arithmetic, see [TOOLS.md](TOOLS.md)) and `async`/`await` are x86-64 only. | `--check` is refused with an error on RISC-V and AArch64; use `assert` instead. |
 | `riscv32` has no built-ins (`print`, `alloc`, …) and 4-byte `int`. | Use `mcu.kc` for output and your own allocator. |
 | Built-ins on `riscv64-elf` need `-march=…d`. | `-march=rv64imafd`. |
 | Tested in the bundled emulator, not on real RISC-V hardware by the author of this page. | Treat board-specific addresses (UART, CLINT, PLIC, GPIO) as yours to set. |

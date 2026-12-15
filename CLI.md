@@ -25,12 +25,13 @@
 
 ```text
 $ kcs version
-kcs (KingCobra Compiler Suite) 2.6.0
+kcs (KingCobra Compiler Suite) 2.10.2
 Written in KingCobra and compiled by itself (no libc, no assembler, no linker).
+Copyright (c) Divyanshu Sinha. MIT License.
 Host target: x86_64-linux-gnu
 ```
 
-Everything on this page was run with `kcs` 2.6.0 on Linux unless it says otherwise. Windows was tested by hand by the project's author; commands that need the network (`kcs get`, `install` from a URL) were exercised by that same real-world test, not in the sandbox used to write this page.
+This page describes `kcs` **2.10.2**. The commands and options that were added after 2.6 (`fmt`, `lint`, `lsp`, `doc`, `cpu`, `--check`, DWARF `-g`) were run with 2.10.2 on Linux; the rest of the page was first written against 2.6.0 and re-checked: every command listed here is still accepted by 2.10.2. Everything on this page was run on Linux unless it says otherwise. Windows was tested by hand by the project's author; commands that need the network (`kcs get`, `install` from a URL) were exercised by that same real-world test, not in the sandbox used to write this page.
 
 <p align="center"><img src="docs/assets/cli/cmdmap.svg" alt="Map of every kcs command" width="900"></p>
 
@@ -216,6 +217,11 @@ These commands are covered in detail in **[PACKAGE-PUBLISH.md](PACKAGE-PUBLISH.m
 | Command | What it does |
 |---------|--------------|
 | `kcs doctor` | check the installation, terminal, CPU and the tools around kcs |
+| `kcs cpu` | what the CPU reports through CPUID (vendor, brand, features) and whether `-mavx2` / `-march=native` will run on it |
+| `kcs fmt [paths] [--check] [--stdout]` | format source files (4-space indentation, no trailing whitespace); `--check` exits 1 if a file would change |
+| `kcs lint [paths] [--max-line=N]` | style findings L001-L007 (trailing whitespace, tab indent, long line, `== true`, ownerless TODO, non-snake_case function, lowercase type); exits 1 when there are findings |
+| `kcs lsp` | language server on stdin/stdout: diagnostics, completion, go to definition, hover, outline, formatting (Linux and macOS) |
+| `kcs doc [paths] [--html] [--private] [-o file]` | API reference from the `///` comments before declarations |
 | `kcs targets` | list the targets kcs can generate code for |
 | `kcs explain [CODE]` | explain an error code; without a code, list them all |
 | `kcs completions bash\|zsh\|fish` | print a shell completion script |
@@ -288,7 +294,8 @@ a.out: h.kc
 | `-fno-tree-vectorize` | `-O1`: no SSE2 vector loops |
 | `-fo1-report` | `-O1`: report what happened to each function |
 | `-fno-gc-functions` · `-fgc-report` | keep functions `main` cannot reach · say what was dropped |
-| `-g` · `-s` | add a symbol table (for `nm`, `objdump -d`, `gdb`) · none (default) |
+| `-g` · `-s` | **DWARF 4** debug information plus a symbol table (line table, functions, locals, struct/array/pointer types; static x86-64 Linux executables; best with `-O0`) · none (default) |
+| `--check` · `--check-overflow` · `--check-bounds` · `--check-div` | insert run-time checks for signed overflow, fixed-array bounds and division by zero; a violation prints `file:line` and exits with status **101**. x86-64 targets only (other targets: a clear error) |
 
 ```text
 $ kcs -O1 -fo1-report h.kc -o h1
@@ -325,6 +332,7 @@ w.kc:2:24: error: unused variable 'u' [-Werror=unused-variable]
 | `--target=riscv32` `riscv64-elf` `riscv64`, `-march=rv32im[a]` `rv64im[a]` | RISC-V (see **[RISCV.md](RISCV.md)**) |
 | `--base` `--ram <addr>` `--ram-size <n>` `--stack` `--entry` `--format=bin\|hex\|elf` | RISC-V memory map and output format (defaults: base `0x80000000`, entry `main`) |
 | `isr_*` / `trap_handler` functions | interrupt handlers: all registers saved, `mret`; `trap_handler` is installed in `mtvec` |
+| `isr_*` / `isr_err_*` on `--target=flat` (x86-64) | interrupt service routines returning with `iretq` (see **[HARDWARE.md](HARDWARE.md)**) |
 
 ### Built-ins and other
 
@@ -352,7 +360,7 @@ $ kcs @opts.rsp h.kc -o h
 |------|--------|----------|
 | `linux` | `x86_64-linux-gnu` | executable, `.o`, `.so` (default on Linux; static, no libc) |
 | `windows` | `x86_64-w64-mingw32` | `.exe`, `.dll` (imports `msvcrt.dll` / `kernel32.dll`) |
-| `macos` | `x86_64-apple-darwin` | Mach-O executable, `.dylib` (written, never run on a real Mac) |
+| `macos` | `x86_64-apple-darwin` | Mach-O executable, `.dylib` (static, raw BSD system calls; run only on an emulated host here, never on a real Mac by the author of this page) |
 | `flat` | `x86_64-unknown-elf` | flat binary for kernels and boot loaders |
 | `riscv32` | `riscv32-unknown-elf` | `.bin .hex .elf` (ESP32-C3, GD32V, CH32V) |
 | `riscv64` | `riscv64-linux-gnu` | static ELF executable for Linux boards |
@@ -419,7 +427,7 @@ Misspelled names, fields, options, commands and project keys get a `did you mean
 | `KCS_LIB` | the standard library directory |
 | `KCS_HOME` | moves the package store (default `~/.kcs/packages`, Windows `%LOCALAPPDATA%\kcs\packages`) |
 | `KCS_REGISTRY` | registry directory or URL |
-| `KCS_CA_FILE` | trust this CA file instead of the system roots (private registries) |
+| `KCS_CA_FILE` · `SSL_CERT_FILE` | trust this PEM file instead of the system roots (private registries, `connect tls`, `kcs get`) |
 | `KCS_USE_CURL` | `1` = use `curl` for downloads (proxies) |
 | `KCS_OFFLINE` | `1` = never touch the network |
 | `KCS_LOCKED` | `1` = fail if `kcs.lock` would change (`kcs fetch --locked` does the same for one command) |

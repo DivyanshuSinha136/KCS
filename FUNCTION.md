@@ -27,7 +27,7 @@ program that calls three contains three.
 
 > **How to read the signatures.** `int`, `float`, `bool`, `*u8` (a NUL-terminated string) and `*void` are KingCobra types. `= x` marks a default argument. A few
 > functions (`print`, `len`, `abs`, `qsort` …) are understood by the compiler itself, so they accept any suitable type; those are shown with `...` or a type in words.
-> Every example on this page was compiled and run with `kcs` 2.6.0, and the output shown is what it printed.
+> Every example on this page was compiled and run with `kcs` 2.6.0, and the output shown is what it printed; the section on newer functions was run with 2.10.2.
 
 **Rules that apply to everything below**
 
@@ -288,6 +288,18 @@ Small helpers in the spirit of the B language, where everything is a word.
 
 <p align="center"><img src="docs/assets/divider.svg" alt="" width="900"></p>
 
+## <a id="newer"></a>`const fn`, `async fn`, `checked_*` (kcs 2.10)
+
+| Function | Meaning |
+|---|---|
+| `const fn f(n: int) -> int { ... }` | an ordinary function the compiler can **also run while compiling**, for constants, array sizes and `static_assert`. Integers only; defined before first use; depth 200, 20 M steps. See [PATTERNS.md](PATTERNS.md#const) |
+| `async fn f(...)` | calling it starts a **task**; `await f(x)` waits for the result. Up to 6 integer/pointer parameters. See [ASYNC.md](ASYNC.md) |
+| `checked_add(a, b, &out)` · `checked_sub` · `checked_mul` | `true` and `*out = result`, or `false` if the result overflowed |
+| `wrapping_add(a, b)` · `wrapping_sub` · `wrapping_mul` | explicit wrap-around arithmetic |
+| `fn f<T: Iface>(x: *T)` | a generic bounded by an interface ([STRUCT.md](STRUCT.md#interfaces)) |
+
+<p align="center"><img src="docs/assets/divider.svg" alt="" width="900"></p>
+
 ## Exit statuses
 
 | status | meaning |
@@ -295,6 +307,7 @@ Small helpers in the spirit of the B language, where everything is a word.
 | 0 | normal exit (`EXIT_SUCCESS`) |
 | 65 | `assert` or `assert_eq` failed |
 | 70 | a double free, or `printf` was given too few arguments |
+| 101 | a trap in a program built with `--check` (overflow, index out of range, division by zero) |
 
 ## Changing the library
 

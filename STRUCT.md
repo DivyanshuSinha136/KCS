@@ -12,6 +12,7 @@
   <a href="#create">Create</a> ·
   <a href="#copy">Copy</a> ·
   <a href="#methods">Methods</a> ·
+  <a href="#interfaces">Interfaces</a> ·
   <a href="#layout">Layout</a> ·
   <a href="#union">Unions</a> ·
   <a href="#pitfalls">Pitfalls</a>
@@ -21,7 +22,7 @@
 
 A **struct** groups several named values — its **fields** — into one value of your own type. It is how you model a point, a user, a packet header, a node of a list, or a hardware register block. KingCobra structs are plain data laid out the way C lays them out, so they are fast, predictable and easy to overlay on bytes; they also have **methods**, **generics** and **unions**.
 
-Everything here was compiled and run with `kcs` 2.6.0 on x86-64 Linux. The full programs are in [`examples/structs/`](examples/structs/): `basics.kc`, `layout.kc`, `methods.kc`, `linked.kc`. Sizes are given for 64-bit targets (`int` is 8 bytes); on `riscv32` `int` and pointers are 4, so use `sizeof` rather than hard-coding numbers.
+Everything here was compiled and run with `kcs` 2.6.0 on x86-64 Linux; the programs in `examples/` were re-run with 2.10.2 with the same results, and the interfaces section was written and run with 2.10.2. The full programs are in [`examples/structs/`](examples/structs/): `basics.kc`, `layout.kc`, `methods.kc`, `linked.kc`. Sizes are given for 64-bit targets (`int` is 8 bytes); on `riscv32` `int` and pointers are 4, so use `sizeof` rather than hard-coding numbers.
 
 ## Contents
 
@@ -297,7 +298,7 @@ println(v.data.f);                              // 2.5
 
 A union can be a **field of a struct** (`struct HasU { u: Word, k: u8 }` — 8 bytes here, with `x.u.b = 5` visible as `x.u.a`). 
 
-> **Do not use `packed union` in 2.6.0.** It is laid out like a `packed struct` — `packed union PU { a: u8, b: u32 }` reports `sizeof` 5 and puts `b` at offset 1 instead of overlaying it — so writing `b` does not change `a`. A plain `union` behaves correctly; for a byte-exact overlay, use a plain `union` of byte arrays, or a `packed struct` plus pointer casts.
+> **Do not use `packed union` (checked again in 2.10.2).** It is laid out like a `packed struct` — `packed union PU { a: u8, b: u32 }` reports `sizeof` 5 and puts `b` at offset 1 instead of overlaying it — so writing `b` does not change `a`. A plain `union` behaves correctly; for a byte-exact overlay, use a plain `union` of byte arrays, or a `packed struct` plus pointer casts.
 
 <a id="links"></a>
 ## <img src="docs/assets/struct/icon-list.svg" width="34" align="top" alt=""> Structs with pointers: lists, trees, callbacks
@@ -347,6 +348,52 @@ let text = str(p);                         // "Point { x: 3, y: 4 }" as a string
 
 * `print`/`println` show structs with their field names, nested structs and arrays included. Enum fields print as numbers; pointer fields print as addresses.
 * The **argument must be a variable**: `println(Point { x: 1 })` or `println(mk())` is `KC0702` — assign to a variable first.
+
+<a id="interfaces"></a>
+## <img src="docs/assets/struct/icon-method.svg" width="34" align="top" alt=""> Interfaces, `dyn`, `@align` and `@packed` (kcs 2.10)
+
+An `interface` lists method signatures; `impl Iface for Type` provides them and the compiler checks that every method exists. A function can take `dyn Iface` (an object made of a data pointer and a method table, dispatched at run time) or a generic `<T: Iface>` (one copy per type, dispatched at compile time).
+
+<!-- sync: examples/tutorial/18_interfaces.kc -->
+```rust
+// interfaces, dyn dispatch and generic bounds
+interface Shape {
+    fn area(self) -> int;
+    fn grow(self, by: int);
+}
+struct Square { side: int }
+struct Rect { w: int, h: int }
+
+impl Shape for Square {
+    fn area(self) -> int { return self->side * self->side; }
+    fn grow(self, by: int) { self->side += by; }
+}
+impl Shape for Rect {
+    fn area(self) -> int { return self->w * self->h; }
+    fn grow(self, by: int) { self->w += by; self->h += by; }
+}
+
+fn total(s: dyn Shape) -> int { return s.area(); }                 // dynamic dispatch: data pointer + method table
+fn doubled<T: Shape>(x: *T) -> int { return x->area() * 2; }      // static dispatch: one copy per type
+
+fn main() -> int {
+    var sq = Square { side: 3 };
+    var re = Rect { w: 2, h: 5 };
+    let shapes: dyn Shape[2] = [dyn Shape(&sq), &re as dyn Shape];
+    var sum = 0;
+    for (i in 0..2) {
+        println("before:", total(shapes[i]));
+        shapes[i].grow(1);
+        sum += total(shapes[i]);
+    }
+    println("after growing:", sum, "doubled square:", doubled(&sq));
+    return 0;
+}
+```
+
+* `dyn Shape(&sq)` and `&re as dyn Shape` build the object; calls on it dispatch dynamically and change the original struct (`self` is a pointer).
+* `@align(N)` before a `struct`, `union` or global sets its alignment (a power of two up to 4096): `@align(64) struct A { x: int }` has `sizeof` 64 and `alignof` 64. `@packed` before a struct is the same as `packed struct`.
+* `packed union` is **still** laid out like a packed struct in 2.10.2 (checked: `sizeof` 5 for `{ a: u8, b: u32 }`).
 
 <a id="pitfalls"></a>
 ## <img src="docs/assets/struct/icon-warn.svg" width="34" align="top" alt=""> Pitfalls and error codes

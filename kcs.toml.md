@@ -21,7 +21,7 @@
 
 `kcs.toml` is the **project file** of a KingCobra program or library. It says what the project is called, which file starts it, how it is compiled, which packages it needs, and what to run as tests.
 With one next to your sources, `kcs build`, `kcs run`, `kcs check`, `kcs test` and `kcs watch` need no other arguments.
-This page describes every key exactly as `kcs` 2.6.0 reads it (`src/cli.kc`, `src/dep.kc`, `src/depcmd.kc`); the examples were built and run with the real compiler.
+This page describes every key as `kcs` **2.10.2** reads it (first written against 2.6.0; semver ranges were added in 2.10) (`src/cli.kc`, `src/dep.kc`, `src/depcmd.kc`); the examples were built and run with the real compiler.
 
 <p align="center"><img src="docs/assets/kcstoml/anatomy.svg" alt="The eight sections of kcs.toml: package, build, profile.debug, profile.release, test, dependencies, patch, registry" width="900"></p>
 
@@ -334,6 +334,27 @@ fixtures = { path = "../fixtures" }
 | **table** | `[dependencies.x]` with `git`, `path`, `package` or `version` | The same, one key per line. |
 
 If two requirements name the same repository, the **highest version wins**.
+
+### Version requirements (semver ranges, kcs 2.10)
+
+A version written after `@` (git) or on its own (registry) can be a **range** instead of one exact number:
+
+| Written | Means |
+|---|---|
+| `1.2.3` | exactly that version |
+| `^1.2` | `>=1.2.0, <2.0.0` |
+| `~1.4` | `>=1.4.0, <1.5.0` |
+| `>=1.0, <2` | both conditions |
+| `1.x` | any `1.y.z` |
+| `*` | any version |
+
+```toml
+[dependencies]
+i2c = "^1.0"                               # registry package, any 1.x from 1.0.0 up
+hal = "github.com/you/kc-hal@~1.2"         # git: the highest 1.2.z tag
+```
+
+`kcs` picks the **highest non-yanked version** that satisfies every requirement of the package and **pins it in `kcs.lock`** with its commit and SHA-256. Later builds follow the lock, not the range, until you run `kcs update`. A pre-release such as `1.3.0-beta` only matches a requirement that names a pre-release.
 
 ### Managing dependencies from the command line
 

@@ -24,7 +24,7 @@
 
 A KingCobra package is **a git repository with a `kcs.toml` at its root and one tag per version**. That is the whole idea. There is no upload and no account: you push a tag, and anybody can install it from your git URL. A *registry* is optional; it only gives the package a short name.
 
-Everything below was run against the real `kcs` 2.6.0 compiler with a throw-away package called `greetlib`. The finished package is in [`examples/package/`](examples/package/).
+Everything below was first run against the real `kcs` 2.6.0 compiler (the flow is unchanged in 2.10.2; semver ranges were added) with a throw-away package called `greetlib`. The finished package is in [`examples/package/`](examples/package/).
 
 > **Tested:** the local flow (test, tag, directory registry, `add`, `install`, `yank`, `kcs.lock`) was run end to end. **Not tested:** pushing to GitHub and the release workflow in [CI](#ci) — they use the standard git and GitHub behaviour, but were not run against GitHub.
 
@@ -144,6 +144,8 @@ Use `MAJOR.MINOR.PATCH`:
 Changing the layout of a public `struct` (see [STRUCT.md](STRUCT.md)) is a **major** change, because code compiled against the old layout reads the fields at the old offsets.
 
 <p align="center"><img src="docs/assets/publish/versions.svg" alt="Versions are immutable; a bad one is yanked" width="900"></p>
+
+Consumers may depend on a **range** (`^1.2`, `~1.4`, `>=1.0, <2`; see [kcs.toml.md](kcs.toml.md#dependencies)), so follow the table above honestly: a breaking change that ships as a minor bump will reach every project that wrote `^1`. `kcs doc src/*.kc -o API.md` generates the API reference of your package from its `///` comments; put it in the repository.
 
 A published version never changes. Each version maps to one tag and one commit, and the hash of its files is recorded by everyone who installs it. If you tag a mistake, publish the next number.
 
