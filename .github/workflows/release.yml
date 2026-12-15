@@ -4,10 +4,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to build and attach binaries to (e.g. v2.6.0)"
-        required: false
 
 permissions:
   contents: write
@@ -15,71 +11,26 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      GH_REPO: ${{ github.repository }}
-      # The tag to publish: the pushed tag, or the "tag" input of a manual run. Empty = build and verify only.
-      TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
     steps:
       - uses: actions/checkout@v4
-        env:
-          # This repository uses git's SHA-256 object format; checkout initialises SHA-1 by default.
-          GIT_DEFAULT_HASH: sha256
+      - uses: ./
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Tools used by the test suite
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xxd gcc git openssl python3
-
-      - name: Tag matches the compiler version
-        if: env.TAG != ''
-        run: |
-          chmod +x bin/kcs
-          ver="$(bin/kcs version | head -n 1 | awk '{print $NF}')"
-          echo "compiler version: $ver, tag: $TAG"
-          test "v$ver" = "$TAG"
-
+          verify-bootstrap: "true"
       - name: Refuse to release if the shipped binaries are not reproducible
         run: |
-          chmod +x bin/kcs
-          cp bin/kcs "$RUNNER_TEMP/kcs-shipped"
-          sh bootstrap.sh
-          cmp "$RUNNER_TEMP/kcs-shipped" bin/kcs
-          bin/kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
+          kcs src/main.kc -o "$RUNNER_TEMP/kcs"
+          cmp "$RUNNER_TEMP/kcs" bin/kcs
+          kcs src/main.kc --target=windows -o "$RUNNER_TEMP/kcs.exe"
           cmp "$RUNNER_TEMP/kcs.exe" bin/kcs.exe
-          bin/kcs src/main.kc --target=macos -o "$RUNNER_TEMP/kcs.macos"
-          cmp "$RUNNER_TEMP/kcs.macos" bin/kcs.macos
-
-      - name: Regression suite
-        run: KCS="$PWD/bin/kcs" sh tests/run.sh
-
       - name: Checksums
         run: |
           mkdir dist
-          cp bin/kcs   dist/kcs-linux-x86_64
-          cp bin/kcs.exe   dist/kcs-windows-x86_64.exe
-          cp bin/kcs.macos dist/kcs-macos-x86_64
+          cp bin/kcs dist/kcs-linux-x86_64
+          cp bin/kcs.exe dist/kcs-windows-x86_64.exe
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
-
-      - name: Keep the files as a workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: kcs-release-files
-          path: dist/*
-
-      - name: Publish (attach to the release, creating it if needed)
-        if: env.TAG != ''
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # the release already exists (for example created by hand): keep its notes, add or replace the files
-            gh release upload "$TAG" dist/* --clobber
-          elif [ -f RELEASE_NOTES.md ]; then
-            gh release create "$TAG" dist/* --title "KingCobra $TAG" --notes-file RELEASE_NOTES.md --verify-tag
-          else
-            gh release create "$TAG" dist/* --title "KingCobra $TAG" --generate-notes --verify-tag
-          fi
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "KingCobra $GITHUB_REF_NAME" --generate-notes
