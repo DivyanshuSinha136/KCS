@@ -1,0 +1,195 @@
+compiler,test,program,metric,value,unit
+kcs default,large 20k-line program,generated,compile_time,0.063,s
+kcs default,large 20k-line program,generated,lines_per_second,317791,lines/s
+kcs default,large 20k-line program,generated,binary_size,471040,bytes
+kcs default,large 20k-line program,generated,binary_size_stripped,471040,bytes
+kcs default,small programs,fib,compile_time,0.73,ms
+kcs default,small programs,sieve,compile_time,0.61,ms
+kcs default,small programs,matmul,compile_time,1.37,ms
+kcs default,small programs,collatz,compile_time,0.64,ms
+kcs default,small programs,fsqrt,compile_time,2.0,ms
+kcs default,small programs,isort,compile_time,1.67,ms
+kcs default,small programs,mean of six,binary_size,4096,bytes
+kcs default,small programs,mean of six,binary_size_stripped,4096,bytes
+kcs default,hello world,hello,binary_size,4096,bytes
+kcs default,hello world,hello,binary_size_stripped,4096,bytes
+kcs -O1,large 20k-line program,generated,compile_time,0.2458,s
+kcs -O1,large 20k-line program,generated,lines_per_second,81377,lines/s
+kcs -O1,large 20k-line program,generated,binary_size,364544,bytes
+kcs -O1,large 20k-line program,generated,binary_size_stripped,364544,bytes
+kcs -O1,small programs,fib,compile_time,1.91,ms
+kcs -O1,small programs,sieve,compile_time,1.94,ms
+kcs -O1,small programs,matmul,compile_time,1.78,ms
+kcs -O1,small programs,collatz,compile_time,1.89,ms
+kcs -O1,small programs,fsqrt,compile_time,2.16,ms
+kcs -O1,small programs,isort,compile_time,1.0,ms
+kcs -O1,small programs,mean of six,binary_size,4096,bytes
+kcs -O1,small programs,mean of six,binary_size_stripped,4096,bytes
+kcs -O1,hello world,hello,binary_size,4096,bytes
+kcs -O1,hello world,hello,binary_size_stripped,4096,bytes
+gcc -O0,large 20k-line program,generated,compile_time,1.1945,s
+gcc -O0,large 20k-line program,generated,lines_per_second,16748,lines/s
+gcc -O0,large 20k-line program,generated,binary_size,527408,bytes
+gcc -O0,large 20k-line program,generated,binary_size_stripped,465032,bytes
+gcc -O0,small programs,fib,compile_time,23.65,ms
+gcc -O0,small programs,sieve,compile_time,23.86,ms
+gcc -O0,small programs,matmul,compile_time,25.07,ms
+gcc -O0,small programs,collatz,compile_time,23.84,ms
+gcc -O0,small programs,fsqrt,compile_time,30.65,ms
+gcc -O0,small programs,isort,compile_time,24.36,ms
+gcc -O0,small programs,mean of six,binary_size,16049,bytes
+gcc -O0,small programs,mean of six,binary_size_stripped,14472,bytes
+gcc -O0,hello world,hello,binary_size,15960,bytes
+gcc -O0,hello world,hello,binary_size_stripped,14472,bytes
+gcc -O2,large 20k-line program,generated,compile_time,6.0281,s
+gcc -O2,large 20k-line program,generated,lines_per_second,3319,lines/s
+gcc -O2,large 20k-line program,generated,binary_size,304136,bytes
+gcc -O2,large 20k-line program,generated,binary_size_stripped,247944,bytes
+gcc -O2,small programs,fib,compile_time,45.58,ms
+gcc -O2,small programs,sieve,compile_time,33.19,ms
+gcc -O2,small programs,matmul,compile_time,42.94,ms
+gcc -O2,small programs,collatz,compile_time,30.94,ms
+gcc -O2,small programs,fsqrt,compile_time,35.89,ms
+gcc -O2,small programs,isort,compile_time,34.24,ms
+gcc -O2,small programs,mean of six,binary_size,16064,bytes
+gcc -O2,small programs,mean of six,binary_size_stripped,14472,bytes
+gcc -O2,hello world,hello,binary_size,15960,bytes
+gcc -O2,hello world,hello,binary_size_stripped,14472,bytes
+gcc -O2 -static,large 20k-line program,generated,compile_time,7.1573,s
+gcc -O2 -static,large 20k-line program,generated,lines_per_second,2795,lines/s
+gcc -O2 -static,large 20k-line program,generated,binary_size,1061152,bytes
+gcc -O2 -static,large 20k-line program,generated,binary_size_stripped,927768,bytes
+gcc -O2 -static,small programs,fib,compile_time,61.86,ms
+gcc -O2 -static,small programs,sieve,compile_time,45.73,ms
+gcc -O2 -static,small programs,matmul,compile_time,53.87,ms
+gcc -O2 -static,small programs,collatz,compile_time,42.34,ms
+gcc -O2 -static,small programs,fsqrt,compile_time,45.04,ms
+gcc -O2 -static,small programs,isort,compile_time,44.84,ms
+gcc -O2 -static,small programs,mean of six,binary_size,785301,bytes
+gcc -O2 -static,small programs,mean of six,binary_size_stripped,706576,bytes
+gcc -O2 -static,hello world,hello,binary_size,785328,bytes
+gcc -O2 -static,hello world,hello,binary_size_stripped,706576,bytes
+g++ -O2,large 20k-line program,generated,compile_time,6.1363,s
+g++ -O2,large 20k-line program,generated,lines_per_second,3260,lines/s
+g++ -O2,large 20k-line program,generated,binary_size,310584,bytes
+g++ -O2,large 20k-line program,generated,binary_size_stripped,247944,bytes
+g++ -O2,small programs,fib,compile_time,63.54,ms
+g++ -O2,small programs,sieve,compile_time,152.75,ms
+g++ -O2,small programs,matmul,compile_time,152.86,ms
+g++ -O2,small programs,collatz,compile_time,43.16,ms
+g++ -O2,small programs,fsqrt,compile_time,114.12,ms
+g++ -O2,small programs,isort,compile_time,144.47,ms
+g++ -O2,small programs,mean of six,binary_size,16331,bytes
+g++ -O2,small programs,mean of six,binary_size_stripped,14520,bytes
+g++ -O2,hello world,hello,binary_size,15960,bytes
+g++ -O2,hello world,hello,binary_size_stripped,14472,bytes
+rustc opt-level=0,large 20k-line program,generated,compile_time,2.915,s
+rustc opt-level=0,large 20k-line program,generated,lines_per_second,6862,lines/s
+rustc opt-level=0,large 20k-line program,generated,binary_size,15440008,bytes
+rustc opt-level=0,large 20k-line program,generated,binary_size_stripped,2447768,bytes
+rustc opt-level=0,small programs,fib,compile_time,169.58,ms
+rustc opt-level=0,small programs,sieve,compile_time,190.48,ms
+rustc opt-level=0,small programs,matmul,compile_time,203.45,ms
+rustc opt-level=0,small programs,collatz,compile_time,181.73,ms
+rustc opt-level=0,small programs,fsqrt,compile_time,176.81,ms
+rustc opt-level=0,small programs,isort,compile_time,197.19,ms
+rustc opt-level=0,small programs,mean of six,binary_size,13272263,bytes
+rustc opt-level=0,small programs,mean of six,binary_size_stripped,389528,bytes
+rustc opt-level=0,hello world,hello,binary_size,13249656,bytes
+rustc opt-level=0,hello world,hello,binary_size_stripped,375192,bytes
+rustc opt-level=3,large 20k-line program,generated,compile_time,3.5417,s
+rustc opt-level=3,large 20k-line program,generated,lines_per_second,5648,lines/s
+rustc opt-level=3,large 20k-line program,generated,binary_size,13249528,bytes
+rustc opt-level=3,large 20k-line program,generated,binary_size_stripped,375192,bytes
+rustc opt-level=3,small programs,fib,compile_time,155.02,ms
+rustc opt-level=3,small programs,sieve,compile_time,196.56,ms
+rustc opt-level=3,small programs,matmul,compile_time,207.62,ms
+rustc opt-level=3,small programs,collatz,compile_time,163.55,ms
+rustc opt-level=3,small programs,fsqrt,compile_time,164.01,ms
+rustc opt-level=3,small programs,isort,compile_time,192.24,ms
+rustc opt-level=3,small programs,mean of six,binary_size,13255440,bytes
+rustc opt-level=3,small programs,mean of six,binary_size_stripped,379971,bytes
+rustc opt-level=3,hello world,hello,binary_size,13249280,bytes
+rustc opt-level=3,hello world,hello,binary_size_stripped,375192,bytes
+go build,large 20k-line program,generated,compile_time,0.9998,s
+go build,large 20k-line program,generated,lines_per_second,18009,lines/s
+go build,large 20k-line program,generated,binary_size,2663959,bytes
+go build,large 20k-line program,generated,binary_size_stripped,1805368,bytes
+go build,small programs,fib,compile_time,119.03,ms
+go build,small programs,sieve,compile_time,122.61,ms
+go build,small programs,matmul,compile_time,122.92,ms
+go build,small programs,collatz,compile_time,121.08,ms
+go build,small programs,fsqrt,compile_time,119.2,ms
+go build,small programs,isort,compile_time,115.85,ms
+go build,small programs,mean of six,binary_size,1907209,bytes
+go build,small programs,mean of six,binary_size_stripped,1240867,bytes
+go build,hello world,hello,binary_size,1893801,bytes
+go build,hello world,hello,binary_size_stripped,1231928,bytes
+zig Debug,large 20k-line program,generated,compile_time,0.9223,s
+zig Debug,large 20k-line program,generated,lines_per_second,21693,lines/s
+zig Debug,large 20k-line program,generated,binary_size,20142925,bytes
+zig Debug,large 20k-line program,generated,binary_size_stripped,4584664,bytes
+zig Debug,small programs,fib,compile_time,601.77,ms
+zig Debug,small programs,sieve,compile_time,635.87,ms
+zig Debug,small programs,matmul,compile_time,605.86,ms
+zig Debug,small programs,collatz,compile_time,598.02,ms
+zig Debug,small programs,fsqrt,compile_time,601.65,ms
+zig Debug,small programs,isort,compile_time,608.1,ms
+zig Debug,small programs,mean of six,binary_size,23340457,bytes
+zig Debug,small programs,mean of six,binary_size_stripped,7590965,bytes
+zig Debug,hello world,hello,binary_size,10442466,bytes
+zig Debug,hello world,hello,binary_size_stripped,2606296,bytes
+zig ReleaseFast,large 20k-line program,generated,compile_time,2.235,s
+zig ReleaseFast,large 20k-line program,generated,lines_per_second,8952,lines/s
+zig ReleaseFast,large 20k-line program,generated,binary_size,1024584,bytes
+zig ReleaseFast,large 20k-line program,generated,binary_size_stripped,8224,bytes
+zig ReleaseFast,small programs,fib,compile_time,150.14,ms
+zig ReleaseFast,small programs,sieve,compile_time,165.96,ms
+zig ReleaseFast,small programs,matmul,compile_time,167.87,ms
+zig ReleaseFast,small programs,collatz,compile_time,150.9,ms
+zig ReleaseFast,small programs,fsqrt,compile_time,149.4,ms
+zig ReleaseFast,small programs,isort,compile_time,157.88,ms
+zig ReleaseFast,small programs,mean of six,binary_size,1027469,bytes
+zig ReleaseFast,small programs,mean of six,binary_size_stripped,9192,bytes
+zig ReleaseFast,hello world,hello,binary_size,1024056,bytes
+zig ReleaseFast,hello world,hello,binary_size_stripped,8144,bytes
+zig ReleaseSmall,large 20k-line program,generated,compile_time,93.3957,s
+zig ReleaseSmall,large 20k-line program,generated,lines_per_second,214,lines/s
+zig ReleaseSmall,large 20k-line program,generated,binary_size,164584,bytes
+zig ReleaseSmall,large 20k-line program,generated,binary_size_stripped,161480,bytes
+zig ReleaseSmall,small programs,fib,compile_time,92.33,ms
+zig ReleaseSmall,small programs,sieve,compile_time,94.39,ms
+zig ReleaseSmall,small programs,matmul,compile_time,98.75,ms
+zig ReleaseSmall,small programs,collatz,compile_time,93.03,ms
+zig ReleaseSmall,small programs,fsqrt,compile_time,92.0,ms
+zig ReleaseSmall,small programs,isort,compile_time,91.61,ms
+zig ReleaseSmall,small programs,mean of six,binary_size,4864,bytes
+zig ReleaseSmall,small programs,mean of six,binary_size_stripped,2703,bytes
+zig ReleaseSmall,hello world,hello,binary_size,4912,bytes
+zig ReleaseSmall,hello world,hello,binary_size_stripped,2432,bytes
+nim c -d:release,large 20k-line program,generated,compile_time,26.9343,s
+nim c -d:release,large 20k-line program,generated,lines_per_second,669,lines/s
+nim c -d:release,large 20k-line program,generated,binary_size,1912920,bytes
+nim c -d:release,large 20k-line program,generated,binary_size_stripped,1820888,bytes
+nim c -d:release,small programs,fib,compile_time,1843.4,ms
+nim c -d:release,small programs,sieve,compile_time,1813.98,ms
+nim c -d:release,small programs,matmul,compile_time,1852.32,ms
+nim c -d:release,small programs,collatz,compile_time,1798.41,ms
+nim c -d:release,small programs,fsqrt,compile_time,1807.73,ms
+nim c -d:release,small programs,isort,compile_time,1739.96,ms
+nim c -d:release,small programs,mean of six,binary_size,96169,bytes
+nim c -d:release,small programs,mean of six,binary_size_stripped,81453,bytes
+nim c -d:release,hello world,hello,binary_size,88512,bytes
+nim c -d:release,hello world,hello,binary_size_stripped,76072,bytes
+kcs default,kcs self-compile (17144 lines),kcs sources,compile_time,0.081,s
+kcs default,kcs self-compile (17144 lines),kcs sources,lines_per_second,211654,lines/s
+kcs default,kcs self-compile (17144 lines),kcs sources,binary_size,598016,bytes
+kcs -O1,kcs self-compile (17144 lines),kcs sources,compile_time,0.309,s
+kcs -O1,kcs self-compile (17144 lines),kcs sources,lines_per_second,55482,lines/s
+kcs -O1,kcs self-compile (17144 lines),kcs sources,binary_size,1069056,bytes
+kcs -O1 -march=native,kcs self-compile (17144 lines),kcs sources,compile_time,0.318,s
+kcs -O1 -march=native,kcs self-compile (17144 lines),kcs sources,lines_per_second,53912,lines/s
+kcs -O1 -march=native,kcs self-compile (17144 lines),kcs sources,binary_size,1069056,bytes
+kcs --target=windows,kcs self-compile (17144 lines),kcs sources,compile_time,0.08,s
+kcs --target=windows,kcs self-compile (17144 lines),kcs sources,lines_per_second,214300,lines/s
+kcs --target=windows,kcs self-compile (17144 lines),kcs sources,binary_size,712704,bytes

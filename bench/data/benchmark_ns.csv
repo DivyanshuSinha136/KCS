@@ -1,0 +1,67 @@
+language,benchmark,total_ns,work_units,unit,ns_per_unit
+C,fib,53973482,126491971,function call,0.427
+C,sieve,274779164,60000003,array element per pass (n x 3 passes),4.58
+C,matmul,40560586,81000000,multiply-add,0.501
+C,collatz,501439858,428343355,Collatz step,1.171
+C,fsqrt,108409854,39999999,loop iteration,2.71
+C,isort,61919661,225453762,element shift,0.275
+C++,fib,55683069,126491971,function call,0.44
+C++,sieve,275671125,60000003,array element per pass (n x 3 passes),4.595
+C++,matmul,41371222,81000000,multiply-add,0.511
+C++,collatz,501725466,428343355,Collatz step,1.171
+C++,fsqrt,106762329,39999999,loop iteration,2.669
+C++,isort,61998684,225453762,element shift,0.275
+Rust,fib,76314243,126491971,function call,0.603
+Rust,sieve,388349381,60000003,array element per pass (n x 3 passes),6.472
+Rust,matmul,51702281,81000000,multiply-add,0.638
+Rust,collatz,437815728,428343355,Collatz step,1.022
+Rust,fsqrt,106642487,39999999,loop iteration,2.666
+Rust,isort,92521311,225453762,element shift,0.41
+Go,fib,149038997,126491971,function call,1.178
+Go,sieve,360968770,60000003,array element per pass (n x 3 passes),6.016
+Go,matmul,67123184,81000000,multiply-add,0.829
+Go,collatz,665905239,428343355,Collatz step,1.555
+Go,fsqrt,107359890,39999999,loop iteration,2.684
+Go,isort,91503101,225453762,element shift,0.406
+Nim,fib,36597247,126491971,function call,0.289
+Nim,sieve,402114144,60000003,array element per pass (n x 3 passes),6.702
+Nim,matmul,171255046,81000000,multiply-add,2.114
+Nim,collatz,683034863,428343355,Collatz step,1.595
+Nim,fsqrt,107255115,39999999,loop iteration,2.681
+Nim,isort,232928899,225453762,element shift,1.033
+KingCobra -O1,fib,120843974,126491971,function call,0.955
+KingCobra -O1,sieve,340044600,60000003,array element per pass (n x 3 passes),5.667
+KingCobra -O1,matmul,44414430,81000000,multiply-add,0.548
+KingCobra -O1,collatz,361415849,428343355,Collatz step,0.844
+KingCobra -O1,fsqrt,649310570,39999999,loop iteration,16.233
+KingCobra -O1,isort,70956804,225453762,element shift,0.315
+KingCobra (default),fib,258170307,126491971,function call,2.041
+KingCobra (default),sieve,632580711,60000003,array element per pass (n x 3 passes),10.543
+KingCobra (default),matmul,177405533,81000000,multiply-add,2.19
+KingCobra (default),collatz,891982919,428343355,Collatz step,2.082
+KingCobra (default),fsqrt,649752348,39999999,loop iteration,16.244
+KingCobra (default),isort,366345017,225453762,element shift,1.625
+LuaJIT,fib,288061857,126491971,function call,2.277
+LuaJIT,sieve,1245861044,60000003,array element per pass (n x 3 passes),20.764
+LuaJIT,matmul,157443532,81000000,multiply-add,1.944
+LuaJIT,collatz,1494954207,428343355,Collatz step,3.49
+LuaJIT,fsqrt,191296062,39999999,loop iteration,4.782
+LuaJIT,isort,399318106,225453762,element shift,1.771
+Node.js,fib,323546186,126491971,function call,2.558
+Node.js,sieve,485591474,60000003,array element per pass (n x 3 passes),8.093
+Node.js,matmul,139618654,81000000,multiply-add,1.724
+Node.js,collatz,4314863054,428343355,Collatz step,10.073
+Node.js,fsqrt,131483434,39999999,loop iteration,3.287
+Node.js,isort,207143300,225453762,element shift,0.919
+Lua 5.4,fib,1897194067,126491971,function call,14.999
+Lua 5.4,sieve,5585593537,60000003,array element per pass (n x 3 passes),93.093
+Lua 5.4,matmul,1881999082,81000000,multiply-add,23.235
+Lua 5.4,collatz,6071322295,428343355,Collatz step,14.174
+Lua 5.4,fsqrt,752796688,39999999,loop iteration,18.82
+Lua 5.4,isort,3080166850,225453762,element shift,13.662
+Python,fib,3151687560,126491971,function call,24.916
+Python,sieve,5895740990,60000003,array element per pass (n x 3 passes),98.262
+Python,matmul,6779732921,81000000,multiply-add,83.7
+Python,collatz,18010576464,428343355,Collatz step,42.047
+Python,fsqrt,2171997963,39999999,loop iteration,54.3
+Python,isort,10753795540,225453762,element shift,47.698
